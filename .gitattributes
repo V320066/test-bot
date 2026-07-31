@@ -1,0 +1,13 @@
+# The record baselines are byte-exact fixed-width data: a single line with no
+# trailing newline, where every space is meaningful. Git must NEVER apply line
+# ending conversion or whitespace munging to them.
+templates/record-baseline*.txt -text -whitespace
+templates/envelope.xml -text
+
+# Keep the PowerShell/Java sources with predictable endings everywhere.
+*.ps1 text eol=lf
+*.java text eol=lf
+*.csv text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+tests/stubs/*.sh text eol=lf

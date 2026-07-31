@@ -1,0 +1,54 @@
+field,offset,length,justify,pad,verified,notes
+SHIP_NUM_A,2,8,R,0,YES,8-digit shipment number - occurrence 1 of 2
+SECOND_NUM,10,8,R,0,YES,second 8-digit number; varies per shipment; MEANING UNKNOWN - see TODO.md
+SHIP_NUM_B,18,8,R,0,YES,the shipment number repeated - must always match SHIP_NUM_A
+ORIGIN_1,27,4,L,,YES,origin code space-padded (STL / FCL / OHCO / CRTV)
+ORIGIN_2,31,4,L,,YES,the origin repeated - must always match ORIGIN_1
+DESTINATION,40,5,R,0,YES,destination - 5-digit numeric
+PICKUP_DATE_1,49,8,L,,YES,pickup YYYYMMDD - occurrence 1 of 4; HHMMSS after it is untouched
+DELIVERY_DATE_1,63,8,L,,YES,delivery YYYYMMDD - occurrence 2 of 4
+PICKUP_DATE_2,77,8,L,,YES,pickup YYYYMMDD - occurrence 3 of 4
+DELIVERY_DATE_2,91,8,L,,YES,delivery YYYYMMDD - occurrence 4 of 4
+NUM_111,111,8,R,0,UNVERIFIED,offset taken from field name; length ASSUMED - verify with Show-Record.ps1 against a real sample
+STATUS_122,122,4,L,,UNVERIFIED,the PTNN before the non-alc flag; length ASSUMED
+SHIP_MODE_1,123,1,L,,UNVERIFIED,T or R; ASSUMED to be the 2nd char of the PTNNYNNN block
+NON_ALC_FLAG,126,1,L,,YES,the Y in PTNNYNNN; Y = non-alcoholic N = alcoholic
+SAME_DAY_BEER_FLAG,127,1,L,,UNVERIFIED,immediately after NON_ALC_FLAG per handoff; Y/N/S
+SHIP_MODE_2,134,2,L,,UNVERIFIED,doubled shipping mode (TT / RR); offset ASSUMED
+COMMODITY_TEXT,138,8,L,,UNVERIFIED,DRY / REEFER / DRYDRAFT; offset+length ASSUMED
+COMMODITY_CODE,146,1,L,,UNVERIFIED,first letter of commodity; offset ASSUMED
+DATE_197,197,8,L,,YES,fifth date - looks like a message/transaction date; behaviour on MODIFY is an open question
+CODE_217,217,2,L,,UNVERIFIED,offset from field name; 2-char code (ZZ example); length ASSUMED
+STATUS_TEXT_226,226,10,L,,UNVERIFIED,offset from field name; length ASSUMED
+PDCN1_SLOT,242,31,L,,YES,whole leg slot 1 - safe regardless of segment type
+PDCN1_TYPE,242,3,L,,YES,segment type: 139 / 115 / 111 / 118 - sub-fields below assume 139 layout
+PDCN1_CODE,245,4,L,,YES,4-char code (139 layout)
+PDCN1_SEQ,249,5,R,0,YES,5-char sequence (139 layout)
+PDCN1_UNITS,254,6,R,0,YES,units stored x10: 2400 units -> 024000 (139 layout)
+PDCN1_DECIMAL,260,10,L,,YES,10-char decimal e.g. 020.000000; pieces = integer part (139 layout)
+PDCN1_PIECES,260,3,R,0,YES,3-digit integer part of the decimal: 20 -> 020 (139 layout)
+PDCN1_END,270,3,L,,YES,trailing 141 (139 layout)
+PDCN2_SLOT,273,31,L,,YES,whole leg slot 2
+PDCN2_TYPE,273,3,L,,YES,segment type
+PDCN2_CODE,276,4,L,,YES,4-char code (139 layout)
+PDCN2_SEQ,280,5,R,0,YES,5-char sequence (139 layout)
+PDCN2_UNITS,285,6,R,0,YES,units x10 (139 layout)
+PDCN2_DECIMAL,291,10,L,,YES,10-char decimal (139 layout)
+PDCN2_PIECES,291,3,R,0,YES,pieces (139 layout)
+PDCN2_END,301,3,L,,YES,trailing 141 (139 layout)
+PDCN3_SLOT,304,31,L,,YES,whole leg slot 3 - empty on some shipments
+PDCN3_TYPE,304,3,L,,YES,segment type
+PDCN3_CODE,307,4,L,,YES,4-char code (139 layout)
+PDCN3_SEQ,311,5,R,0,YES,5-char sequence (139 layout)
+PDCN3_UNITS,316,6,R,0,YES,units x10 (139 layout)
+PDCN3_DECIMAL,322,10,L,,YES,10-char decimal (139 layout)
+PDCN3_PIECES,322,3,R,0,YES,pieces (139 layout)
+PDCN3_END,332,3,L,,YES,trailing 141 (139 layout)
+PDCN4_SLOT,335,31,L,,YES,whole leg slot 4 - empty on some shipments
+PDCN4_TYPE,335,3,L,,YES,segment type
+PDCN4_CODE,338,4,L,,YES,4-char code (139 layout)
+PDCN4_SEQ,342,5,R,0,YES,5-char sequence (139 layout)
+PDCN4_UNITS,347,6,R,0,YES,units x10 (139 layout)
+PDCN4_DECIMAL,353,10,L,,YES,10-char decimal (139 layout)
+PDCN4_PIECES,353,3,R,0,YES,pieces (139 layout)
+PDCN4_END,363,3,L,,YES,trailing 141 (139 layout)

@@ -1,0 +1,215 @@
+# The shared engine: byte-exact edits, tokens, escaping, comparison, ids, SQL.
+
+$fm = Import-HarnessFieldMap -Path (Join-Path $RepoRoot 'fieldmap.csv')
+$baseline = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'templates/record-baseline.txt'))
+$libCfg = Import-HarnessConfig -Path $TestConfig
+
+It 'Set-RecordField left-justifies with spaces (origin STL -> STL+space)' {
+    $r = Set-RecordField -Record $baseline -FieldMap $fm -Name 'ORIGIN_1' -Value 'FCL'
+    Assert-Equal 'FCL ' $r.Substring(26, 4) 'padded origin'
+    Assert-Equal $baseline.Length $r.Length 'length invariant'
+}
+
+It 'Set-RecordField right-justifies numerics with zeros' {
+    $r = Set-RecordField -Record $baseline -FieldMap $fm -Name 'DESTINATION' -Value '123'
+    Assert-Equal '00123' $r.Substring(39, 5) 'zero-padded destination'
+}
+
+It 'Set-RecordField writes at the exact 1-based offset, neighbours untouched' {
+    $r = Set-RecordField -Record $baseline -FieldMap $fm -Name 'NON_ALC_FLAG' -Value 'N'
+    Assert-Equal 'N' $r.Substring(125, 1) 'flag at offset 126'
+    Assert-Equal $baseline.Substring(0, 125) $r.Substring(0, 125) 'prefix untouched'
+    Assert-Equal $baseline.Substring(126) $r.Substring(126) 'suffix untouched'
+}
+
+It 'Set-RecordField THROWS on a value longer than the field (guardrail 2)' {
+    Assert-Throws { Set-RecordField -Record $baseline -FieldMap $fm -Name 'DESTINATION' -Value '123456' } 'chars but field'
+}
+
+It 'Set-RecordField THROWS on an unknown field (guardrail 4)' {
+    Assert-Throws { Set-RecordField -Record $baseline -FieldMap $fm -Name 'NOPE' -Value 'x' } 'not in fieldmap'
+}
+
+It 'tokens resolve: SHIPMENT_ID, SCENARIO_ID, TODAY+n' {
+    $map = @{ SHIPMENT_ID = '12345678'; SCENARIO_ID = 'S01' }
+    Assert-Equal '12345678/S01' (Resolve-HarnessTokens -Text '{{SHIPMENT_ID}}/{{SCENARIO_ID}}' -TokenMap $map)
+    Assert-Equal ((Get-Date).Date.AddDays(7).ToString('yyyyMMdd')) (Resolve-HarnessTokens -Text '{{TODAY+7}}' -TokenMap $map)
+    Assert-Equal ((Get-Date).Date.AddDays(-3).ToString('yyyyMMdd')) (Resolve-HarnessTokens -Text '{{TODAY-3}}' -TokenMap $map)
+    Assert-Equal ((Get-Date).Date.ToString('yyyyMMdd')) (Resolve-HarnessTokens -Text '{{TODAY}}' -TokenMap $map)
+}
+
+It 'an unresolved token THROWS (guardrail 3)' {
+    Assert-Throws { Resolve-HarnessTokens -Text 'x{{NOPE}}y' -TokenMap @{} } 'Unresolved token'
+}
+
+It 'token resolution never touches surrounding whitespace' {
+    $v = Resolve-HarnessTokens -Text '  {{SHIPMENT_ID}}   ' -TokenMap @{ SHIPMENT_ID = '11112222' }
+    Assert-Equal '  11112222   ' $v 'spaces preserved'
+}
+
+It 'XML escape/unescape round-trips including & < > and space runs' {
+    $s = 'A &  <thing>   B &amp; already'
+    Assert-Equal $s (ConvertFrom-XmlEscapedRecord -Text (ConvertTo-XmlEscapedRecord -Record $s))
+}
+
+It 'Get-PayloadRecord extracts by regex and preserves internal space runs' {
+    $rec = 'AB   CD  ' + '   EF'
+    $xml = New-EnvelopeXml -Template ([System.IO.File]::ReadAllText((Join-Path $RepoRoot 'templates/envelope.xml'))) `
+            -SenderId 'SSM' -DestinationId 'ITM' -Action 'MODIFY' -Record $rec
+    Assert-Equal $rec (Get-PayloadRecord -PayloadText $xml)
+}
+
+It 'Get-PayloadRecord THROWS when there is no Data element' {
+    Assert-Throws { Get-PayloadRecord -PayloadText '<x>y</x>' } 'no <Data>'
+}
+
+It 'New-EnvelopeXml keeps the six-char ADD action intact' {
+    $xml = New-EnvelopeXml -Template ([System.IO.File]::ReadAllText((Join-Path $RepoRoot 'templates/envelope.xml'))) `
+            -SenderId 'SSM' -DestinationId 'ITM' -Action 'ADD   ' -Record 'R'
+    Assert-True ($xml.IndexOf('<Action>ADD   </Action>') -ge 0) 'padded ADD survived'
+}
+
+It 'Compare-RecordToBaseline: identical records diff nowhere' {
+    $c = Compare-RecordToBaseline -Record $baseline -Baseline $baseline -FieldMap $fm -AllowedFields @()
+    Assert-Equal 0 $c.DiffCount
+    Assert-Equal 0 $c.Violations.Count
+}
+
+It 'Compare-RecordToBaseline: a diff inside an intended field is allowed' {
+    $r = Set-RecordField -Record $baseline -FieldMap $fm -Name 'DESTINATION' -Value '21200'
+    $c = Compare-RecordToBaseline -Record $r -Baseline $baseline -FieldMap $fm -AllowedFields @('DESTINATION')
+    Assert-True ($c.DiffCount -gt 0) 'something changed'
+    Assert-Equal 0 $c.Violations.Count 'no violations'
+}
+
+It 'Compare-RecordToBaseline: a diff OUTSIDE intended fields is a violation with its offset' {
+    $r = Set-RecordField -Record $baseline -FieldMap $fm -Name 'DESTINATION' -Value '21200'
+    $c = Compare-RecordToBaseline -Record $r -Baseline $baseline -FieldMap $fm -AllowedFields @('ORIGIN_1')
+    Assert-True ($c.Violations.Count -gt 0) 'expected violations'
+    Assert-Match ($c.Violations[0]) 'offset 4[0-4]' 'reports the 1-based offset'
+}
+
+It 'Compare-RecordToBaseline: a length change is fatal on its own' {
+    $c = Compare-RecordToBaseline -Record ($baseline + 'X') -Baseline $baseline -FieldMap $fm -AllowedFields @()
+    Assert-True (-not $c.LengthOk)
+    Assert-Match ($c.Violations[0]) 'length'
+}
+
+It 'offline SQL chunks IN lists at 900 and ORs the groups (Oracle 1000 cap)' {
+    $ids = @(1..2000 | ForEach-Object { $_.ToString('00000000') })
+    $sql = Get-OfflineIdSql -Config $libCfg -Ids $ids
+    Assert-Equal 3 ([regex]::Matches($sql, 'IN \(')).Count 'three groups for 2000 ids'
+    Assert-Equal 2 ([regex]::Matches($sql, ' OR ')).Count 'two ORs'
+    Assert-True ($sql.IndexOf("'00000001'") -ge 0) 'ids quoted'
+    Assert-Match $sql 'SELECT MSG_ID FROM SHPM_T' 'table/column from config'
+}
+
+It 'Reserve-ShipmentIds: watermark starts at config start and burns before use' {
+    $sd = Join-Path $TestTmp 'state-lib'
+    $ids = Reserve-ShipmentIds -Config $libCfg -StateDir $sd -Count 3
+    Assert-Equal '90000001,90000002,90000003' ($ids -join ',')
+    Assert-Equal '90000004' ((Get-Content (Join-Path $sd 'next_id.txt') -Raw).Trim()) 'watermark advanced'
+    $ids2 = Reserve-ShipmentIds -Config $libCfg -StateDir $sd -Count 2
+    Assert-Equal '90000004,90000005' ($ids2 -join ',') 'no id recycled'
+}
+
+It 'Reserve-ShipmentIds: the pool is consumed first, then the watermark' {
+    $sd = Join-Path $TestTmp 'state-lib'
+    Set-Content -Path (Join-Path $sd 'id-pool.txt') -Value "77000001`n77000002" -Encoding ASCII
+    $ids = Reserve-ShipmentIds -Config $libCfg -StateDir $sd -Count 3
+    Assert-Equal '77000001,77000002,90000006' ($ids -join ',')
+    $poolLeft = @(Get-Content (Join-Path $sd 'id-pool.txt') | Where-Object { $_ -match '^\d{8}$' })
+    Assert-Equal 0 $poolLeft.Count 'pool exhausted'
+}
+
+It 'Get-MqClasspath matches jar PATHS (connector.jar in the directory-form plugin) and skips decoys' {
+    $cp = Get-MqClasspath -Config $libCfg -HarnessRoot $RepoRoot
+    Assert-True ($cp.IndexOf('com.ibm.mq.jar') -ge 0) 'runtime jar present'
+    Assert-True ($cp.IndexOf('connector.jar') -ge 0) 'connector.jar found via PATH match'
+    Assert-True ($cp.IndexOf('decoy.jar') -lt 0) 'decoy excluded'
+    Assert-True ($cp.IndexOf([string][System.IO.Path]::PathSeparator) -ge 0) 'platform separator'
+}
+
+It 'date rule: past dates and delivery-before-pickup are reported, valid pairs are silent' {
+    $bad = Test-HarnessDateRule -Fields @{ PICKUP_DATE_1 = '20200101'; DELIVERY_DATE_1 = '20190101' }
+    Assert-True ($bad.Count -ge 3) "expected >=3 issues, got $($bad.Count)"
+    $ok = Test-HarnessDateRule -Fields @{
+        PICKUP_DATE_1 = (Get-Date).Date.AddDays(5).ToString('yyyyMMdd')
+        DELIVERY_DATE_1 = (Get-Date).Date.AddDays(7).ToString('yyyyMMdd') }
+    Assert-Equal 0 $ok.Count 'valid pair'
+}
+
+It 'date rule: a malformed date always THROWS regardless of allow flags' {
+    Assert-Throws { Test-HarnessDateRule -Fields @{ PICKUP_DATE_1 = '2026-01-01' } } 'YYYYMMDD'
+}
+
+It 'ConvertFrom-FieldSpec keeps value bytes after the first = and trims only the name' {
+    $pairs = ConvertFrom-FieldSpec -Text ' ORIGIN_1 =FCL;SECOND_NUM=a=b; ;'
+    Assert-Equal 2 $pairs.Count
+    Assert-Equal 'ORIGIN_1' $pairs[0].Field
+    Assert-Equal 'FCL' $pairs[0].Value
+    Assert-Equal 'a=b' $pairs[1].Value 'value may contain ='
+    Assert-Throws { ConvertFrom-FieldSpec -Text 'NOEQUALS' } 'Malformed'
+}
+
+It 'Test-PayloadFileBytes flags BOM and trailing newline' {
+    $p1 = Join-Path $TestTmp 'bytes-bom.xml'
+    [System.IO.File]::WriteAllBytes($p1, ([byte[]](0xEF,0xBB,0xBF) + [System.Text.Encoding]::UTF8.GetBytes('<x/>')))
+    Assert-Match ((Test-PayloadFileBytes -Path $p1) -join ';') 'BOM'
+    $p2 = Join-Path $TestTmp 'bytes-nl.xml'
+    [System.IO.File]::WriteAllText($p2, "<x/>`n", (New-Object System.Text.UTF8Encoding($false)))
+    Assert-Match ((Test-PayloadFileBytes -Path $p2) -join ';') 'newline'
+    $p3 = Join-Path $TestTmp 'bytes-ok.xml'
+    Write-PayloadFile -Path $p3 -Content '<x/>'
+    Assert-Equal 0 (@(Test-PayloadFileBytes -Path $p3)).Count 'clean file'
+}
+
+It 'Write-PayloadFile refuses content that ends in a newline' {
+    Assert-Throws { Write-PayloadFile -Path (Join-Path $TestTmp 'never.xml') -Content "x`n" } 'newline'
+}
+
+It '{{TODAY}} renders Gregorian digits regardless of the current culture' {
+    $prev = [System.Globalization.CultureInfo]::CurrentCulture
+    try {
+        [System.Globalization.CultureInfo]::CurrentCulture = New-Object System.Globalization.CultureInfo 'ar-SA'
+        $v = Resolve-HarnessTokens -Text '{{TODAY}}' -TokenMap @{}
+    } finally { [System.Globalization.CultureInfo]::CurrentCulture = $prev }
+    Assert-Equal ((Get-Date).Date.ToString('yyyyMMdd', [System.Globalization.CultureInfo]::InvariantCulture)) $v 'invariant calendar'
+}
+
+It 'Get-PayloadRecord refuses entities outside the minimal escape set' {
+    Assert-Throws { Get-PayloadRecord -PayloadText '<Data>A&quot;B</Data>' } 'entity'
+    Assert-Throws { Get-PayloadRecord -PayloadText '<Data>A&#65;B</Data>' } 'entity'
+    Assert-Equal 'a&b<c>' (Get-PayloadRecord -PayloadText '<Data>a&amp;b&lt;c&gt;</Data>') 'handled set still decodes'
+}
+
+It 'a pool id inside the watermark band is refused (it could be issued twice)' {
+    $sd = Join-Path $TestTmp 'state-band'
+    New-Item -ItemType Directory -Force -Path $sd | Out-Null
+    Set-Content -Path (Join-Path $sd 'id-pool.txt') -Value '95000001' -Encoding ASCII
+    Assert-Throws { Reserve-ShipmentIds -Config $libCfg -StateDir $sd -Count 1 } 'idAllocation.start'
+}
+
+It 'an empty watermark file is reported as corrupt, not a null-method crash' {
+    $sd = Join-Path $TestTmp 'state-emptywm'
+    New-Item -ItemType Directory -Force -Path $sd | Out-Null
+    Set-Content -Path (Join-Path $sd 'next_id.txt') -Value '' -NoNewline -Encoding ASCII
+    Assert-Throws { Reserve-ShipmentIds -Config $libCfg -StateDir $sd -Count 1 } 'corrupt or empty'
+}
+
+It 'a baseline containing a newline is rejected outright' {
+    $dir = Join-Path $TestTmp 'templates-badnl'
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $dir 'record-baseline.txt'), ($baseline + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+    Assert-Throws { Read-BaselineRecords -TemplatesDir $dir -Config $libCfg } 'newline'
+}
+
+It 'run log rows append immediately with CSV quoting for embedded commas' {
+    $log = Join-Path $TestTmp 'runlog-lib.csv'
+    Add-RunLogEntry -Path $log -Row @{ TimestampUtc='2026-01-01T00:00:00Z'; RunId='r'; ScenarioId='s'; MsgType='ADD';
+                                       Queue='q'; LegacyShipNum='11112222'; Status='FAIL'; MqMessageId=''; Error='boom, with comma "x"' }
+    $rows = @(Import-Csv -Path $log)
+    Assert-Equal 1 $rows.Count
+    Assert-Equal 'boom, with comma "x"' $rows[0].Error 'quoting round-trips'
+    Assert-True (@($rows[0].PSObject.Properties.Name) -contains 'LegacyShipNum') 'LegacyShipNum column name (Datadog join)'
+}

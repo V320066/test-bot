@@ -1,0 +1,79 @@
+# MQ shipment test harness
+
+Sends an ADD then a MODIFY payload to two IBM MQ queues per test scenario -
+each with its own 8-digit shipment number - then checks Oracle to confirm the
+shipment landed. The two queues feed the legacy **WebMethods** and the new
+**Azure Logic Apps** implementation of the same integration, so every scenario
+doubles as a side-by-side comparison. Replaces putting messages by hand
+through MQ Explorer.
+
+**Read [CONTEXT.md](CONTEXT.md) first** - it records every decision already
+made, with reasons. [SCENARIOS.md](SCENARIOS.md) catalogues the scenario
+shapes; [TODO.md](TODO.md) has the open wiring tasks and open questions.
+
+> **Before any real send:** `templates/record-baseline.txt` in this repo is
+> **synthetic** (structurally correct, not real data). Replace it with a real
+> record: `.\Import-Sample.ps1 -SamplePath <real MODIFY payload.xml>`, then
+> check the field map against it with `.\Show-Record.ps1`.
+
+## Day to day (interactive)
+
+```powershell
+.\Quick-Test.ps1                              # one shipment, ADD+MODIFY, auto id
+.\Quick-Test.ps1 -ModifyOrigin STL            # change something on the MODIFY
+.\Quick-Test.ps1 -Matrix -BothQueues          # every origin x destination, both sides
+.\Quick-Test.ps1 -NoSend                      # generate only
+.\Quick-Test.ps1 -CheckOnly -ShipmentId 90001234
+```
+
+## Batch matrix (unattended)
+
+```powershell
+.\New-ShipmentIds.ps1 -Count 20               # optional: pre-verified id pool
+.\Generate-Payloads.ps1                       # scenarios.csv -> out/<RunId>/ + manifest
+.\Test-Payload.ps1  -RunId <RunId>            # REQUIRED proof step - never skip
+.\Verify-Ids.ps1    -Mode PreFlight -RunId <RunId>
+.\Send-Payloads.ps1 -RunId <RunId>            # resumable: -Resume, -Only, -DryRun
+.\Verify-Ids.ps1    -Mode PostRun  -RunId <RunId>
+```
+
+Adding a scenario = adding a **row to scenarios.csv**. Never a code change.
+
+## Files
+
+| File | Role |
+|---|---|
+| `Quick-Test.ps1` | interactive generate -> send -> check, one shipment at a time (self-contained) |
+| `Generate-Payloads.ps1` | render every scenario's ADD+MODIFY by editing the record at byte offsets |
+| `Test-Payload.ps1` | **proves** each payload differs from the baseline only at intended offsets |
+| `Send-Payloads.ps1` | replay a run's manifest to MQ, resumable, with a run log |
+| `Verify-Ids.ps1` | PreFlight (ids must not exist) and PostRun (ids must exist) Oracle checks |
+| `New-ShipmentIds.ps1` | random ids verified absent from Oracle, written as a single-use pool |
+| `Import-Sample.ps1` / `Show-Record.ps1` | baseline extraction, offset ruler, field-map verification |
+| `java/Bootstrap-AVD.ps1` | one-file installer for the MQ putter (embeds the compiled Java 6 class as base64) |
+| `Install-DbCheck.ps1` | same, for the JDBC shipment checker |
+| `java/Build-Embed.ps1` | recompile the Java sources (JDK 8-11) and re-embed them into the installers |
+| `lib/Harness.Common.ps1` | shared engine for the batch scripts (Quick-Test stays standalone) |
+| `config.json` / `fieldmap.csv` / `templates/` | shared by both tools - keep them sharing |
+| `scenarios.csv` | the scenario matrix - one row per scenario |
+| `tools/New-SyntheticBaseline.ps1` | rebuilds the synthetic placeholder baseline |
+| `tests/Run-Tests.ps1` | the unit/integration test suite (runs on the Mac under pwsh) |
+
+## Environment
+
+Target: a locked-down Azure Virtual Desktop, **PowerShell 5.1**, no admin, no
+MQ client - transport is Java via MQ Explorer's own Java 1.6 JRE and bundled
+MQ jars (already proven with a real put). Development and tests run on a Mac
+under PowerShell 7. Everything stays 5.1-compatible; see CONTEXT.md for the
+hard rules.
+
+## Tests
+
+```powershell
+pwsh -NoProfile -File tests/Run-Tests.ps1
+```
+
+Covers the byte-exact record engine, every generation guardrail, the
+Test-Payload proof, send gating/resume/dry-run (against a stub transport),
+Oracle chunking and offline mode, id allocation, and Quick-Test end to end
+(generation side).

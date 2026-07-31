@@ -1,0 +1,12 @@
+# Run outputs - every payload as sent, manifests, run logs. Kept on disk, not in git.
+out/
+
+# Id allocation state (watermarks, single-use id pool). AVD profiles may be
+# non-persistent, so this travels with the profile/folder copy, not with git.
+state/
+
+# Compiled Java classes are installed by the bootstrap scripts, not committed.
+java/classes/
+java/build/
+
+.DS_Store

@@ -1,0 +1,164 @@
+<#
+    Run-Tests.ps1 - the harness's test suite runner.
+
+    Runs on the Mac (or any machine) under PowerShell 7:
+        pwsh -NoProfile -File tests/Run-Tests.ps1
+    Optionally filter files:  ... Run-Tests.ps1 -Filter 02,04
+
+    The suite never talks to MQ or Oracle. It builds a sandbox under the temp
+    dir with a STUB transport (tests/stubs/*.sh pretending to be java) plus a
+    fake MQ Explorer directory tree, and drives the real scripts end to end
+    against it. Repo files are only read; all writes go to the sandbox
+    (plus the gitignored state/ for Quick-Test's own watermark).
+
+    Test files run in name order and 02 -> 03 -> 04 share a generated run on
+    purpose (generate, then prove, then send it).
+
+    Set HARNESS_TEST_JAVAC to a JDK 8-11 javac to also compile-check the Java
+    sources at -target 1.6 (skipped otherwise).
+#>
+[CmdletBinding()]
+param([string[]] $Filter = @())
+
+$ErrorActionPreference = 'Stop'
+
+$script:RepoRoot = Split-Path $PSScriptRoot -Parent
+$script:TestsDir = $PSScriptRoot
+$script:StubsDir = Join-Path $PSScriptRoot 'stubs'
+$script:TestTmp  = Join-Path ([System.IO.Path]::GetTempPath()) ('harness-tests-' + [datetime]::Now.Ticks)
+New-Item -ItemType Directory -Force -Path $script:TestTmp | Out-Null
+
+# The shared lib is also the test toolkit for byte-level assertions.
+. (Join-Path $script:RepoRoot 'lib/Harness.Common.ps1')
+
+# ---------------------------------------------------------------- sandbox
+# Fake MQ Explorer tree: one runtime jar, connector.jar inside a
+# DIRECTORY-FORM plugin (the path-vs-filename classpath rule), and a decoy
+# jar that must NOT be picked up.
+$mqRoot = Join-Path $script:TestTmp 'mqroot'
+$null = New-Item -ItemType Directory -Force -Path (Join-Path $mqRoot 'plugins/com.ibm.mq.runtime_7.5.0.1')
+$null = New-Item -ItemType Directory -Force -Path (Join-Path $mqRoot 'plugins/com.ibm.mq.runtime.thirdparty_7.5.0.1/lib')
+$null = New-Item -ItemType Directory -Force -Path (Join-Path $mqRoot 'plugins/org.decoy_1.0')
+Set-Content -Path (Join-Path $mqRoot 'plugins/com.ibm.mq.runtime_7.5.0.1/com.ibm.mq.jar') -Value 'fake'
+Set-Content -Path (Join-Path $mqRoot 'plugins/com.ibm.mq.runtime.thirdparty_7.5.0.1/lib/connector.jar') -Value 'fake'
+Set-Content -Path (Join-Path $mqRoot 'plugins/org.decoy_1.0/decoy.jar') -Value 'fake'
+
+$classDir = Join-Path $script:TestTmp 'classes'
+$null = New-Item -ItemType Directory -Force -Path $classDir
+Set-Content -Path (Join-Path $classDir 'MqPut.class') -Value 'fake'
+Set-Content -Path (Join-Path $classDir 'DbCheck.class') -Value 'fake'
+
+$fakeJar = Join-Path $script:TestTmp 'fake-ojdbc.jar'
+Set-Content -Path $fakeJar -Value 'fake'
+
+$mqStub = Join-Path $script:StubsDir 'mqput-stub.sh'
+$dbStub = Join-Path $script:StubsDir 'dbcheck-stub.sh'
+if (-not $IsWindows) {
+    & /bin/chmod +x $mqStub $dbStub | Out-Null
+}
+
+function New-TestConfig {
+    param([string]$Name, [scriptblock]$Mutate)
+    $cfg = Get-Content -Path (Join-Path $script:RepoRoot 'config.json') -Raw | ConvertFrom-Json
+    $cfg.transportPaths.javaExe = $mqStub
+    $cfg.transportPaths.mqRoot = $mqRoot
+    $cfg.transportPaths.javaClassDir = $classDir
+    $cfg.timing.addToModifyDelaySeconds = 0
+    $cfg.timing.scenarioGapSeconds = 0
+    $cfg.idAllocation.start = 90000001
+    if ($Mutate) { & $Mutate $cfg }
+    $path = Join-Path $script:TestTmp $Name
+    $cfg | ConvertTo-Json -Depth 10 | Set-Content -Path $path -Encoding UTF8
+    return $path
+}
+
+$script:TestConfig     = New-TestConfig -Name 'testconfig.json' -Mutate $null
+$script:TestConfigJdbc = New-TestConfig -Name 'testconfig-jdbc.json' -Mutate {
+    param($c)
+    $c.database.oracleJdbcJar = $fakeJar
+    $c.database.javaExe = $dbStub
+}
+$script:TestConfigProd = New-TestConfig -Name 'testconfig-prod.json' -Mutate {
+    param($c) $c.mq.queueManager = 'STLPR9'
+}
+
+# ---------------------------------------------------------------- framework
+$script:Passed = 0
+$script:Failed = 0
+$script:FailList = @()
+$script:CurrentFile = ''
+
+function It {
+    param([string]$Name, [scriptblock]$Body)
+    try {
+        & $Body
+        $script:Passed++
+        Write-Host "    ok   $Name" -ForegroundColor Green
+    } catch {
+        $script:Failed++
+        $msg = "$_"
+        $script:FailList += "[$($script:CurrentFile)] $Name :: $msg"
+        Write-Host "    FAIL $Name" -ForegroundColor Red
+        Write-Host "         $msg" -ForegroundColor Red
+    }
+}
+
+function Assert-True {
+    param($Cond, [string]$Msg = '')
+    if (-not $Cond) { throw "expected TRUE. $Msg" }
+}
+function Assert-Equal {
+    param($Expected, $Actual, [string]$Msg = '')
+    if ("$Expected" -cne "$Actual") { throw "expected [$Expected] got [$Actual]. $Msg" }
+}
+function Assert-Match {
+    param([string]$Text, [string]$Pattern, [string]$Msg = '')
+    if ($Text -notmatch $Pattern) {
+        $peek = $Text
+        if ($peek.Length -gt 300) { $peek = $peek.Substring(0, 300) + '...' }
+        throw "no match for '$Pattern'. $Msg (text: $peek)"
+    }
+}
+function Assert-Throws {
+    param([scriptblock]$Block, [string]$Pattern = '', [string]$Msg = '')
+    $threw = $false
+    $err = ''
+    try { & $Block | Out-Null } catch { $threw = $true; $err = "$_" }
+    if (-not $threw) { throw "expected an exception. $Msg" }
+    if ($Pattern -and ($err -notmatch $Pattern)) { throw "exception [$err] did not match '$Pattern'. $Msg" }
+}
+
+# Shared accessor used across test files.
+function Get-RunManifest {
+    param([string]$RunDirPath)
+    return @(Import-Csv -Path (Join-Path $RunDirPath 'manifest.csv'))
+}
+
+# ---------------------------------------------------------------- run files
+$files = @(Get-ChildItem -Path $script:TestsDir -Filter '*.Tests.ps1' | Sort-Object Name)
+if ($Filter.Count -gt 0) {
+    # pwsh -File passes "00,01" as one literal string - split it ourselves.
+    $patterns = @($Filter | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+    $files = @($files | Where-Object { $f = $_.Name; @($patterns | Where-Object { $f -like "*$_*" }).Count -gt 0 })
+}
+
+Write-Host ''
+Write-Host "Harness test suite - sandbox: $script:TestTmp" -ForegroundColor White
+foreach ($file in $files) {
+    $script:CurrentFile = $file.Name
+    Write-Host ''
+    Write-Host "  $($file.Name)" -ForegroundColor Cyan
+    . $file.FullName
+}
+
+Write-Host ''
+Write-Host ('=' * 60) -ForegroundColor White
+Write-Host "  $script:Passed passed, $script:Failed failed" -ForegroundColor $(if ($script:Failed -eq 0) { 'Green' } else { 'Red' })
+if ($script:Failed -gt 0) {
+    Write-Host ''
+    foreach ($f in $script:FailList) { Write-Host "  $f" -ForegroundColor Red }
+    Write-Host ''
+    exit 1
+}
+Write-Host ''
+exit 0

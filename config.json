@@ -1,0 +1,104 @@
+{
+  "_comment": "Set the mq block, the envelope block, and database.legacyIdColumn. fieldDefaults and scenarios.csv overrides both name fields defined in fieldmap.csv.",
+
+  "mq": {
+    "_comment": "STLSG182 is in the TEST set. 'queue' is the DEFAULT target when a scenario leaves the queue column blank. Alternate channel on this QM is SYSTEM.ADMIN.SVRCONN; alternate connName is 10.48.22.157(1414). Never point this at a *PR* or *BPR101 queue manager - those are the Prod set.",
+    "queueManager": "STLSG182",
+    "channel": "SYSTEM.DEF.SVRCONN",
+    "host": "stlsg182",
+    "port": 1414,
+    "queue": "PCS.LA.I2.PAYLOAD",
+    "user": "mqm",
+    "password": "",
+    "characterSet": 1208
+  },
+
+  "routing": {
+    "_comment": "PCS.WM.I2.PAYLOAD feeds the Azure implementation; PCS.LA.I2.PAYLOAD feeds legacy WebMethods. A scenario whose queue column is BOTH is generated twice - once per queue, each with its own shipment ID and otherwise identical field values - so the two implementations can be compared scenario by scenario.",
+    "bothQueues": ["PCS.LA.I2.PAYLOAD", "PCS.WM.I2.PAYLOAD"],
+    "queueLabels": {
+      "PCS.LA.I2.PAYLOAD": "LA",
+      "PCS.WM.I2.PAYLOAD": "WM"
+    }
+  },
+
+  "envelope": {
+    "_comment": "Values substituted into templates/envelope.xml. The Action element is what makes a message an ADD or a MODIFY. NOTE: ADD is space-padded to 6 characters in the real payloads (ADD followed by three spaces) to match the width of MODIFY. Do not trim it.",
+    "senderId": "SSM",
+    "destinationId": "ITM",
+    "actionAdd": "ADD   ",
+    "actionModify": "MODIFY"
+  },
+
+  "record": {
+    "_comment": "The record is fixed-width. enforceLength makes the generator fail if any edit changes the total length, which is the single most important guardrail here. Leave expectedLength at 0 to take the length from record-baseline.txt. If ADD and MODIFY records differ structurally rather than just by a few fields, drop a templates/record-baseline-add.txt in place and it will be used for ADD messages; otherwise both types start from the shared baseline.",
+    "enforceLength": true,
+    "expectedLength": 0
+  },
+
+  "domain": {
+    "_comment": "Known-good values for scenario generation. Origins are 4 chars space-padded - STL and FCL become 'STL ' and 'FCL '. Destinations are 5-digit numerics. PDCN units are stored x10 in a 6-digit field (2400 units -> 024000); pieces are the 3-digit integer part before the decimal (20 -> 020).",
+    "origins": ["STL", "FCL", "OHCO", "CRTV"],
+    "destinations": ["30500", "21200", "40920", "13733"],
+    "_valuesNote": "Use ONLY these lists. Other origins and destinations appear in the historical samples (LA, BLDV, JKSV, 70441, 93600, 41200, 41202) - do not use them. LA in particular should be STL.",
+    "defaultUnits": 2400,
+    "defaultPieces": 20
+  },
+
+  "fieldDefaults": {
+    "_comment": "field = value applied to EVERY scenario before its own overrides. Values may contain {{SHIPMENT_ID}} and {{SCENARIO_ID}}. Field names must exist in fieldmap.csv. The 8-digit shipment number appears TWICE in the record, at offsets 2 and 18, and the two must always match - that is why both are stamped here. Note SECOND_NUM at offset 10 also varies per shipment and is currently left at the baseline value; see TODO.",
+    "SHIP_NUM_A": "{{SHIPMENT_ID}}",
+    "SHIP_NUM_B": "{{SHIPMENT_ID}}"
+  },
+
+  "fieldDefaultsAdd": {
+    "_comment": "Applied to ADD messages only, after fieldDefaults and before scenario overrides. The baseline was captured from a MODIFY payload, so any in-record field that carries operation semantics - UPDATE_FLAG is the obvious candidate - must be set back to its ADD value here. Diff a real ADD against a real MODIFY to find them."
+  },
+
+  "fieldDefaultsModify": {
+    "_comment": "Applied to MODIFY messages only, after fieldDefaults and before scenario overrides."
+  },
+
+  "transportPaths": {
+    "_comment": "VERIFIED WORKING. There is no MQ client install on this image - only standalone MQ Explorer V7.5, no amqmdnet.dll and no amqsputc.exe. The transport is JAVA, using the MQ classes bundled in MQ Explorer plus its own JRE (IBM J9, Java 1.6.0). A put to PCS.LA.I2.PAYLOAD on STLSG182 succeeded and returned an MQ message id, which also confirms PUT authority. MqPut.class is prebuilt for Java 6 - see java/Bootstrap-AVD.ps1.",
+    "javaExe": "C:\\Program Files (x86)\\IBM\\WebSphere MQ Explorer\\jre\\jre\\bin\\java.exe",
+    "mqRoot": "C:\\Program Files (x86)\\IBM\\WebSphere MQ Explorer",
+    "javaClassDir": "java/classes",
+    "_classpathNote": "The classpath is every .jar under mqRoot whose full path contains 'com.ibm.mq'. That deliberately matches on PATH not filename, because MQ Explorer ships some dependencies inside directory-form plugins - connector.jar lives in plugins/com.ibm.mq.runtime.thirdparty_7.5.0.../lib/ and is REQUIRED (com.ibm.mq references javax.resource). A filename-only filter misses it. Add anything else needed to extraJars.",
+    "extraJars": [],
+    "mqDotNetDllPath": "",
+    "amqsputcPath": ""
+  },
+
+  "database": {
+    "_comment": "ORACLE, not SQL Server. Read-only account, so verification only - no cleanup through this connection. CONFIRMED: the 8-digit shipment number is held in MSG_ID. Oracle identifiers are case-sensitive when quoted; leave these unquoted-uppercase unless the schema really uses mixed case.",
+    "type": "oracle",
+    "host": "10.48.22.178",
+    "port": 3105,
+    "serviceName": "ORAT",
+    "user": "PCS_RO",
+    "password": "",
+    "schema": "",
+    "shipmentTable": "SHPM_T",
+    "legacyIdColumn": "MSG_ID",
+    "compareColumns": ["SHPM_ID", "SHPM_DESC", "MRGE_CSLD_SEQ_NUM"],
+    "oracleJdbcJar": "",
+    "javaExe": "",
+    "_jdbcNote": "oracleJdbcJar: path to ojdbc*.jar - SQL Developer ships one. javaExe: leave blank to reuse the MQ Explorer JRE (Java 6); set it to SQL Developer's own java.exe if the driver is ojdbc8 or newer, which needs Java 8+.",
+    "odpNetDllPath": "",
+    "_odpNote": "Optional path to Oracle.ManagedDataAccess.dll. If blank or not found, the scripts run in offline mode: they emit a .sql file for you to run in SQL Developer and read the results back from an exported CSV. Offline mode needs no driver and is the expected path on a locked-down image."
+  },
+
+  "idAllocation": {
+    "_comment": "8-digit shipment IDs. Reserve a block nobody else uses - a BOTH scenario consumes TWO ids, one per side. state/next_id.txt is the persisted watermark (SHARED by Quick-Test and the batch generator so they can never hand out the same id) and survives runs so an id is never recycled. [start, max] is the watermark band; New-ShipmentIds draws its random pool BELOW start ([min, start-1]) so a pool id can never collide with a watermark id.",
+    "start": 10450001,
+    "min": 10000000,
+    "max": 99999999
+  },
+
+  "timing": {
+    "_comment": "addToModifyDelaySeconds is the gap between a scenario's ADD and its MODIFY. scenarioGapSeconds is the pause before the next scenario starts. Both can be overridden per-scenario via the delay_seconds column.",
+    "addToModifyDelaySeconds": 30,
+    "scenarioGapSeconds": 5
+  }
+}
