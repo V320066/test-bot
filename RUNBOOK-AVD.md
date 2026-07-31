@@ -1,0 +1,160 @@
+# Runbook - moving to the AVD, setup, and daily use
+
+Everything here assumes the locked-down AVD: Windows PowerShell 5.1, no admin,
+MQ Explorer 7.5 as the only MQ software. All scripts are 5.1-compatible.
+
+## 1. Getting the folder onto the AVD
+
+1. **Zip the folder first, transfer the zip, extract on the AVD.** Never copy
+   the text files individually through mail/webforms - some channels re-encode
+   or convert line endings, and in this project a changed byte is a corrupted
+   payload. A zip preserves bytes exactly.
+2. Before zipping, delete the machine-local dirs: `out/` (old runs) and
+   `state/` (the Mac's id watermark - the AVD must grow its own). `java/build/`
+   can go too; the compiled classes are embedded in the installers.
+3. On the AVD, **unblock the zip before extracting**
+   (`Unblock-File .\test-bot.zip`), otherwise Windows stamps
+   mark-of-the-web on every extracted file and you get the "Run once" security
+   prompt on each script. If you forget:
+   `Get-ChildItem -Recurse -File | Unblock-File` inside the folder.
+4. Put the folder somewhere that survives the session. **AVD profiles may be
+   non-persistent** - if the folder (or just `state/`) vanishes, the id
+   watermark resets and previously used shipment ids would be handed out
+   again. See "Keep in mind" below for the safety nets.
+5. You use `powershell.exe` on the AVD (5.1), not `pwsh`. If execution policy
+   complains: `powershell -ExecutionPolicy Bypass -File .\Quick-Test.ps1 ...`
+
+The `tests/` folder is dev-side only (pwsh 7 + POSIX stubs); it will not run
+on the AVD and doesn't need to.
+
+## 2. One-time setup on the AVD
+
+### a. Install the transport classes
+
+```powershell
+cd java
+.\Bootstrap-AVD.ps1 -VerifyClasspath    # installs MqPut.class + checks jars/JRE
+cd ..
+.\Install-DbCheck.ps1                   # installs DbCheck.class
+```
+
+- `-VerifyClasspath` lists every jar matching the com.ibm.mq PATH rule and
+  confirms `connector.jar` is found - if it is missing, the first put dies
+  with `NoClassDefFoundError`, so check this now.
+- If the AVD still has the `MqPut.class` from the already-successful put,
+  Bootstrap leaves it alone (that class is proven; `-Force` overwrites).
+
+### b. Replace the synthetic baseline - THE critical step
+
+`templates/record-baseline.txt` in this folder is **synthetic**: offsets are
+right, data is not. Do not send real tests from it.
+
+```powershell
+.\Import-Sample.ps1 -SamplePath <a real MODIFY payload .xml>
+.\Show-Record.ps1            # verify every field lands where it should
+.\Show-Record.ps1 -Ruler     # full offset ruler if something looks off
+```
+
+- Get the sample by saving a real payload from MQ Explorer / your 29-payload
+  spreadsheet exports, unmodified - Import-Sample refuses non-UTF-8 files and
+  entities it can't decode rather than guessing.
+- Check the `UNVERIFIED` rows of `fieldmap.csv` against what Show-Record
+  displays (NUM_111, STATUS_122, SHIP_MODE_1/2, SAME_DAY_BEER_FLAG,
+  COMMODITY_*, CODE_217, STATUS_TEXT_226) and correct offsets/lengths there
+  if needed - it's data, not code.
+- If a real ADD differs structurally from a MODIFY:
+  `.\Import-Sample.ps1 -SamplePath <real ADD.xml> -Kind Add`, and put any
+  operation-semantics fields (UPDATE_FLAG etc., found by diffing a real
+  ADD/MODIFY pair) into `config.json` -> `fieldDefaultsAdd`.
+
+### c. Wire Oracle (recommended, but optional)
+
+Find SQL Developer's driver and point config at it:
+
+```powershell
+Get-ChildItem 'C:\...\sqldeveloper' -Recurse -Filter 'ojdbc*.jar'
+```
+
+- Set `database.oracleJdbcJar` in `config.json`.
+- If it's **ojdbc8 or newer** also set `database.javaExe` to SQL Developer's
+  own `java.exe` (the MQ Explorer JRE is only Java 6).
+- **No driver? Everything still works offline**: Verify-Ids/New-ShipmentIds
+  emit a `.sql` file to run in SQL Developer; export the result grid as CSV
+  and feed it back with `-ResultsCsv`. Quick-Test prints its query.
+
+### d. Smoke test, in order
+
+```powershell
+.\Quick-Test.ps1 -NoSend               # generate only; eyeball out\quick\...
+.\Quick-Test.ps1                       # one real shipment to the LA queue
+.\Quick-Test.ps1 -CheckOnly -ShipmentId <that id>   # did MSG_ID appear?
+```
+
+## 3. Daily use
+
+### Interactive (one shipment at a time)
+
+```powershell
+.\Quick-Test.ps1 -ModifyOrigin STL                   # change one thing on the MODIFY
+.\Quick-Test.ps1 -NonAlc N -Destination 30500        # plain switches hit both messages
+.\Quick-Test.ps1 -BothQueues                         # LA + WM, separate id each
+.\Quick-Test.ps1 -Matrix -BothQueues                 # all origin x destination pairs
+.\Quick-Test.ps1 -ModifyShipmentId 10459999          # never-added MODIFY shape
+.\Quick-Test.ps1 -Raw "CODE_217=ZZ"                  # any mapped field, literally
+```
+
+### Batch (the whole scenario matrix, unattended)
+
+```powershell
+.\New-ShipmentIds.ps1 -Count 40                      # optional verified id pool
+.\Generate-Payloads.ps1                              # scenarios.csv -> out\<RunId>\
+.\Test-Payload.ps1  -RunId <RunId>                   # REQUIRED - proves the payloads
+.\Verify-Ids.ps1    -Mode PreFlight -RunId <RunId>   # ids must not exist yet
+.\Send-Payloads.ps1 -RunId <RunId> -DryRun           # walk it first
+.\Send-Payloads.ps1 -RunId <RunId>
+.\Verify-Ids.ps1    -Mode PostRun  -RunId <RunId>    # ADDed ids must exist now
+```
+
+- Send refuses to run without a passing Test-Payload proof, and re-hashes
+  every file before sending - if a payload changed since verification it
+  stops. That is deliberate; regenerate instead of bypassing.
+- A failed ADD stops the whole run. Fix, then `-Resume` (skips everything
+  already OK). `-Only S03_ORIGIN_CHANGE` re-runs one scenario.
+- **Adding a scenario = adding a row to `scenarios.csv`.** Columns:
+  `fields` (both messages), `add_fields` / `modify_fields` / `modify2_fields`
+  (second MODIFY), `modify_ship_id` (`NEW` = never-added shape),
+  `delay_seconds`, `allow_invalid_dates`. Values may use `{{SHIPMENT_ID}}`,
+  `{{SCENARIO_ID}}`, `{{TODAY+n}}`.
+- The comparison is the deliverable: `out\<RunId>\runlog.csv` has
+  `LegacyShipNum` + UTC timestamps precisely so it joins against Datadog CSV
+  exports; each scenario's LA and WM sides differ only by shipment id.
+
+## 4. Keep in mind
+
+- **Whitespace is data.** Never open a payload or `templates/record-baseline*.txt`
+  in an editor that might trim/reformat - actually, just never save them from
+  an editor at all. Re-import with Import-Sample instead of hand-editing.
+- `ADD` is six characters (`ADD` + three spaces). Everything enforces this;
+  don't "fix" it.
+- Use only the allowed values: origins `STL FCL OHCO CRTV`, destinations
+  `30500 21200 40920 13733`, units/pieces `2400/20`. `LA`-the-origin is dead;
+  it means `STL`.
+- The date rule (future dates, delivery after pickup) is enforced;
+  `-AllowInvalidDates` / `allow_invalid_dates=Y` only for deliberate bad-date
+  scenarios.
+- Id budget: a `BOTH` scenario burns two ids, a never-added scenario one more
+  per side. Quick-Test and the batch share one watermark (`state\next_id.txt`)
+  so they can never collide; the random pool lives below `idAllocation.start`.
+- **If `state\` is ever lost** (non-persistent profile), the watermark resets
+  and old ids could be re-issued. Safety nets: batch runs always do
+  `Verify-Ids -Mode PreFlight` (existing ids fail the run), and the pool from
+  `New-ShipmentIds` is Oracle-verified. After a profile wipe, either restore
+  `state\` from a copy or raise `idAllocation.start` past anything already
+  used.
+- Never point config at a `*PR*` / `*BPR101` queue manager. The senders
+  refuse `*PR*` outright, but don't rely on it - those are Production.
+- `PCS_RO` is read-only: verification only, no cleanup through it.
+- Keep `out\<RunId>\` folders - they are the exact bytes sent, your evidence
+  when a difference shows up between the WebMethods and Logic Apps sides.
+- Open questions before leaning on certain fields: SECOND_NUM's meaning,
+  DATE_197's true rule, non-139 PDCN slot layouts (see TODO.md).
