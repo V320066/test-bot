@@ -23,6 +23,7 @@ function Invoke-NativeCommand {
     )
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
+    $prevConsoleIn = $null
     try {
         if ($PSBoundParameters.ContainsKey('StdIn')) {
             # PowerShell encodes pipeline input to a native program with
@@ -31,13 +32,36 @@ function Invoke-NativeCommand {
             # reads its stdin as UTF-8, so match it. The assignment is local to
             # this call's dynamic scope.
             $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+
+            # ...and that is NOT enough on its own. .NET builds the child
+            # process's stdin StreamWriter from [Console]::InputEncoding with
+            # AutoFlush on, so it emits that encoding's PREAMBLE the moment the
+            # writer is created - before our payload. On this AVD
+            # [Console]::InputEncoding is UTF-8 *with BOM* (codepage 65001,
+            # preamble EF BB BF), so DbCheck's readLine() returned U+FEFF
+            # followed by the password, and Oracle answered ORA-01017 for a
+            # credential that was completely correct. Swap in a preamble-free
+            # UTF-8 for the duration of the call. Verified with a stdin echo:
+            # with the BOM a 6-character password arrives as 7 characters.
+            try {
+                $prevConsoleIn = [Console]::InputEncoding
+                [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
+            } catch {
+                # Some hosts have no console attached and throw. Nothing to undo.
+                $prevConsoleIn = $null
+            }
             $out = $StdIn | & $Exe @Arguments 2>&1 | ForEach-Object { $_.ToString() }
         } else {
             $out = & $Exe @Arguments 2>&1 | ForEach-Object { $_.ToString() }
         }
         return [pscustomobject]@{ Output = @($out); ExitCode = $LASTEXITCODE }
     }
-    finally { $ErrorActionPreference = $prev }
+    finally {
+        $ErrorActionPreference = $prev
+        if ($null -ne $prevConsoleIn) {
+            try { [Console]::InputEncoding = $prevConsoleIn } catch { }
+        }
+    }
 }
 
 # ---------------------------------------------------------------- config / map
@@ -434,15 +458,32 @@ function Get-OracleTableRef {
     return [string]$db.shipmentTable
 }
 
+function Get-LegacyIdPrefix {
+    # COMM_DTL.MSG_ID stores the shipment number with a leading zero, so every
+    # lookup value is prefix + the 8-digit id. Absent/blank in older configs,
+    # in which case ids are used verbatim.
+    param($Config)
+    $db = $Config.database
+    $p = $db.PSObject.Properties['legacyIdPrefix']
+    if ($p -and $null -ne $p.Value) { return [string]$p.Value }
+    return ''
+}
+
+function ConvertTo-LegacyLookupId {
+    param($Config, [string]$Id)
+    return ((Get-LegacyIdPrefix -Config $Config) + $Id)
+}
+
 function Get-OfflineIdSql {
     # Oracle caps IN lists at 1000 expressions - chunk at 900 and OR the groups.
     param($Config, [string[]]$Ids)
     $table  = Get-OracleTableRef -Config $Config
     $column = [string]$Config.database.legacyIdColumn
+    $prefix = Get-LegacyIdPrefix -Config $Config
     $chunks = @()
     for ($i = 0; $i -lt $Ids.Count; $i += 900) {
         $end = [Math]::Min($i + 900, $Ids.Count) - 1
-        $vals = @($Ids[$i..$end] | ForEach-Object { "'$_'" }) -join ', '
+        $vals = @($Ids[$i..$end] | ForEach-Object { "'$prefix$_'" }) -join ', '
         $chunks += "$column IN ($vals)"
     }
     $where = $chunks -join "`n    OR "
@@ -477,19 +518,24 @@ function Invoke-DbCheckJava {
     $table  = Get-OracleTableRef -Config $Config
     $column = [string]$db.legacyIdColumn
 
+    $prefix = Get-LegacyIdPrefix -Config $Config
+
     $results = @()
     # Chunk per PROCESS to stay well under command-line length limits;
     # DbCheck also chunks its IN lists at 900 internally.
     for ($i = 0; $i -lt $Ids.Count; $i += 800) {
         $end = [Math]::Min($i + 800, $Ids.Count) - 1
-        $chunk = @($Ids[$i..$end])
+        # Query the PREFIXED form; report back the caller's bare 8-digit ids.
+        $chunk = @($Ids[$i..$end] | ForEach-Object { "$prefix$_" })
         $r = Invoke-NativeCommand -Exe $javaExe -StdIn $Password `
                 -Arguments (@('-cp', $cp, 'DbCheck', $url, [string]$db.user, $table, $column) + $chunk)
         if ($r.ExitCode -ne 0) { throw "DbCheck failed (exit $($r.ExitCode)): $($r.Output -join ' ')" }
         foreach ($line in $r.Output) {
             $m = [regex]::Match($line, '^(FOUND|MISSING)\s+(\S+)')
             if ($m.Success) {
-                $results += [pscustomobject]@{ Id = $m.Groups[2].Value; Found = ($m.Groups[1].Value -eq 'FOUND') }
+                $id = $m.Groups[2].Value
+                if ($prefix -and $id.StartsWith($prefix)) { $id = $id.Substring($prefix.Length) }
+                $results += [pscustomobject]@{ Id = $id; Found = ($m.Groups[1].Value -eq 'FOUND') }
             }
         }
     }
@@ -498,13 +544,20 @@ function Invoke-DbCheckJava {
 
 function Read-FoundIdsFromCsv {
     # Offline read-back: any 8-digit token in an exported CSV counts as a
-    # found MSG_ID. Tolerant of SQL Developer's various export shapes.
-    param([string]$Path)
+    # found id. Tolerant of SQL Developer's various export shapes.
+    # With a legacyIdPrefix in play the exported MSG_ID is the PREFIXED form
+    # ('010450003'), which is 9 digits and would never match a bare 8-digit
+    # pattern - so accept both and always return bare ids.
+    param([string]$Path, [string]$Prefix = '')
     if (-not (Test-Path $Path)) { throw "results CSV not found: $Path" }
     $found = @{}
     foreach ($line in [System.IO.File]::ReadAllLines($Path)) {
-        foreach ($m in [regex]::Matches($line, '(?<!\d)\d{8}(?!\d)')) {
-            $found[$m.Value] = $true
+        foreach ($m in [regex]::Matches($line, '\d+')) {
+            $tok = $m.Value
+            if ($tok.Length -eq 8) { $found[$tok] = $true; continue }
+            if ($Prefix -and $tok.Length -eq ($Prefix.Length + 8) -and $tok.StartsWith($Prefix)) {
+                $found[$tok.Substring($Prefix.Length)] = $true
+            }
         }
     }
     return $found

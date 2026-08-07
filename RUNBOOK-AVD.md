@@ -106,14 +106,45 @@ Get-ChildItem 'C:\...\sqldeveloper' -Recurse -Filter 'ojdbc*.jar'
 ### Batch (the whole scenario matrix, unattended)
 
 ```powershell
-.\New-ShipmentIds.ps1 -Count 40                      # optional verified id pool
+.\New-ShipmentIds.ps1 -Count 40                      # verified-absent id pool
 .\Generate-Payloads.ps1                              # scenarios.csv -> out\<RunId>\
 .\Test-Payload.ps1  -RunId <RunId>                   # REQUIRED - proves the payloads
 .\Verify-Ids.ps1    -Mode PreFlight -RunId <RunId>   # ids must not exist yet
 .\Send-Payloads.ps1 -RunId <RunId> -DryRun           # walk it first
 .\Send-Payloads.ps1 -RunId <RunId>
 .\Verify-Ids.ps1    -Mode PostRun  -RunId <RunId>    # ADDed ids must exist now
+.\Report-ShipmentIds.ps1 -CheckDb                    # what was used, for what
 ```
+
+### Never reusing a shipment id
+
+Three independent nets, in the order they fire:
+
+1. **`.\New-ShipmentIds.ps1 -Count <n>`** draws random ids from a band BELOW
+   the watermark, asks Oracle whether each already exists, drops the ones that
+   do, and writes the survivors to `state\id-pool.txt`. `Generate-Payloads`
+   consumes that pool before falling back to the watermark. Run it first and
+   the ids are screened before they are ever stamped into a payload.
+2. **`.\Verify-Ids.ps1 -Mode PreFlight`** re-checks the whole run's ids
+   immediately before sending and FAILS the run if any already exist.
+3. **The watermark** (`state\next_id.txt`) only ever climbs, and ids are burned
+   at allocation, so nothing is reissued even if a run fails.
+
+Generation itself stays offline (guardrail 11) - the Oracle screening happens
+in step 1 and step 2, never inside `Generate-Payloads`.
+
+### What ids have been used, and for what
+
+```powershell
+.\Report-ShipmentIds.ps1              # every id -> scenario, queue side, msg types
+.\Report-ShipmentIds.ps1 -CheckDb     # plus an EXISTS/absent column from Oracle
+```
+
+Covers both tools: batch runs via `manifest.csv` (scenario, description, queue
+label, and whether each message actually reached MQ per `runlog.csv`) and
+Quick-Test runs via the `<id>_<TYPE>.xml` filenames, which carry no scenario.
+Writes `out\shipment-id-report.csv`. Anything marked **EXISTS** has landed in
+the database and must never be issued again.
 
 - Send refuses to run without a passing Test-Payload proof, and re-hashes
   every file before sending - if a payload changed since verification it

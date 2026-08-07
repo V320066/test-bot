@@ -11,10 +11,24 @@ through MQ Explorer.
 made, with reasons. [SCENARIOS.md](SCENARIOS.md) catalogues the scenario
 shapes; [TODO.md](TODO.md) has the open wiring tasks and open questions.
 
-> **Before any real send:** `templates/record-baseline.txt` in this repo is
-> **synthetic** (structurally correct, not real data). Replace it with a real
-> record: `.\Import-Sample.ps1 -SamplePath <real MODIFY payload.xml>`, then
-> check the field map against it with `.\Show-Record.ps1`.
+> **First thing after cloning:** `templates/record-baseline.txt` is **not in
+> git** - it is data, and once a real payload is imported it holds a real
+> shipment record. Bootstrap a synthetic one (offsets correct, values
+> invented) so the harness and tests run:
+>
+> ```powershell
+> .\tools\New-SyntheticBaseline.ps1
+> ```
+>
+> **Before any real send,** replace it with a real record. The raw exports
+> hold several messages per file and the importer takes the first one, so
+> split first or you will silently import the ADD:
+>
+> ```powershell
+> .\tools\Split-Samples.ps1 -SourceDir <folder of raw exports>
+> .\Import-Sample.ps1 -SamplePath .\samples\<a single MODIFY>.xml
+> .\Show-Record.ps1
+> ```
 
 ## Day to day (interactive)
 

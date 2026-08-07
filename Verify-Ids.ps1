@@ -78,7 +78,7 @@ Write-Host "Verify-Ids  $Mode  ($($allIds.Count) id(s): $($addIds.Count) ADDed, 
 $found = $null   # hashtable id -> $true once we know
 
 if ($ResultsCsv) {
-    $found = Read-FoundIdsFromCsv -Path $ResultsCsv
+    $found = Read-FoundIdsFromCsv -Path $ResultsCsv -Prefix (Get-LegacyIdPrefix -Config $cfg)
     Write-Host "  read-back: $($found.Count) distinct id(s) present in $ResultsCsv" -ForegroundColor DarkGray
 }
 elseif (Test-DbCheckAvailable -Config $cfg -HarnessRoot $PSScriptRoot) {

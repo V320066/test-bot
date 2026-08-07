@@ -104,7 +104,9 @@ if ($ResultsCsv) {
         throw "no $candidatesPath - run .\New-ShipmentIds.ps1 -Count $Count first to create candidates, then bring back the CSV"
     }
     $candidates = @(Get-Content -Path $candidatesPath | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match '^\d{8}$' })
-    $found = Read-FoundIdsFromCsv -Path $ResultsCsv
+    # The exported MSG_ID values carry database.legacyIdPrefix, so strip it on
+    # the way back in - otherwise nothing matches and every taken id looks free.
+    $found = Read-FoundIdsFromCsv -Path $ResultsCsv -Prefix (Get-LegacyIdPrefix -Config $cfg)
     $free = @($candidates | Where-Object { -not $found.ContainsKey($_) })
     Write-Host "  candidates: $($candidates.Count), found in Oracle: $(@($candidates | Where-Object { $found.ContainsKey($_) }).Count), free: $($free.Count)" -ForegroundColor DarkGray
     if ($free.Count -lt $Count) {

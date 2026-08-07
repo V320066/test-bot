@@ -52,12 +52,18 @@ It '-MessageDate deterministically overrides the automatic DATE_197 stamp' {
 }
 
 It '-Modify* switches touch only the MODIFY message' {
-    $dir = Invoke-Quick 'modorigin' @{ ModifyOrigin = 'FCL' }
+    # Derive both ends from the baseline rather than hard-coding STL/FCL: the
+    # baseline is whatever real sample got imported, and if the target origin
+    # happened to equal it this test would pass while proving nothing.
+    $baseOrigin = Get-RecordField $baseline $fm 'ORIGIN_1'
+    $target = 'STL'
+    if ($baseOrigin.Trim() -eq 'STL') { $target = 'FCL' }
+    $dir = Invoke-Quick 'modorigin' @{ ModifyOrigin = $target }
     $add = Get-QuickRecord $dir '*_ADD.xml'
     $mod = Get-QuickRecord $dir '*_MODIFY.xml'
-    Assert-Equal 'STL ' (Get-RecordField $add $fm 'ORIGIN_1') 'ADD keeps baseline origin'
-    Assert-Equal 'FCL ' (Get-RecordField $mod $fm 'ORIGIN_1') 'MODIFY origin changed'
-    Assert-Equal 'FCL ' (Get-RecordField $mod $fm 'ORIGIN_2') 'both origin slots'
+    Assert-Equal $baseOrigin (Get-RecordField $add $fm 'ORIGIN_1') 'ADD keeps baseline origin'
+    Assert-Equal $target.PadRight(4) (Get-RecordField $mod $fm 'ORIGIN_1') 'MODIFY origin changed'
+    Assert-Equal $target.PadRight(4) (Get-RecordField $mod $fm 'ORIGIN_2') 'both origin slots'
 }
 
 It 'plain switches hit both messages (-NonAlc N)' {
@@ -137,7 +143,14 @@ It '-Count 0 fails fast instead of limping into an empty send' {
 }
 
 It '-CheckOnly with no driver prints the chunked SQL for SQL Developer' {
+    # Derive table/column/prefix from config rather than hard-coding SHPM_T -
+    # the real table turned out to be COMM_DTL and the id carries a leading
+    # zero, so a literal assertion here just breaks when config tells the truth.
+    $cfg    = Import-HarnessConfig -Path $TestConfig
+    $table  = [string]$cfg.database.shipmentTable
+    $column = [string]$cfg.database.legacyIdColumn
+    $prefix = Get-LegacyIdPrefix -Config $cfg
     $out = (& $qt -CheckOnly -ShipmentId 12345678 -ConfigPath $TestConfig 6>&1) -join "`n"
-    Assert-Match $out 'SELECT MSG_ID FROM SHPM_T' 'offline SQL printed'
-    Assert-Match $out "'12345678'" 'id quoted'
+    Assert-Match $out ("SELECT $column FROM $table") 'offline SQL printed'
+    Assert-Match $out "'${prefix}12345678'" 'id quoted, with the legacyIdPrefix applied'
 }

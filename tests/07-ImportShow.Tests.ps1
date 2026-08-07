@@ -50,7 +50,12 @@ It 'Show-Record passes a clean baseline' {
 }
 
 It 'Show-Record catches a broken origin pair and a bad date' {
-    $bad = Set-RecordField -Record $baseline -FieldMap $fm -Name 'ORIGIN_2' -Value 'FCL'
+    # Pick an origin that differs from whatever the imported baseline carries -
+    # hard-coding FCL here silently stopped breaking the pair the moment a real
+    # FCL sample became the baseline, and the test passed on the date check alone.
+    $other = 'FCL'
+    if ((Get-RecordField $baseline $fm 'ORIGIN_1').Trim() -eq 'FCL') { $other = 'STL' }
+    $bad = Set-RecordField -Record $baseline -FieldMap $fm -Name 'ORIGIN_2' -Value $other
     $bad = Set-RecordField -Record $bad -FieldMap $fm -Name 'PICKUP_DATE_1' -Value 'XXXXXXXX'
     $p = Join-Path $TestTmp 'bad-record.txt'
     Write-PayloadFile -Path $p -Content $bad

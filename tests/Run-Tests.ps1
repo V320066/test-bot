@@ -53,7 +53,12 @@ Set-Content -Path $fakeJar -Value 'fake'
 
 $mqStub = Join-Path $script:StubsDir 'mqput-stub.sh'
 $dbStub = Join-Path $script:StubsDir 'dbcheck-stub.sh'
-if (-not $IsWindows) {
+# $IsWindows only exists on PowerShell 6+. On 5.1 it is undefined, so a bare
+# "-not $IsWindows" is TRUE and sends us to /bin/chmod on the one platform that
+# certainly has no such thing. Default to Windows when the variable is absent.
+$onWindows = $true
+if (Test-Path 'variable:IsWindows') { $onWindows = $IsWindows }
+if (-not $onWindows) {
     & /bin/chmod +x $mqStub $dbStub | Out-Null
 }
 
@@ -63,6 +68,12 @@ function New-TestConfig {
     $cfg.transportPaths.javaExe = $mqStub
     $cfg.transportPaths.mqRoot = $mqRoot
     $cfg.transportPaths.javaClassDir = $classDir
+    # Blank the real Oracle driver inherited from config.json. Once someone
+    # wires a genuine ojdbc jar, "no driver configured" tests would otherwise
+    # find one and take the JDBC path instead of the offline path they exist
+    # to prove. TestConfigJdbc opts back in explicitly.
+    $cfg.database.oracleJdbcJar = ''
+    $cfg.database.javaExe = ''
     $cfg.timing.addToModifyDelaySeconds = 0
     $cfg.timing.scenarioGapSeconds = 0
     $cfg.idAllocation.start = 90000001

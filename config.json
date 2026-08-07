@@ -71,7 +71,7 @@
   },
 
   "database": {
-    "_comment": "ORACLE, not SQL Server. Read-only account, so verification only - no cleanup through this connection. CONFIRMED: the 8-digit shipment number is held in MSG_ID. Oracle identifiers are case-sensitive when quoted; leave these unquoted-uppercase unless the schema really uses mixed case.",
+    "_comment": "ORACLE, not SQL Server. Read-only account, so verification only - no cleanup through this connection. VERIFIED AGAINST THE LIVE DB 2026-08-06: there is no SHPM_T / LD_LEG_T / LD_LEG_DETL_T / ELMT_T anywhere PCS_RO can see - the earlier schema notes were wrong. PCS_RO sees exactly nine objects, the PCS communication tables, through private synonyms: COMM_DTL, COMM_DTL_ERR, COMM_DTL_HIST, COMM_DTL_MSG, COMM_DTL_MSG_TYP, COMM_HLTH_CHK, COMM_SEMAPHORE, COMM_STAT, TMS_COMM_DTL_ERR. Oracle identifiers are case-sensitive when quoted; leave these unquoted-uppercase.",
     "type": "oracle",
     "host": "10.48.22.178",
     "port": 3105,
@@ -79,11 +79,14 @@
     "user": "PCS_RO",
     "password": "",
     "schema": "",
-    "shipmentTable": "SHPM_T",
+    "shipmentTable": "COMM_DTL",
     "legacyIdColumn": "MSG_ID",
-    "compareColumns": ["SHPM_ID", "SHPM_DESC", "MRGE_CSLD_SEQ_NUM"],
-    "oracleJdbcJar": "",
-    "javaExe": "",
+    "_idNote": "COMM_DTL.MSG_ID holds the shipment number with a LEADING ZERO: it is '0' + the 8-digit shipment number, i.e. the record's first 9 characters (record offset 1 is a constant '0' on this traffic). legacyIdPrefix is prepended to every 8-digit id before the lookup; without it every id comes back MISSING. MSG_ID is a shared free-text column across integrations (VARCHAR2(30), millions of rows at lengths 8 and 9, plus GUIDs and free text), so match it exactly rather than with LIKE.",
+    "legacyIdPrefix": "0",
+    "_scopeNote": "IMPORTANT: this verifies that PCS RECEIVED the message and forwarded it - NOT that a shipment landed in TMS. PCS_RO cannot see shipment data at all. COMM_DTL_MSG.COMM_DTL_MSG_TXT (CLOB, joined on COMM_DTL_ID) holds the payload itself, tagged REC (received) or SNT (sent onward), if you need to prove the exact bytes that arrived.",
+    "compareColumns": ["COMM_STAT_CD", "COMM_MSG_TYP_TXT", "MSG_ORIGN_ID", "MSG_DEST_ID"],
+    "oracleJdbcJar": "C:\\Users\\V320066\\Desktop\\sqldeveloper-24.3.1.347.1826-x64\\sqldeveloper\\jdbc\\lib\\ojdbc11.jar",
+    "javaExe": "C:\\Users\\V320066\\Desktop\\sqldeveloper-24.3.1.347.1826-x64\\sqldeveloper\\jdk\\jre\\bin\\java.exe",
     "_jdbcNote": "oracleJdbcJar: path to ojdbc*.jar - SQL Developer ships one. javaExe: leave blank to reuse the MQ Explorer JRE (Java 6); set it to SQL Developer's own java.exe if the driver is ojdbc8 or newer, which needs Java 8+.",
     "odpNetDllPath": "",
     "_odpNote": "Optional path to Oracle.ManagedDataAccess.dll. If blank or not found, the scripts run in offline mode: they emit a .sql file for you to run in SQL Developer and read the results back from an exported CSV. Offline mode needs no driver and is the expected path on a locked-down image."

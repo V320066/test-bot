@@ -70,11 +70,20 @@ It 'baseline dates sit at their offsets with HHMMSS preserved after them' {
 }
 
 It 'baseline PDCN slot 1 is a coherent 139 slot (units x10, pieces = integer part)' {
+    # Assert the SHAPE, not specific values. This used to pin units to 024000
+    # and pieces to 020, which were the synthetic baseline's numbers - a real
+    # imported baseline carries whatever that shipment actually weighed, so
+    # value assertions here fail on exactly the baseline we want people to use.
+    # The real invariants are the segment framing and pieces = the decimal's
+    # integer part.
     Assert-Equal '139' (Get-RecordField $baseline $fm 'PDCN1_TYPE') 'type'
-    Assert-Equal '024000' (Get-RecordField $baseline $fm 'PDCN1_UNITS') 'units (2400 x10)'
-    Assert-Equal '020' (Get-RecordField $baseline $fm 'PDCN1_PIECES') 'pieces'
-    Assert-Match (Get-RecordField $baseline $fm 'PDCN1_DECIMAL') '^\d{3}\.\d{6}$' 'decimal'
     Assert-Equal '141' (Get-RecordField $baseline $fm 'PDCN1_END') 'trailer'
+    $units   = Get-RecordField $baseline $fm 'PDCN1_UNITS'
+    $decimal = Get-RecordField $baseline $fm 'PDCN1_DECIMAL'
+    $pieces  = Get-RecordField $baseline $fm 'PDCN1_PIECES'
+    Assert-Match $units '^\d{6}$' 'units are 6 digits (the x10 encoding)'
+    Assert-Match $decimal '^\d{3}\.\d{6}$' 'decimal'
+    Assert-Equal $decimal.Substring(0, 3) $pieces 'pieces must be the decimal''s integer part'
 }
 
 It 'envelope template carries exactly the four tokens and no trailing newline' {

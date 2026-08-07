@@ -160,18 +160,35 @@ function Invoke-Native {
     param([string]$Exe, [string[]]$Arguments, [string]$StdIn)
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
+    $prevConsoleIn = $null
     try {
         if ($PSBoundParameters.ContainsKey('StdIn')) {
             # 5.1 encodes pipeline input to native programs with $OutputEncoding
             # (default ASCII). DbCheck reads stdin as UTF-8 - match it.
             $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+            # And .NET builds the child's stdin StreamWriter from
+            # [Console]::InputEncoding with AutoFlush on, so it writes that
+            # encoding's PREAMBLE before our payload. Here that is UTF-8 WITH
+            # BOM, which prefixed the Oracle password with U+FEFF and produced
+            # ORA-01017 for a correct password. Use a preamble-free UTF-8.
+            try {
+                $prevConsoleIn = [Console]::InputEncoding
+                [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
+            } catch {
+                $prevConsoleIn = $null
+            }
             $out = $StdIn | & $Exe @Arguments 2>&1 | ForEach-Object { $_.ToString() }
         } else {
             $out = & $Exe @Arguments 2>&1 | ForEach-Object { $_.ToString() }
         }
         return [pscustomobject]@{ Output = @($out); ExitCode = $LASTEXITCODE }
     }
-    finally { $ErrorActionPreference = $prev }
+    finally {
+        $ErrorActionPreference = $prev
+        if ($null -ne $prevConsoleIn) {
+            try { [Console]::InputEncoding = $prevConsoleIn } catch { }
+        }
+    }
 }
 
 $cfg = Get-Content -Path $ConfigPath -Raw | ConvertFrom-Json
@@ -435,6 +452,13 @@ function Invoke-DbCheck {
     $column = [string]$db.legacyIdColumn
     $url    = "jdbc:oracle:thin:@//$($db.host):$($db.port)/$($db.serviceName)"
 
+    # COMM_DTL.MSG_ID stores the shipment number with a leading zero, so look
+    # up prefix + id. Absent/blank in older configs = ids used verbatim.
+    $prefix = ''
+    $pp = $db.PSObject.Properties['legacyIdPrefix']
+    if ($pp -and $null -ne $pp.Value) { $prefix = [string]$pp.Value }
+    $lookupIds = @($Ids | ForEach-Object { "$prefix$_" })
+
     Write-Host ''
     Write-Host "Checking $table.$column for $($Ids.Count) id(s)" -ForegroundColor Cyan
 
@@ -445,9 +469,9 @@ function Invoke-DbCheck {
         Write-Host ''
         # Oracle caps IN lists at 1000 expressions - chunk at 900 and OR the groups.
         $groups = @()
-        for ($ci = 0; $ci -lt $Ids.Count; $ci += 900) {
-            $ce = [Math]::Min($ci + 900, $Ids.Count) - 1
-            $groups += "$column IN (" + ((@($Ids[$ci..$ce]) | ForEach-Object { "'$_'" }) -join ', ') + ")"
+        for ($ci = 0; $ci -lt $lookupIds.Count; $ci += 900) {
+            $ce = [Math]::Min($ci + 900, $lookupIds.Count) - 1
+            $groups += "$column IN (" + ((@($lookupIds[$ci..$ce]) | ForEach-Object { "'$_'" }) -join ', ') + ")"
         }
         Write-Host "  SELECT $column FROM $table WHERE $($groups -join ' OR ');" -ForegroundColor White
         Write-Host ''
@@ -472,7 +496,7 @@ function Invoke-DbCheck {
 
     $cp = @($jdbcJar, $classDir) -join [IO.Path]::PathSeparator
     $r = Invoke-Native -Exe $javaExe -StdIn $script:DbPassword `
-            -Arguments (@('-cp', $cp, 'DbCheck', $url, [string]$db.user, $table, $column) + $Ids)
+            -Arguments (@('-cp', $cp, 'DbCheck', $url, [string]$db.user, $table, $column) + $lookupIds)
 
     foreach ($line in $r.Output) {
         $colour = if ($line -like 'FOUND*') { 'Green' } elseif ($line -like 'MISSING*') { 'Yellow' } else { 'Gray' }

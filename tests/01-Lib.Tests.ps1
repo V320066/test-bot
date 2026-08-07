@@ -100,8 +100,12 @@ It 'offline SQL chunks IN lists at 900 and ORs the groups (Oracle 1000 cap)' {
     $sql = Get-OfflineIdSql -Config $libCfg -Ids $ids
     Assert-Equal 3 ([regex]::Matches($sql, 'IN \(')).Count 'three groups for 2000 ids'
     Assert-Equal 2 ([regex]::Matches($sql, ' OR ')).Count 'two ORs'
-    Assert-True ($sql.IndexOf("'00000001'") -ge 0) 'ids quoted'
-    Assert-Match $sql 'SELECT MSG_ID FROM SHPM_T' 'table/column from config'
+    # Ids in the emitted SQL carry database.legacyIdPrefix (COMM_DTL.MSG_ID
+    # stores the shipment number with a leading zero), so build the expected
+    # literal from config instead of hard-coding it.
+    $prefix = Get-LegacyIdPrefix -Config $libCfg
+    Assert-True ($sql.IndexOf("'${prefix}00000001'") -ge 0) 'ids quoted, with the prefix applied'
+    Assert-Match $sql ("SELECT $($libCfg.database.legacyIdColumn) FROM $($libCfg.database.shipmentTable)") 'table/column from config'
 }
 
 It 'Reserve-ShipmentIds: watermark starts at config start and burns before use' {

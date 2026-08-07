@@ -82,6 +82,16 @@ Four hard-won rules. Preserve all of them:
    `$ErrorActionPreference = 'Stop'` (and `java -version` writes to stderr on
    success). Every external call goes through `Invoke-NativeCommand`, which
    drops to `Continue` for its duration.
+5. **A BOM will silently corrupt anything piped to a child process.** .NET
+   builds the child's stdin `StreamWriter` from `[Console]::InputEncoding`
+   with `AutoFlush` on, so it emits that encoding's PREAMBLE before your
+   payload. On this AVD `[Console]::InputEncoding` is UTF-8 **with BOM**, so
+   `DbCheck`'s `readLine()` received `﻿` + the password and Oracle
+   answered `ORA-01017` for a completely correct credential - for hours.
+   Setting `$OutputEncoding` alone does NOT fix this. `Invoke-NativeCommand`
+   (and Quick-Test's own `Invoke-Native`) now swap in a preamble-free UTF-8
+   for the duration of the call and restore it afterwards. If a piped secret
+   is ever mysteriously rejected, check the byte count first.
 
 ### MQ target
 
@@ -134,8 +144,18 @@ No `{{FIELD}}` templating inside the record. `fieldmap.csv` maps field name ->
 offset (1-based), length, justification, pad char. Every write is padded to
 exactly the field length; a value longer than its field **throws** rather than
 truncating. The `verified` column marks which offsets were confirmed against the
-29 real payloads and which are ASSUMED - verify assumed ones with
+real payloads and which are ASSUMED - verify assumed ones with
 `Show-Record.ps1` against a real sample before relying on them.
+
+The previously-ASSUMED offsets were checked against 15 real samples on
+2026-08-06. **Four were wrong** and are corrected: `NUM_111` is length 6 not 8,
+`COMMODITY_CODE` is at 219 not 146, `SHIP_MODE_2` is at 220 not 134, and
+`COMMODITY_TEXT` is at 223 not 138. All four originally pointed at regions that
+are blank in every real record, so `Show-Record.ps1` displayed them empty -
+that emptiness is the tell. `CODE_217` turns out to be a 2-char origin
+abbreviation (`FCL`->`FC`) that does *not* track an origin change on a MODIFY.
+`STATUS_TEXT_226` is still wrong: it overlaps `COMMODITY_TEXT` and must not be
+written - see TODO.md.
 
 ### Field semantics - confirmed against 29 real payloads
 
@@ -170,16 +190,39 @@ should be `STL`.
 ## Baseline record
 
 `templates/record-baseline.txt` is the byte-source of every generated record.
-**The file currently in the repo is SYNTHETIC** (built by
-`tools/New-SyntheticBaseline.ps1`) so the harness and tests run end to end.
-Before real sends, replace it with a real record:
+**It is now a REAL record** (imported 2026-08-06 from
+a real MODIFY under `samples/`), chosen because its origin `FCL` and
+destination `30500` are both on the approved lists and all four PDCN legs are
+populated. The synthetic file that preceded it (built by
+`tools/New-SyntheticBaseline.ps1`) is kept as `record-baseline.txt.bak-*`.
+
+To replace it again:
 
 ```
-.\Import-Sample.ps1 -SamplePath <real MODIFY payload.xml>
+.\tools\Split-Samples.ps1 -SourceDir <folder of raw exports>   # ALWAYS first
+.\Import-Sample.ps1 -SamplePath .\samples\<a single MODIFY>.xml
+.\Show-Record.ps1                                              # verify offsets
 ```
 
-If a real ADD differs structurally, import one with `-Kind Add` to create
-`templates/record-baseline-add.txt`; ADD messages then start from that.
+**Split before importing.** The real exports arrive as `.txt` files holding
+several messages back to back (ADD, MODIFY, sometimes DELETE), and
+`Get-PayloadRecord` takes the FIRST `<Data>` match - so `Import-Sample.ps1`
+pointed at a raw export silently imports the ADD and leaves the MODIFY
+baseline untouched. `Split-Samples.ps1` writes one message per file.
+
+**No `record-baseline-add.txt` is needed.** Diffing all five same-shipment
+ADD/MODIFY pairs in the real samples found no operation-semantics field - no
+`UPDATE_FLAG`, nothing that marks a record as an ADD rather than a MODIFY.
+Every differing byte is business data. ADD vs MODIFY lives entirely in the
+envelope's `<Action>`, which is why `config.json fieldDefaultsAdd` is empty.
+
+### A third action exists: DELETE
+
+Two real exports end with `<Action>DELETE</Action>` carrying a normal
+3341-char record, each targeting a *different* shipment from the ADD/MODIFY
+sequence before it. **The harness does not support DELETE** - `config.json`
+has only `actionAdd`/`actionModify` and `scenarios.csv` cannot request one.
+Whether it belongs in the comparison matrix is an open question (TODO.md).
 
 ## Database - Oracle
 
@@ -187,7 +230,7 @@ If a real ADD differs structurally, import one with `-Kind Add` to create
 |---|---|
 | Host / port / service | `10.48.22.178` / `3105` / `ORAT` |
 | User | `PCS_RO` - **read-only**, verification only |
-| Shipment column | **`MSG_ID`** holds the 8-digit shipment number (in `SHPM_T`) |
+| Shipment column | **`MSG_ID`** in **`COMM_DTL`**, holding **`0` + the 8-digit shipment number** |
 
 - Oracle, not SQL Server: `ALL_TAB_COLUMNS` not `INFORMATION_SCHEMA`, no bracket
   quoting, and an `IN` list caps at 1000 expressions - everything chunks at 900
@@ -200,9 +243,43 @@ If a real ADD differs structurally, import one with `-Kind Add` to create
   to run in SQL Developer and can read back an exported CSV
   (`-ResultsCsv`). Never make a driver mandatory.
 
-Schema in use: `SHPM_T` (`MSG_ID`, `SHPM_ID`, `SHPM_DESC`,
-`MRGE_CSLD_SEQ_NUM`), `LD_LEG_T` / `LD_LEG_DETL_T` (`LD_LEG_ID`, `CARR_CD`,
-`CUR_OPTLSTAT_ID`), `ELMT_T`.
+### The real schema - checked against the live database 2026-08-06
+
+The schema previously recorded here (`SHPM_T`, `LD_LEG_T`, `LD_LEG_DETL_T`,
+`ELMT_T`) **does not exist**. Nothing by those names is visible to `PCS_RO`.
+What the account can actually see is nine objects - the PCS *communication*
+tables, reached through private synonyms so they need no schema prefix:
+
+`COMM_DTL`, `COMM_DTL_ERR`, `COMM_DTL_HIST`, `COMM_DTL_MSG`,
+`COMM_DTL_MSG_TYP`, `COMM_HLTH_CHK`, `COMM_SEMAPHORE`, `COMM_STAT`,
+`TMS_COMM_DTL_ERR` (owned by `TMS`).
+
+- **`COMM_DTL`** is the message log: `COMM_DTL_ID`, `MSG_ID`, `MSG_ORIGN_ID`,
+  `MSG_DEST_ID`, `COMM_MSG_TYP_TXT`, `COMM_STAT_CD`, `PCS_RCVD_TSP`,
+  `PCS_SENT_TSP`, `CRLTN_ID`. Our traffic appears as
+  `MSG_ORIGN_ID='SSM'`, `MSG_DEST_ID='ITM'`, `COMM_STAT_CD='SNT'`.
+- **`MSG_ID` carries a leading zero.** It is `0` + the 8-digit shipment
+  number - the record's first 9 characters, since record offset 1 is a
+  constant `0` on this traffic. `config.json database.legacyIdPrefix` ("0")
+  is prepended before every lookup; without it every id reports MISSING.
+  Verified against live SSM->ITM rows and all 15 real samples.
+- `MSG_ID` is a shared free-text column across integrations (VARCHAR2(30):
+  millions of rows at lengths 8 and 9, plus `ID:<guid>` values and free-text
+  descriptions). Match it exactly, never with `LIKE`.
+- **`COMM_DTL_MSG.COMM_DTL_MSG_TXT`** is a CLOB holding the payload itself,
+  joined on `COMM_DTL_ID` and tagged `COMM_DTL_MSG_TYP_CD` = `REC` (what PCS
+  received) or `SNT` (what PCS sent onward). This is how to prove the exact
+  bytes that arrived.
+
+**What verification now means.** `PCS_RO` cannot see shipment data at all, so
+the harness proves *PCS received the message and forwarded it* - not that a
+shipment landed in TMS. That is a real narrowing of the original goal and no
+config change fixes it; it needs a different grant or account. It is still
+enough for the LA-vs-WM comparison, which is the actual deliverable.
+
+Note the `REC` rows are not XML: they read `SSM,ITM,MODIFY#<record>`, a flat
+form PCS converts to XML on the way out. Which form belongs on the MQ queue
+is worth confirming with the integration owner before leaning on this.
 
 ## Shipment ids
 

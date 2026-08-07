@@ -9,17 +9,17 @@ PICKUP_DATE_1,49,8,L,,YES,pickup YYYYMMDD - occurrence 1 of 4; HHMMSS after it i
 DELIVERY_DATE_1,63,8,L,,YES,delivery YYYYMMDD - occurrence 2 of 4
 PICKUP_DATE_2,77,8,L,,YES,pickup YYYYMMDD - occurrence 3 of 4
 DELIVERY_DATE_2,91,8,L,,YES,delivery YYYYMMDD - occurrence 4 of 4
-NUM_111,111,8,R,0,UNVERIFIED,offset taken from field name; length ASSUMED - verify with Show-Record.ps1 against a real sample
-STATUS_122,122,4,L,,UNVERIFIED,the PTNN before the non-alc flag; length ASSUMED
-SHIP_MODE_1,123,1,L,,UNVERIFIED,T or R; ASSUMED to be the 2nd char of the PTNNYNNN block
+NUM_111,111,6,R,0,YES,"6 digits at 111-116; 117-118 are always spaces so the old length of 8 was wrong. Verified across 15 real samples (varies per shipment: 041184 052880 104726 045362 020126)"
+STATUS_122,122,4,L,,YES,the PTNN before the non-alc flag - confirmed 122-125 across 15 samples (P->D on the commodity-change MODIFYs)
+SHIP_MODE_1,123,1,L,,YES,T or R - confirmed as the 2nd char of the PTNNYNNN block (T->R on SINGLE SHIPPING MODIFY)
 NON_ALC_FLAG,126,1,L,,YES,the Y in PTNNYNNN; Y = non-alcoholic N = alcoholic
-SAME_DAY_BEER_FLAG,127,1,L,,UNVERIFIED,immediately after NON_ALC_FLAG per handoff; Y/N/S
-SHIP_MODE_2,134,2,L,,UNVERIFIED,doubled shipping mode (TT / RR); offset ASSUMED
-COMMODITY_TEXT,138,8,L,,UNVERIFIED,DRY / REEFER / DRYDRAFT; offset+length ASSUMED
-COMMODITY_CODE,146,1,L,,UNVERIFIED,first letter of commodity; offset ASSUMED
+SAME_DAY_BEER_FLAG,127,1,L,,UNVERIFIED,immediately after NON_ALC_FLAG per handoff; Y/N/S. Position is consistent with the PTNNYNNN block but it is N in all 15 samples and never changes - value semantics still unconfirmed
 DATE_197,197,8,L,,YES,fifth date - looks like a message/transaction date; behaviour on MODIFY is an open question
-CODE_217,217,2,L,,UNVERIFIED,offset from field name; 2-char code (ZZ example); length ASSUMED
-STATUS_TEXT_226,226,10,L,,UNVERIFIED,offset from field name; length ASSUMED
+CODE_217,217,2,L,,YES,"2-char origin abbreviation at 217-218 (FCL->FC, JKSV->JK, BLDV->BV). NOTE: it does NOT follow an origin change on a MODIFY - it stayed FC when ORIGIN went FCL->STL, and BV when BLDV->OHCO. Leave it alone unless a scenario sets it"
+COMMODITY_CODE,219,1,L,,YES,"first letter of the commodity (D for DRY, R for REEFER) - was wrongly mapped to 146, which is blank in every real sample. Changed D->R alongside COMMODITY_TEXT DRY->REEFER"
+SHIP_MODE_2,220,2,L,,YES,"doubled shipping mode at 220-221 (TT / RR) - was wrongly mapped to 134, which is blank in every real sample. Went TT->RR on the SINGLE SHIPPING MODIFY, in step with SHIP_MODE_1 T->R"
+COMMODITY_TEXT,223,8,L,,YES,"DRY / REEFER / DRYDRAFT at 223-230, left-justified space-padded - was wrongly mapped to 138, which is blank in every real sample. DRYDRAFT is what proves the length is 8. Offset 222 is a '-' separator, not part of the field"
+STATUS_TEXT_226,226,10,L,,SUSPECT-OVERLAPS,"DANGER: 226-235 overlaps COMMODITY_TEXT (223-230). Offset was guessed from the field name; no real sample shows a distinct field here - the region is just COMMODITY_TEXT's padding tail. Writing this field WILL corrupt the commodity. Kept only because Quick-Test.ps1 -StatusText226 and tests/00-Baseline reference the name. Do not use until someone confirms what it is - see TODO.md"
 PDCN1_SLOT,242,31,L,,YES,whole leg slot 1 - safe regardless of segment type
 PDCN1_TYPE,242,3,L,,YES,segment type: 139 / 115 / 111 / 118 - sub-fields below assume 139 layout
 PDCN1_CODE,245,4,L,,YES,4-char code (139 layout)

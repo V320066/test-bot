@@ -10,8 +10,12 @@ It 'offline mode emits chunked SQL and instructions instead of failing (no drive
     $sqlPath = Join-Path $script:RunA 'verify-preflight.sql'
     Assert-True (Test-Path $sqlPath) 'sql emitted'
     $sql = [System.IO.File]::ReadAllText($sqlPath)
-    Assert-Equal 18 ([regex]::Matches($sql, "'\d{8}'")).Count 'all 18 run ids in the IN list'
-    Assert-Match $sql 'SELECT MSG_ID FROM SHPM_T'
+    # The literals are legacyIdPrefix + the 8-digit id, so match that width.
+    $cfgA   = Import-HarnessConfig -Path $TestConfig
+    $prefix = Get-LegacyIdPrefix -Config $cfgA
+    $width  = 8 + $prefix.Length
+    Assert-Equal 18 ([regex]::Matches($sql, "'\d{$width}'")).Count 'all 18 run ids in the IN list'
+    Assert-Match $sql ("SELECT $($cfgA.database.legacyIdColumn) FROM $($cfgA.database.shipmentTable)")
 }
 
 It 'PostRun with a read-back CSV passes when every ADDed id is present' {

@@ -5,8 +5,32 @@ out/
 # non-persistent, so this travels with the profile/folder copy, not with git.
 state/
 
+# Real payload samples, split one-message-per-file out of the source .txt
+# exports by tools/Split-Samples.ps1. Same reasoning as out/: this is real
+# shipment data, it stays on disk and travels with the folder, not with git.
+samples/
+
+# The raw multi-message payload exports as they arrive from the business.
+# Real shipment data - never commit these.
+Payloads/
+
+# THE BASELINE IS DATA, NOT CODE. Once a real payload is imported it holds a
+# real shipment record - ship number, origins, dates, weights - so it must not
+# leave the machine. It stays on disk and travels with the folder.
+# After cloning, bootstrap a safe synthetic one (offsets correct, values
+# invented), then optionally import a real payload over it:
+#     .\tools\New-SyntheticBaseline.ps1
+#     .\Import-Sample.ps1 -SamplePath .\samples\<a single MODIFY>.xml
+templates/record-baseline*
+
 # Compiled Java classes are installed by the bootstrap scripts, not committed.
 java/classes/
 java/build/
+
+# Visual Studio local state (includes Copilot code indices - several MB).
+.vs/
+
+# Machine-local Claude Code settings.
+.claude/settings.local.json
 
 .DS_Store
