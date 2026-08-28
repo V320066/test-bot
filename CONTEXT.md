@@ -285,6 +285,36 @@ shipment landed in TMS. That is a real narrowing of the original goal and no
 config change fixes it; it needs a different grant or account. It is still
 enough for the LA-vs-WM comparison, which is the actual deliverable.
 
+### The connection is CORRECT and WORKING - do not go looking for a fault
+
+Re-verified 2026-08-28. `PCS_RO`/`ORAT` connects fine, `COMM_DTL` is
+readable, shipment-id lookups work, and traffic is current (latest SSM
+message: 2026). Nothing is broken and nothing needs fixing here.
+
+What this database does NOT contain is the TMS *load* data - `LD_LEG_ID`,
+`CUR_OPTLSTAT_ID`, the carrier. That is not a grant that lapsed; the tables
+have never been in this instance. ORAT is the PCS integration database; TMS
+is the separate system behind `abus-tms-mulews-ts1.jdadelivers.com`.
+
+Message flow visible in `COMM_DTL` (2026-08-28), worth knowing:
+
+| Origin -> Destination | Notes |
+|---|---|
+| `SSM` -> `ITM` | our traffic; `MSG_ID` is always 9 chars (`'0'` + 8 digits) |
+| `ITM` -> `SSM` | **a reply channel exists**, also using the 9-char id |
+| `TMS` -> `PCS` | `MSG_ID` lengths 7, 10, 14, 16 |
+| `PCS` -> `ITM`, `PCS` -> `TMS` | |
+| `ITM` -> `PCS`, `ITM` -> `WMS`, `WMS` -> `ITM` | |
+
+`CRLTN_ID` is populated, so messages can be correlated. `COMM_DTL_MSG` uses
+only `REC` and `SNT`.
+
+**The reply channel was investigated as a way to recover the load id without
+TMS access, and it does not carry one.** A bounded scan of 100 `ITM -> SSM`
+reply bodies found no occurrence of `LoadID`, `SystemLoadID`, `LD_LEG` or
+even `LOAD`, and the known load id `23354896` appears nowhere in
+`COMM_DTL.MSG_ID`. So the load id cannot be harvested from PCS.
+
 Note the `REC` rows are not XML: they read `SSM,ITM,MODIFY#<record>`, a flat
 form PCS converts to XML on the way out. Which form belongs on the MQ queue
 is worth confirming with the integration owner before leaning on this.
