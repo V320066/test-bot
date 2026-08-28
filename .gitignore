@@ -14,6 +14,14 @@ samples/
 # Real shipment data - never commit these.
 Payloads/
 
+# The payload registry's audit trail: byte-exact copies of the raw exports
+# (payloads/raw/exports/) plus the single-message payloads split from them
+# (payloads/raw/), and the validation report over them. Real shipment data -
+# same policy as Payloads/ and samples/: on disk forever, never in git.
+# payloads/raw/ is READ-ONLY after import: nothing in the harness writes there.
+payloads/raw/
+payloads/raw-validation.csv
+
 # THE BASELINE IS DATA, NOT CODE. Once a real payload is imported it holds a
 # real shipment record - ship number, origins, dates, weights - so it must not
 # leave the machine. It stays on disk and travels with the folder.
