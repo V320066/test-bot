@@ -1,154 +1,165 @@
 -- explore-loadid.sql
 --
--- READ-ONLY exploratory queries. Nothing here writes, locks or commits.
+-- FIVE READ-ONLY QUERIES. Nothing here writes, locks or commits.
+-- Run them in order - each one's output tells you what to substitute into the
+-- next. Paste the results back and the harness can be wired up.
+--
+-- Run these under an account that can SEE THE TMS LOAD TABLES. PCS_RO cannot:
+-- verified against the live database on 2026-08-28, not one of LD_LEG_ID,
+-- CUR_OPTLSTAT_ID, CARR_CD, SHPM_ID, SCAC, CARRIER_CODE (or 19 other
+-- variants) is visible to it. Only MSG_ID matched, which is the COMM_DTL
+-- column already in use. That is why these have to be run by hand.
 --
 -- ===========================================================================
--- WHAT IS ALREADY CONFIRMED (2026-08-28) - do not re-derive these
+-- ALREADY CONFIRMED - do not spend time re-deriving these
 -- ===========================================================================
+--   LD_LEG_ID        IS SystemLoadID for the SOAP calls
+--   CUR_OPTLSTAT_ID  is the operational status column
+--   SystemPlanID     is the constant 9999 - not a column, not derived
+--   Status map: 300 Open, 305 Planned, 310 Tendered, 315 Tender Rejected,
+--               320 Tender Accepted, 325 Confirming, 330 Picked Up,
+--               335 In Transit, 340 Stopped, 345 Completed, 350 Closed,
+--               355 Canceled, 360 Deleted
 --
---   Load ID column            : LD_LEG_ID        <- this IS SystemLoadID
---   Operational status column : CUR_OPTLSTAT_ID
---   SystemPlanID              : the constant 9999. Not derived, not looked
---                               up, not a column. Already in config.json.
---
---   CUR_OPTLSTAT_ID map (all thirteen, already in config.json statusIdMap):
---     300 LL OPEN       Open              <- settable
---     305 LL PLANNED    Planned           <- settable (where an ADD lands)
---     310 LL TENDERED   Tendered          <- settable
---     315 LL TNDR REJ   Tender Rejected
---     320 LL TNDR ACPT  Tender Accepted   <- settable
---     325 LL LOADINGCN  Confirming
---     330 LL LOADED CN  Picked Up
---     335 LL INTRANSIT  In Transit
---     340 LL STOPPED    Stopped
---     345 LL COMPLETED  Completed
---     350 LL CLOSED     Closed
---     355 LL CANCELLED  Canceled
---     360 LL DELETE     Deleted
---
--- ===========================================================================
--- WHAT IS STILL UNKNOWN - this file exists for exactly these three things
--- ===========================================================================
---
---   (a) WHICH TABLE OR VIEW can the read-only account actually read that
---       exposes LD_LEG_ID and CUR_OPTLSTAT_ID? The COLUMN names are now
---       confirmed; the readable OBJECT is not. On 2026-08-06 the PCS_RO grant
---       could see exactly nine objects, all of them PCS *communication*
---       tables (COMM_DTL, COMM_DTL_ERR, COMM_DTL_HIST, COMM_DTL_MSG,
---       COMM_DTL_MSG_TYP, COMM_HLTH_CHK, COMM_SEMAPHORE, COMM_STAT,
---       TMS_COMM_DTL_ERR) - nothing named SHPM_T or LD_LEG%.
---
---   (b) THE JOIN PATH from the 8-digit shipment number the harness generates
---       to LD_LEG_ID. The shipment number reaches the DB as COMM_DTL.MSG_ID,
---       stored with a LEADING ZERO: '0' + the 8 digits.
---
---   (c) THE CARRIER COLUMN on that same readable object. The harness never
---       assigns carriers - the carrier is already on the load by the time it
---       is tendered - so processTenderAccept reads it at call time and FAILS
---       rather than defaulting. There is deliberately no fallback value.
---
--- Until (a), (b) and (c) are answered, Get-SystemLoadId throws naming the
--- missing grant, verification returns UNVERIFIED rather than a silent pass,
--- and -SystemLoadId / -CarrierCode are the manual interim path.
---
--- HOW TO USE THIS: run it in SQL Developer under an account that CAN see the
--- TMS load tables, then paste the results back. Replace &SHIPMENT with an
--- 8-digit shipment number the harness has sent.
+-- WHAT IS STILL UNKNOWN, and what each query below answers:
+--   Q1 -> which OBJECT exposes LD_LEG_ID and CUR_OPTLSTAT_ID
+--   Q2 -> that object's full column list (gives the join key AND the carrier)
+--   Q3 -> a real row, to confirm which column holds the shipment number
+--   Q4 -> the join itself, from the harness's 8-digit number to LD_LEG_ID
+--   Q5 -> a load sitting at PLANNED, as a safe candidate for the first
+--         real TS1 tender
 
 
 -- ===========================================================================
--- (a) WHICH OBJECT IS READABLE?
+-- Q1. WHICH OBJECT CARRIES BOTH COLUMNS?
 --
---     Run this FIRST. If nothing comes back, the answer is "this account
---     needs a different grant" rather than "the query is wrong", and the rest
---     of the file will not run either.
+--     Objects having BOTH LD_LEG_ID and CUR_OPTLSTAT_ID - that pair is what
+--     the harness needs, so anything with only one of them is a distraction.
+--     Expect one row, possibly a table and a view over it.
 --
---     Searching by COLUMN rather than by table name on purpose: the column
---     names are the confirmed part, and the object may well be a view or a
---     synonym under a name nobody has guessed yet.
+--     >>> Send me: owner, table_name.
 -- ===========================================================================
-SELECT owner, table_name, column_name, data_type, data_length
+SELECT owner,
+       table_name,
+       COUNT(*) AS matched_columns
   FROM all_tab_columns
  WHERE column_name IN ('LD_LEG_ID', 'CUR_OPTLSTAT_ID')
- ORDER BY owner, table_name, column_name;
-
--- Same question through the views/synonyms the account can actually reach.
-SELECT owner, object_name, object_type
-  FROM all_objects
- WHERE object_type IN ('TABLE', 'VIEW', 'SYNONYM', 'MATERIALIZED VIEW')
-   AND object_name IN (
-         SELECT DISTINCT table_name
-           FROM all_tab_columns
-          WHERE column_name IN ('LD_LEG_ID', 'CUR_OPTLSTAT_ID'))
- ORDER BY owner, object_name;
-
--- What CAN this account see at all? Useful when the two above come back empty.
-SELECT owner, object_name, object_type
-  FROM all_objects
- WHERE object_type IN ('TABLE', 'VIEW', 'SYNONYM')
- ORDER BY owner, object_name;
+ GROUP BY owner, table_name
+HAVING COUNT(*) = 2
+ ORDER BY owner, table_name;
 
 
 -- ===========================================================================
--- (c) THE CARRIER COLUMN
+-- Q2. THAT OBJECT'S COLUMNS
 --
---     Answered off the same object as (a). CARR_CD is the name from the old
---     handoff notes - confirm it, because a wrong guess here means either a
---     failed accept or, far worse, an accept against the WRONG carrier.
+--     Substitute the owner and table from Q1. This single result answers two
+--     of the three open questions at once: which column carries the shipment
+--     number (the join key), and which one is the carrier.
+--
+--     >>> Send me: the whole list. It is usually 20-60 rows. If it is huge,
+--         the filtered version underneath is enough.
 -- ===========================================================================
-SELECT owner, table_name, column_name, data_type, data_length
+SELECT column_name, data_type, data_length, nullable
   FROM all_tab_columns
- WHERE table_name IN (
-         SELECT DISTINCT table_name
-           FROM all_tab_columns
-          WHERE column_name = 'LD_LEG_ID')
-   AND (column_name LIKE '%CARR%' OR column_name LIKE '%SCAC%')
- ORDER BY owner, table_name, column_name;
+ WHERE owner      = '&OWNER_FROM_Q1'
+   AND table_name = '&TABLE_FROM_Q1'
+ ORDER BY column_id;
+
+-- If the full list is unwieldy, this narrows it to the likely candidates:
+SELECT column_name, data_type, data_length
+  FROM all_tab_columns
+ WHERE owner      = '&OWNER_FROM_Q1'
+   AND table_name = '&TABLE_FROM_Q1'
+   AND (   column_name LIKE '%CARR%'      -- the carrier
+        OR column_name LIKE '%SCAC%'
+        OR column_name LIKE '%SHPM%'      -- the shipment number
+        OR column_name LIKE '%SHIP%'
+        OR column_name LIKE '%MSG%'
+        OR column_name LIKE '%REF%'
+        OR column_name LIKE '%EXT%'
+        OR column_name LIKE '%LD_LEG%'    -- the load id
+        OR column_name LIKE '%OPTLSTAT%') -- the status
+ ORDER BY column_name;
 
 
 -- ===========================================================================
--- (b) THE JOIN PATH: 8-digit shipment number -> LD_LEG_ID
+-- Q3. ONE REAL ROW
 --
---     Fill <READABLE_OBJECT> in from (a) before running these.
--- ===========================================================================
-
--- b1. The shipment number as the DB stores it: '0' + the 8 digits.
-SELECT COMM_DTL_ID, MSG_ID, MSG_ORIGN_ID, MSG_DEST_ID,
-       COMM_MSG_TYP_TXT, COMM_STAT_CD, PCS_RCVD_TSP, CRLTN_ID
-  FROM COMM_DTL
- WHERE MSG_ID = '0&SHIPMENT';
-
--- b2. Which columns on the readable object could carry a shipment number?
---     The join key is the thing to find here.
--- SELECT column_name, data_type, data_length
---   FROM all_tab_columns
---  WHERE table_name = '<READABLE_OBJECT>'
---  ORDER BY column_id;
-
--- b3. The candidate lookup. EXACTLY ONE row must come back per shipment -
---     Get-SystemLoadId refuses to guess when a shipment resolves to more than
---     one load id, so a duplicate here is a real answer, not a nuisance.
--- SELECT LD_LEG_ID, CUR_OPTLSTAT_ID, <CARRIER_COLUMN>
---   FROM <READABLE_OBJECT>
---  WHERE <SHIPMENT_COLUMN> = '&SHIPMENT';
-
--- b4. Sanity check from the other end. 23354896 is the one load id observed
---     in the wild; it is 8 digits, which is what made LD_LEG_ID the likely
---     source of SystemLoadID in the first place.
--- SELECT LD_LEG_ID, CUR_OPTLSTAT_ID, <CARRIER_COLUMN>
---   FROM <READABLE_OBJECT>
---  WHERE LD_LEG_ID = 23354896;
-
-
--- ===========================================================================
--- CONFIRMATION: the status map against live data
+--     23354896 is the only load id ever observed in the wild, so it is the
+--     natural anchor. Seeing one populated row makes the join key obvious:
+--     whichever column holds an 8- or 9-digit shipment-shaped value is the
+--     one the harness needs.
 --
---     Not needed to unblock anything - the map is already confirmed - but a
---     cheap sanity check that the values in use match the thirteen above.
---     Anything outside that set means the map has grown and config.json
---     statusIdMap needs the new row, or a poll will report UNMAPPED(<id>).
+--     If that id no longer exists, use the fallback underneath instead.
+--
+--     >>> Send me: the row. Redact anything commercially sensitive - I only
+--         need the column NAMES and the SHAPE of the values.
 -- ===========================================================================
--- SELECT CUR_OPTLSTAT_ID, COUNT(*) AS rows_with_it
---   FROM <READABLE_OBJECT>
---  GROUP BY CUR_OPTLSTAT_ID
---  ORDER BY CUR_OPTLSTAT_ID;
+SELECT *
+  FROM &OWNER_FROM_Q1..&TABLE_FROM_Q1
+ WHERE LD_LEG_ID = 23354896;
+
+-- Fallback if 23354896 is gone - any five recent loads will do:
+SELECT *
+  FROM &OWNER_FROM_Q1..&TABLE_FROM_Q1
+ WHERE ROWNUM <= 5;
+
+
+-- ===========================================================================
+-- Q4. THE JOIN, PROVEN
+--
+--     Substitute the shipment-number column you spotted in Q2/Q3, and an
+--     8-digit shipment number the harness has actually sent.
+--
+--     TWO THINGS MATTER HERE:
+--       1. does the value need the leading zero? COMM_DTL.MSG_ID stores it
+--          as '0' + the 8 digits, and the load table may or may not.
+--       2. does EXACTLY ONE row come back? The harness refuses to guess when
+--          a shipment resolves to more than one load id, so a duplicate is a
+--          real answer, not a nuisance.
+--
+--     >>> Send me: the row count, and the LD_LEG_ID / status / carrier values.
+-- ===========================================================================
+SELECT &SHIPMENT_COLUMN_FROM_Q2 AS shipment_ref,
+       LD_LEG_ID,
+       CUR_OPTLSTAT_ID,
+       &CARRIER_COLUMN_FROM_Q2  AS carrier
+  FROM &OWNER_FROM_Q1..&TABLE_FROM_Q1
+ WHERE &SHIPMENT_COLUMN_FROM_Q2 = '&SHIPMENT_8_DIGITS';
+
+-- ...and the same with the leading zero, in case that is the stored form:
+SELECT &SHIPMENT_COLUMN_FROM_Q2 AS shipment_ref,
+       LD_LEG_ID,
+       CUR_OPTLSTAT_ID,
+       &CARRIER_COLUMN_FROM_Q2  AS carrier
+  FROM &OWNER_FROM_Q1..&TABLE_FROM_Q1
+ WHERE &SHIPMENT_COLUMN_FROM_Q2 = '0&SHIPMENT_8_DIGITS';
+
+
+-- ===========================================================================
+-- Q5. A SAFE CANDIDATE FOR THE FIRST REAL TS1 CALL
+--
+--     A load already sitting at PLANNED (305) WITH a carrier on it is exactly
+--     what the first real processTender needs: nothing else has to work
+--     first, and the carrier is already there for a later accept.
+--
+--     Also worth a glance: the status distribution confirms the map above
+--     matches live data. Anything outside 300-360 means the map has grown and
+--     config.json statusIdMap needs the extra row.
+--
+--     >>> Send me: two or three LD_LEG_IDs at 305, plus their carriers.
+--         Pick ones nobody minds us tendering - this WILL change real state.
+-- ===========================================================================
+SELECT LD_LEG_ID,
+       CUR_OPTLSTAT_ID,
+       &CARRIER_COLUMN_FROM_Q2 AS carrier
+  FROM &OWNER_FROM_Q1..&TABLE_FROM_Q1
+ WHERE CUR_OPTLSTAT_ID = 305                       -- Planned
+   AND &CARRIER_COLUMN_FROM_Q2 IS NOT NULL
+   AND ROWNUM <= 5;
+
+-- Status distribution, as a sanity check on the map:
+SELECT CUR_OPTLSTAT_ID, COUNT(*) AS loads
+  FROM &OWNER_FROM_Q1..&TABLE_FROM_Q1
+ GROUP BY CUR_OPTLSTAT_ID
+ ORDER BY CUR_OPTLSTAT_ID;
