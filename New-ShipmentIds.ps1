@@ -129,7 +129,8 @@ if ($SkipDbCheck) {
 
 if (Test-DbCheckAvailable -Config $cfg -HarnessRoot $PSScriptRoot) {
     if (-not $PSBoundParameters.ContainsKey('DbPassword')) {
-        $DbPassword = Get-DbPasswordInteractive -User ([string]$cfg.database.user)
+        # env TMS_DB_PASSWORD -> Windows Credential Manager -> prompt (in memory only)
+        $DbPassword = Get-DbPassword -Config $cfg
     }
     $free = @()
     $rounds = 0

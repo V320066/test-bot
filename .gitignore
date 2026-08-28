@@ -33,4 +33,12 @@ java/build/
 # Machine-local Claude Code settings.
 .claude/settings.local.json
 
+# Environment files, spreadsheets, run logs and Python caches - local data,
+# never committed. (The DB password itself never touches disk at all - it comes
+# from TMS_DB_PASSWORD, Windows Credential Manager, or an in-memory prompt.)
+.env
+*.xlsx
+logs/
+__pycache__/
+
 .DS_Store

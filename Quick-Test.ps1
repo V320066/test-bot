@@ -193,6 +193,105 @@ function Invoke-Native {
 
 $cfg = Get-Content -Path $ConfigPath -Raw | ConvertFrom-Json
 
+# =============================================================== run log
+# Self-contained copies of the lib's logging helpers (this script must stay
+# copyable on its own). One line per MQ put (with the returned message id) and
+# per DB query, under config logging.dir. Credentials are NEVER logged.
+function Get-QtLogSetting {
+    param([string]$Name, $Default)
+    $lp = $cfg.PSObject.Properties['logging']
+    if ($lp -and $lp.Value) {
+        $p = $lp.Value.PSObject.Properties[$Name]
+        if ($p -and $null -ne $p.Value -and "$($p.Value)" -ne '') { return $p.Value }
+    }
+    return $Default
+}
+
+function Get-QtTruncated {
+    param([AllowEmptyString()][AllowNull()][string]$Text)
+    if ($null -eq $Text) { return '' }
+    # One log entry = one line: flatten any newlines in the logged text.
+    $Text = $Text.Replace("`r", ' ').Replace("`n", ' ')
+    $max = [int](Get-QtLogSetting -Name 'payloadTruncateLength' -Default 200)
+    if ($max -le 0) { return "[body omitted - $($Text.Length) chars]" }
+    if ($Text.Length -gt $max) { return ($Text.Substring(0, $max) + "...[truncated, $($Text.Length) chars total]") }
+    return $Text
+}
+
+function Write-QtLog {
+    # Logging must never break a send - failures degrade to a warning.
+    param([string]$Message)
+    try {
+        $dir = [string](Get-QtLogSetting -Name 'dir' -Default 'logs')
+        if (-not [System.IO.Path]::IsPathRooted($dir)) { $dir = Join-Path $PSScriptRoot $dir }
+        if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        $path = Join-Path $dir ('harness-' + [datetime]::UtcNow.ToString('yyyyMMdd') + '.log')
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        $stamp = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        [System.IO.File]::AppendAllText($path, ($stamp + '  ' + $Message + [Environment]::NewLine), $utf8)
+    } catch {
+        Write-Host "  warning: could not write run log: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+}
+
+function Get-QtCredManPassword {
+    # Windows Credential Manager lookup (generic credential, as created by
+    # cmdkey /generic:<target> /user:<user> /pass). $null when absent or the
+    # API is unavailable (Mac dev box) - the caller falls through to a prompt.
+    param([string]$Target)
+    if (-not $Target) { return $null }
+    try {
+        if (-not ('HarnessCredMan' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class HarnessCredMan
+{
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct CREDENTIAL
+    {
+        public uint Flags;
+        public uint Type;
+        public string TargetName;
+        public string Comment;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+        public uint CredentialBlobSize;
+        public IntPtr CredentialBlob;
+        public uint Persist;
+        public uint AttributeCount;
+        public IntPtr Attributes;
+        public string TargetAlias;
+        public string UserName;
+    }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CredReadW(string target, uint type, uint flags, out IntPtr credPtr);
+
+    [DllImport("advapi32.dll")]
+    private static extern void CredFree(IntPtr cred);
+
+    public static string GetPassword(string target)
+    {
+        IntPtr p;
+        if (!CredReadW(target, 1 /* CRED_TYPE_GENERIC */, 0, out p)) { return null; }
+        try
+        {
+            CREDENTIAL c = (CREDENTIAL)Marshal.PtrToStructure(p, typeof(CREDENTIAL));
+            if (c.CredentialBlob == IntPtr.Zero || c.CredentialBlobSize == 0) { return null; }
+            return Marshal.PtrToStringUni(c.CredentialBlob, (int)(c.CredentialBlobSize / 2));
+        }
+        finally { CredFree(p); }
+    }
+}
+'@
+        }
+        return [HarnessCredMan]::GetPassword($Target)
+    } catch {
+        return $null
+    }
+}
+
 Write-Host ''
 Write-Host 'Quick-Test  [build 4 - generate -> send -> check]' -ForegroundColor White
 Write-Host ''
@@ -474,6 +573,7 @@ function Invoke-DbCheck {
             $groups += "$column IN (" + ((@($lookupIds[$ci..$ce]) | ForEach-Object { "'$_'" }) -join ', ') + ")"
         }
         Write-Host "  SELECT $column FROM $table WHERE $($groups -join ' OR ');" -ForegroundColor White
+        Write-QtLog ("DB QUERY (offline SQL emitted) table=$table column=$column idCount=$($lookupIds.Count) sql=" + (Get-QtTruncated -Text "SELECT $column FROM $table WHERE $($groups -join ' OR ');"))
         Write-Host ''
         Write-Host 'Set database.oracleJdbcJar in config.json to run it from here instead.' -ForegroundColor DarkGray
         Write-Host 'SQL Developer ships one - look for ojdbc*.jar under its install folder.' -ForegroundColor DarkGray
@@ -487,6 +587,20 @@ function Invoke-DbCheck {
         throw "DbCheck.class missing from $classDir - run .\Install-DbCheck.ps1"
     }
 
+    # Password resolution, in this order: 1) TMS_DB_PASSWORD environment
+    # variable, 2) Windows Credential Manager (database.credentialTarget,
+    # default TMS_DB), 3) interactive prompt cached for this session only.
+    # Never written to disk, never logged. -DbPassword bypasses the chain.
+    if (-not $script:DbPassword) {
+        $envPw = [Environment]::GetEnvironmentVariable('TMS_DB_PASSWORD')
+        if ($envPw) { $script:DbPassword = $envPw }
+    }
+    if (-not $script:DbPassword) {
+        $target = 'TMS_DB'
+        $tp = $db.PSObject.Properties['credentialTarget']
+        if ($tp -and $tp.Value) { $target = [string]$tp.Value }
+        $script:DbPassword = Get-QtCredManPassword -Target $target
+    }
     if (-not $script:DbPassword) {
         $sec = Read-Host "Oracle password for $($db.user)" -AsSecureString
         $b   = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
@@ -495,12 +609,22 @@ function Invoke-DbCheck {
     }
 
     $cp = @($jdbcJar, $classDir) -join [IO.Path]::PathSeparator
+    # Run log: every DB query. The password travels via stdin and is
+    # deliberately absent from this line.
+    Write-QtLog ("DB QUERY url=$url user=$($db.user) table=$table column=$column idCount=$($lookupIds.Count) ids=" + (Get-QtTruncated -Text ($lookupIds -join ',')))
     $r = Invoke-Native -Exe $javaExe -StdIn $script:DbPassword `
             -Arguments (@('-cp', $cp, 'DbCheck', $url, [string]$db.user, $table, $column) + $lookupIds)
 
+    $qtFound = 0; $qtMissing = 0
     foreach ($line in $r.Output) {
+        if ($line -like 'FOUND*') { $qtFound++ } elseif ($line -like 'MISSING*') { $qtMissing++ }
         $colour = if ($line -like 'FOUND*') { 'Green' } elseif ($line -like 'MISSING*') { 'Yellow' } else { 'Gray' }
         Write-Host "  $line" -ForegroundColor $colour
+    }
+    if ($r.ExitCode -ne 0) {
+        Write-QtLog ("DB QUERY FAIL exit=$($r.ExitCode) detail=" + (Get-QtTruncated -Text ($r.Output -join ' ')))
+    } else {
+        Write-QtLog ("DB QUERY OK table=$table found=$qtFound missing=$qtMissing")
     }
 }
 
@@ -583,9 +707,19 @@ function Send-One {
             $QueueName, $PayloadPath)
 
     $text = ($r.Output -join ' ')
-    if ($r.ExitCode -ne 0) { throw "put failed: $text" }
+    # Run log: every put, with the returned message id and a truncated body.
+    $bodyLog = ''
+    try {
+        $bodyLog = Get-QtTruncated -Text ([System.IO.File]::ReadAllText($PayloadPath, (New-Object System.Text.UTF8Encoding($false))))
+    } catch { $bodyLog = "[unreadable: $($_.Exception.Message)]" }
+    if ($r.ExitCode -ne 0) {
+        Write-QtLog ("MQ PUT FAIL qmgr=$($cfg.mq.queueManager) queue=$QueueName file=$PayloadPath error=$text body=$bodyLog")
+        throw "put failed: $text"
+    }
     $m = [regex]::Match($text, 'OK\s+([0-9a-fA-F]+)')
-    return $(if ($m.Success) { $m.Groups[1].Value } else { '' })
+    $msgId = $(if ($m.Success) { $m.Groups[1].Value } else { '' })
+    Write-QtLog ("MQ PUT OK qmgr=$($cfg.mq.queueManager) queue=$QueueName msgid=$msgId file=$PayloadPath body=$bodyLog")
+    return $msgId
 }
 
 $sentIds = @()

@@ -83,7 +83,8 @@ if ($ResultsCsv) {
 }
 elseif (Test-DbCheckAvailable -Config $cfg -HarnessRoot $PSScriptRoot) {
     if (-not $PSBoundParameters.ContainsKey('DbPassword')) {
-        $DbPassword = Get-DbPasswordInteractive -User ([string]$cfg.database.user)
+        # env TMS_DB_PASSWORD -> Windows Credential Manager -> prompt (in memory only)
+        $DbPassword = Get-DbPassword -Config $cfg
     }
     $found = @{}
     foreach ($r in @(Invoke-DbCheckJava -Config $cfg -HarnessRoot $PSScriptRoot -Ids $allIds -Password $DbPassword)) {

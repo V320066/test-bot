@@ -152,7 +152,8 @@ if ($CheckDb -and $report.Count -gt 0) {
     }
     else {
         if (-not $PSBoundParameters.ContainsKey('DbPassword')) {
-            $DbPassword = Get-DbPasswordInteractive -User ([string]$cfg.database.user)
+            # env TMS_DB_PASSWORD -> Windows Credential Manager -> prompt (in memory only)
+            $DbPassword = Get-DbPassword -Config $cfg
         }
         $ids = @($report | ForEach-Object { $_.ShipmentId } | Sort-Object -Unique)
         Write-Host "  checking $($ids.Count) distinct id(s) against $(Get-OracleTableRef -Config $cfg).$($cfg.database.legacyIdColumn)..." -ForegroundColor DarkGray

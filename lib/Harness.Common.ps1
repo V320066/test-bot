@@ -11,6 +11,57 @@
     BOM, and a BOM corrupts the payload).
 #>
 
+# Session-only cache for the interactively-prompted DB password (StrictMode
+# requires it to exist before first read). In memory only - never on disk.
+$script:HarnessDbPassword = $null
+
+# ---------------------------------------------------------------- file run log
+# One line per MQ put (with the returned message id) and per DB query, under
+# config logging.dir (default 'logs', gitignored). Payload bodies are truncated
+# to logging.payloadTruncateLength. Credentials are NEVER logged.
+function Get-HarnessLogSetting {
+    param($Config, [string]$Name, $Default)
+    if ($Config) {
+        $lp = $Config.PSObject.Properties['logging']
+        if ($lp -and $lp.Value) {
+            $p = $lp.Value.PSObject.Properties[$Name]
+            if ($p -and $null -ne $p.Value -and "$($p.Value)" -ne '') { return $p.Value }
+        }
+    }
+    return $Default
+}
+
+function Get-LogTruncated {
+    # Truncate a payload body (or any long text) for a log line.
+    param($Config, [AllowEmptyString()][AllowNull()][string]$Text)
+    if ($null -eq $Text) { return '' }
+    # One log entry = one line: flatten any newlines in the logged text.
+    $Text = $Text.Replace("`r", ' ').Replace("`n", ' ')
+    $max = [int](Get-HarnessLogSetting -Config $Config -Name 'payloadTruncateLength' -Default 200)
+    if ($max -le 0) { return "[body omitted - $($Text.Length) chars]" }
+    if ($Text.Length -gt $max) { return ($Text.Substring(0, $max) + "...[truncated, $($Text.Length) chars total]") }
+    return $Text
+}
+
+function Write-HarnessLog {
+    # Appends one UTC-stamped line to logs/harness-YYYYMMDD.log. Logging must
+    # never break a send, so failures degrade to a console warning.
+    param($Config, [string]$Message)
+    try {
+        $dir = [string](Get-HarnessLogSetting -Config $Config -Name 'dir' -Default 'logs')
+        if (-not [System.IO.Path]::IsPathRooted($dir)) {
+            # $PSScriptRoot here is lib/; the harness root is its parent.
+            $dir = Join-Path (Split-Path $PSScriptRoot -Parent) $dir
+        }
+        if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        $path = Join-Path $dir ('harness-' + [datetime]::UtcNow.ToString('yyyyMMdd') + '.log')
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::AppendAllText($path, ((Get-UtcTimestamp) + '  ' + $Message + [Environment]::NewLine), $utf8)
+    } catch {
+        Write-Host "  warning: could not write run log: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+}
+
 # ---------------------------------------------------------------- native calls
 # Native programs write to stderr routinely; with $ErrorActionPreference='Stop'
 # PowerShell turns that into a terminating error (java -version writes its
@@ -444,10 +495,20 @@ function Send-MqPayload {
             [string]$Config.mq.channel, [string]$Config.mq.characterSet, $user,
             $QueueName, $PayloadPath)
     $text = ($r.Output -join ' ')
-    if ($r.ExitCode -ne 0) { throw "MQ put failed (exit $($r.ExitCode)): $text" }
+    # Run log: every put, with the returned message id and a truncated body.
+    $bodyLog = ''
+    try {
+        $bodyLog = Get-LogTruncated -Config $Config -Text ([System.IO.File]::ReadAllText($PayloadPath, (New-Object System.Text.UTF8Encoding($false))))
+    } catch { $bodyLog = "[unreadable: $($_.Exception.Message)]" }
+    if ($r.ExitCode -ne 0) {
+        Write-HarnessLog -Config $Config -Message ("MQ PUT FAIL qmgr=$($Config.mq.queueManager) queue=$QueueName file=$PayloadPath error=$text body=$bodyLog")
+        throw "MQ put failed (exit $($r.ExitCode)): $text"
+    }
     $m = [regex]::Match($text, 'OK\s+([0-9a-fA-F]+)')
-    if ($m.Success) { return $m.Groups[1].Value }
-    return ''
+    $msgId = ''
+    if ($m.Success) { $msgId = $m.Groups[1].Value }
+    Write-HarnessLog -Config $Config -Message ("MQ PUT OK qmgr=$($Config.mq.queueManager) queue=$QueueName msgid=$msgId file=$PayloadPath body=$bodyLog")
+    return $msgId
 }
 
 # ---------------------------------------------------------------- Oracle
@@ -487,7 +548,10 @@ function Get-OfflineIdSql {
         $chunks += "$column IN ($vals)"
     }
     $where = $chunks -join "`n    OR "
-    return "SELECT $column FROM $table`nWHERE $where;"
+    $sql = "SELECT $column FROM $table`nWHERE $where;"
+    # Run log: offline queries are still queries - record what was emitted.
+    Write-HarnessLog -Config $Config -Message ("DB QUERY (offline SQL emitted) table=$table column=$column idCount=$($Ids.Count) sql=" + (Get-LogTruncated -Config $Config -Text $sql))
+    return $sql
 }
 
 function Test-DbCheckAvailable {
@@ -527,17 +591,27 @@ function Invoke-DbCheckJava {
         $end = [Math]::Min($i + 800, $Ids.Count) - 1
         # Query the PREFIXED form; report back the caller's bare 8-digit ids.
         $chunk = @($Ids[$i..$end] | ForEach-Object { "$prefix$_" })
+        # Run log: every DB query. The password travels via stdin and is
+        # deliberately absent from this line.
+        Write-HarnessLog -Config $Config -Message ("DB QUERY url=$url user=$($db.user) table=$table column=$column idCount=$($chunk.Count) ids=" + (Get-LogTruncated -Config $Config -Text ($chunk -join ',')))
         $r = Invoke-NativeCommand -Exe $javaExe -StdIn $Password `
                 -Arguments (@('-cp', $cp, 'DbCheck', $url, [string]$db.user, $table, $column) + $chunk)
-        if ($r.ExitCode -ne 0) { throw "DbCheck failed (exit $($r.ExitCode)): $($r.Output -join ' ')" }
+        if ($r.ExitCode -ne 0) {
+            Write-HarnessLog -Config $Config -Message ("DB QUERY FAIL exit=$($r.ExitCode) detail=" + (Get-LogTruncated -Config $Config -Text ($r.Output -join ' ')))
+            throw "DbCheck failed (exit $($r.ExitCode)): $($r.Output -join ' ')"
+        }
+        $chunkFound = 0; $chunkMissing = 0
         foreach ($line in $r.Output) {
             $m = [regex]::Match($line, '^(FOUND|MISSING)\s+(\S+)')
             if ($m.Success) {
                 $id = $m.Groups[2].Value
                 if ($prefix -and $id.StartsWith($prefix)) { $id = $id.Substring($prefix.Length) }
-                $results += [pscustomobject]@{ Id = $id; Found = ($m.Groups[1].Value -eq 'FOUND') }
+                $isFound = ($m.Groups[1].Value -eq 'FOUND')
+                if ($isFound) { $chunkFound++ } else { $chunkMissing++ }
+                $results += [pscustomobject]@{ Id = $id; Found = $isFound }
             }
         }
+        Write-HarnessLog -Config $Config -Message ("DB QUERY OK table=$table found=$chunkFound missing=$chunkMissing")
     }
     return $results
 }
@@ -699,4 +773,89 @@ function Get-DbPasswordInteractive {
     [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b)
     if ($null -eq $plain) { $plain = '' }
     return $plain
+}
+
+function Get-CredManPassword {
+    # Windows Credential Manager lookup (a GENERIC credential, the kind
+    # created by: cmdkey /generic:<target> /user:<user> /pass). Returns $null
+    # when the credential is absent or the API is unavailable (e.g. the Mac
+    # dev box) - callers fall through to the next source. Pure P/Invoke: the
+    # AVD allows no external modules. The secret stays in memory only.
+    param([string]$Target)
+    if (-not $Target) { return $null }
+    try {
+        if (-not ('HarnessCredMan' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class HarnessCredMan
+{
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct CREDENTIAL
+    {
+        public uint Flags;
+        public uint Type;
+        public string TargetName;
+        public string Comment;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+        public uint CredentialBlobSize;
+        public IntPtr CredentialBlob;
+        public uint Persist;
+        public uint AttributeCount;
+        public IntPtr Attributes;
+        public string TargetAlias;
+        public string UserName;
+    }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CredReadW(string target, uint type, uint flags, out IntPtr credPtr);
+
+    [DllImport("advapi32.dll")]
+    private static extern void CredFree(IntPtr cred);
+
+    public static string GetPassword(string target)
+    {
+        IntPtr p;
+        if (!CredReadW(target, 1 /* CRED_TYPE_GENERIC */, 0, out p)) { return null; }
+        try
+        {
+            CREDENTIAL c = (CREDENTIAL)Marshal.PtrToStructure(p, typeof(CREDENTIAL));
+            if (c.CredentialBlob == IntPtr.Zero || c.CredentialBlobSize == 0) { return null; }
+            // cmdkey stores the secret as UTF-16LE.
+            return Marshal.PtrToStringUni(c.CredentialBlob, (int)(c.CredentialBlobSize / 2));
+        }
+        finally { CredFree(p); }
+    }
+}
+'@
+        }
+        return [HarnessCredMan]::GetPassword($Target)
+    } catch {
+        return $null
+    }
+}
+
+function Get-DbPassword {
+    # THE password resolution chain, in this order:
+    #   1. TMS_DB_PASSWORD environment variable
+    #   2. Windows Credential Manager (generic credential named by
+    #      database.credentialTarget, default 'TMS_DB')
+    #   3. Interactive prompt, cached in memory for this process only
+    # The password is never written to disk and never logged. Explicit
+    # -DbPassword parameters bypass this entirely (call sites check first).
+    param($Config)
+    $envPw = [Environment]::GetEnvironmentVariable('TMS_DB_PASSWORD')
+    if ($envPw) { return $envPw }
+    $target = 'TMS_DB'
+    if ($Config) {
+        $p = $Config.database.PSObject.Properties['credentialTarget']
+        if ($p -and $p.Value) { $target = [string]$p.Value }
+    }
+    $credPw = Get-CredManPassword -Target $target
+    if ($credPw) { return $credPw }
+    if ($null -eq $script:HarnessDbPassword) {
+        $script:HarnessDbPassword = Get-DbPasswordInteractive -User ([string]$Config.database.user)
+    }
+    return $script:HarnessDbPassword
 }

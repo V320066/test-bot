@@ -9,7 +9,6 @@
     "port": 1414,
     "queue": "PCS.LA.I2.PAYLOAD",
     "user": "mqm",
-    "password": "",
     "characterSet": 1208
   },
 
@@ -77,7 +76,8 @@
     "port": 3105,
     "serviceName": "ORAT",
     "user": "PCS_RO",
-    "password": "",
+    "credentialTarget": "TMS_DB",
+    "_credentialNote": "NO PASSWORD LIVES IN THIS FILE. Resolution order: 1) TMS_DB_PASSWORD environment variable, 2) Windows Credential Manager generic credential named by credentialTarget (create it once with: cmdkey /generic:TMS_DB /user:PCS_RO /pass), 3) interactive prompt, held in memory for the session only. Never written to disk, never logged.",
     "schema": "",
     "shipmentTable": "COMM_DTL",
     "legacyIdColumn": "MSG_ID",
@@ -90,6 +90,12 @@
     "_jdbcNote": "oracleJdbcJar: path to ojdbc*.jar - SQL Developer ships one. javaExe: leave blank to reuse the MQ Explorer JRE (Java 6); set it to SQL Developer's own java.exe if the driver is ojdbc8 or newer, which needs Java 8+.",
     "odpNetDllPath": "",
     "_odpNote": "Optional path to Oracle.ManagedDataAccess.dll. If blank or not found, the scripts run in offline mode: they emit a .sql file for you to run in SQL Developer and read the results back from an exported CSV. Offline mode needs no driver and is the expected path on a locked-down image."
+  },
+
+  "logging": {
+    "_comment": "Run log under dir (resolved against the harness root when relative): one line per MQ put (with the returned message id) and per DB query. payloadTruncateLength caps how many characters of a payload body appear on a log line; 0 logs no body at all. Credentials are NEVER logged.",
+    "dir": "logs",
+    "payloadTruncateLength": 200
   },
 
   "idAllocation": {
