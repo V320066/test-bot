@@ -48,7 +48,18 @@ param(
     # PCS_RO cannot see, so this is how a known load id gets in by hand until
     # the join path is settled - see sql/explore-loadid.sql.
     [string]   $SystemLoadIdCsv = '',
-    [string]   $StatusToken     = ''
+    [string]   $StatusToken     = '',
+
+    # Send only these message types. This is what makes the two-phase flow
+    # possible - send every ADD, review the shipment ids, then come back and
+    # send the MODIFYs - and it works exactly the same headless as it does
+    # behind the UI's verification gate.
+    [string[]] $MsgTypes = @(),
+    # A hashtable with a 'Cancelled' key, checked BETWEEN messages. Set it and
+    # the run stops cleanly at the next boundary - never mid-put. The UI
+    # passes a [hashtable]::Synchronized one from its runspace; a headless
+    # caller can pass an ordinary hashtable it flips from a trap handler.
+    [hashtable] $CancelFlag
 )
 
 $ErrorActionPreference = 'Stop'
@@ -121,6 +132,21 @@ if ($Only.Count -gt 0) {
     if ($manifest.Count -eq 0) { throw '-Only matched nothing in the manifest' }
 }
 
+# ---------------------------------------------------------------- -MsgTypes
+if ($MsgTypes.Count -gt 0) {
+    $validTypes = Get-HarnessMsgTypes
+    $wantTypes = @{}
+    foreach ($t in $MsgTypes) {
+        $tt = $t.Trim().ToUpper()
+        if (-not $tt) { continue }
+        if ($validTypes -notcontains $tt) { throw "-MsgTypes must name $($validTypes -join '/') - got '$t'" }
+        $wantTypes[$tt] = $true
+    }
+    $manifest = @($manifest | Where-Object { $wantTypes.ContainsKey([string]$_.MsgType) })
+    Write-Host "  types : $(@($wantTypes.Keys | Sort-Object) -join ', ') - $($manifest.Count) message(s)" -ForegroundColor Cyan
+    if ($manifest.Count -eq 0) { throw "-MsgTypes matched nothing in the manifest" }
+}
+
 # ---------------------------------------------------------------- classpath
 $classpath = ''
 if (-not $DryRun) {
@@ -158,7 +184,18 @@ $statusBlocked = @{}
 Write-Host ''
 $sent = 0; $skipped = 0; $failed = 0
 
+$cancelled = $false
+
 foreach ($row in $manifest) {
+    # Cancellation is checked BETWEEN messages, never mid-put: a half-sent
+    # message would leave a shipment in a state nothing recorded.
+    if ($CancelFlag -and $CancelFlag['Cancelled']) {
+        $cancelled = $true
+        Write-Host ''
+        Write-Host 'Cancelled - stopping cleanly at a message boundary. Re-run with -Resume to continue.' -ForegroundColor Yellow
+        break
+    }
+
     $key  = ('{0}|{1}|{2}|{3}' -f $row.ScenarioId, $row.MsgType, $row.Queue, $row.LegacyShipNum)
     $path = Join-Path $dir ([string]$row.File)
     $label = ('[{0,3}] {1,-8} {2}  ship {3} -> {4}' -f $row.Seq, $row.MsgType, $row.ScenarioId, $row.LegacyShipNum, $row.Queue)
@@ -291,4 +328,7 @@ if (-not $DryRun) {
     Write-Host "Next:  .\Verify-Ids.ps1 -Mode PostRun -RunId $thisRunId" -ForegroundColor White
 }
 Write-Host ''
+# A cancelled run is not a failed one: report it as stopped, so an operator is
+# not hunting for a defect that never happened.
+if ($cancelled) { Write-Host "Run CANCELLED after $sent message(s). Resume with -Resume." -ForegroundColor Yellow; return }
 if ($failed -gt 0) { throw "$failed message(s) failed - see $runlogPath" }

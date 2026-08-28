@@ -1,0 +1,700 @@
+<#
+    Start-Harness.ps1 - the harness UI.
+
+    A THIN SHELL over code that already works. There is deliberately NO
+    business logic in this file: it calls the same scenario loader, generator,
+    payload verifier, sender, status API and reporter that a headless run
+    uses, and everything it does here can still be done from the command line
+    exactly as before. If you find yourself about to reimplement something in
+    this file, put it in the core instead and call it from both.
+
+    Launch it with ui\Start-Harness.cmd - WinForms requires an STA thread and
+    powershell.exe defaults to MTA.
+
+    THE POINT OF THIS WINDOW is the gate at the bottom. ADDs go out, you read
+    the interim report and check the shipment ids against the test names, you
+    tick the box, and only then can MODIFYs be sent. There is no other path to
+    a MODIFY from this window.
+
+    Threading: a 100-case run takes minutes, so the work happens in a
+    background runspace and the UI thread only drains a message queue on a
+    250ms timer. No control is ever touched from inside the runspace. Abort
+    sets a Cancelled flag that the runner checks BETWEEN messages, so a run
+    stops at a message boundary rather than mid-put.
+#>
+[CmdletBinding()]
+param(
+    [string] $RepoRoot   = '',
+    [string] $ConfigPath = '',
+    [string] $ScenarioCsv = ''
+)
+
+$ErrorActionPreference = 'Stop'
+
+# $PSScriptRoot is EMPTY while parameters are bound under `powershell.exe -File`
+# (PS 5.1), so these paths default HERE rather than in the param block.
+if (-not $RepoRoot)    { $RepoRoot    = Split-Path $PSScriptRoot -Parent }
+if (-not $ConfigPath)  { $ConfigPath  = Join-Path $RepoRoot 'config.json' }
+if (-not $ScenarioCsv) { $ScenarioCsv = Join-Path $RepoRoot 'scenarios.csv' }
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
+    [System.Windows.Forms.MessageBox]::Show(
+        "This window needs an STA thread; PowerShell started MTA.`r`n`r`nLaunch it with ui\Start-Harness.cmd instead.",
+        'Harness', 'OK', 'Error') | Out-Null
+    return
+}
+
+. (Join-Path $RepoRoot 'lib/Harness.Common.ps1')
+. (Join-Path $RepoRoot 'lib/StatusApi.Common.ps1')
+
+# ============================================================== shared state
+# The ONLY thing the runspace and the UI thread both touch. Synchronized so
+# the enqueue/dequeue pair is safe; every field here is either written by one
+# side and read by the other, or a counter the UI only reads.
+$sync = [hashtable]::Synchronized(@{})
+$sync['Queue']      = [System.Collections.Queue]::Synchronized((New-Object System.Collections.Queue))
+$sync['Cancelled']  = $false
+$sync['Completed']  = $true
+$sync['Phase']      = ''
+$sync['RunId']      = ''
+$sync['Error']      = ''
+$sync['AddDone']    = $false
+
+$script:Runspace   = $null
+$script:Shell      = $null
+$script:AsyncState = $null
+$script:PhaseTotal = 0
+$script:ConfigOk   = $false
+$script:DbPassword = ''
+$script:ApiToken   = ''
+
+# ============================================================== config load
+$cfg = $null
+$scenarios = @()
+$envName = 'CONFIG NOT LOADED'
+$loadError = ''
+try {
+    $cfg = Import-HarnessConfig -Path $ConfigPath
+    $fieldMap = Import-HarnessFieldMap -Path (Join-Path $RepoRoot 'fieldmap.csv')
+    # The same loader the generator uses - the UI does not parse scenarios.csv
+    # itself, so a row that fails validation fails identically in both.
+    $scenarios = @(Import-HarnessScenarios -Path $ScenarioCsv -FieldMap $fieldMap -Config $cfg)
+    $envName = ('{0}   {1}   {2}' -f $cfg.mq.queueManager, $cfg.mq.host, $cfg.mq.queue)
+    $script:ConfigOk = $true
+} catch {
+    $loadError = "$($_.Exception.Message)"
+    $envName = 'CONFIG ERROR - see the log'
+}
+
+# A wrong-environment run is the worst failure mode here, so the banner is
+# loud and its colour is driven by what the config actually says. Anything
+# that does not positively look like the known TEST queue manager is treated
+# as suspect rather than assumed safe.
+$envColour = [System.Drawing.Color]::FromArgb(176, 0, 32)      # red: unknown
+$envBack   = [System.Drawing.Color]::FromArgb(255, 235, 238)
+if ($script:ConfigOk) {
+    $qm = [string]$cfg.mq.queueManager
+    if ($qm -match '(?i)PR|BPR101') {
+        $envName = "PRODUCTION-LOOKING QUEUE MANAGER: $qm  -  DO NOT RUN"
+    } elseif ($qm -eq 'STLSG182') {
+        $envColour = [System.Drawing.Color]::FromArgb(27, 94, 32)   # green: known TEST
+        $envBack   = [System.Drawing.Color]::FromArgb(232, 245, 233)
+    } else {
+        $envColour = [System.Drawing.Color]::FromArgb(230, 81, 0)   # amber: unrecognised
+        $envBack   = [System.Drawing.Color]::FromArgb(255, 243, 224)
+    }
+}
+
+# ============================================================== form
+$form = New-Object System.Windows.Forms.Form
+$form.Text = 'MQ Regression Harness'
+$form.ClientSize = New-Object System.Drawing.Size(634, 524)
+$form.MinimumSize = New-Object System.Drawing.Size(650, 560)
+$form.StartPosition = 'CenterScreen'
+
+$lblEnv = New-Object System.Windows.Forms.Label
+$lblEnv.Text = $envName
+$lblEnv.Font = New-Object System.Drawing.Font('Segoe UI', 12, [System.Drawing.FontStyle]::Bold)
+$lblEnv.ForeColor = $envColour
+$lblEnv.BackColor = $envBack
+$lblEnv.TextAlign = 'MiddleCenter'
+$lblEnv.Location = New-Object System.Drawing.Point(10, 8)
+$lblEnv.Size = New-Object System.Drawing.Size(614, 32)
+$lblEnv.Anchor = 'Top, Left, Right'
+$form.Controls.Add($lblEnv)
+
+# ---- mode ----------------------------------------------------------------
+$rbFull = New-Object System.Windows.Forms.RadioButton
+$rbFull.Text = 'Full regression'
+$rbFull.Location = New-Object System.Drawing.Point(12, 46)
+$rbFull.Size = New-Object System.Drawing.Size(130, 22)
+$rbFull.Checked = $true
+$form.Controls.Add($rbFull)
+
+$rbSingle = New-Object System.Windows.Forms.RadioButton
+$rbSingle.Text = 'Single test'
+$rbSingle.Location = New-Object System.Drawing.Point(150, 46)
+$rbSingle.Size = New-Object System.Drawing.Size(110, 22)
+$form.Controls.Add($rbSingle)
+
+# ---- scenario filter -----------------------------------------------------
+$txtFilter = New-Object System.Windows.Forms.TextBox
+$txtFilter.Location = New-Object System.Drawing.Point(12, 74)
+$txtFilter.Size = New-Object System.Drawing.Size(380, 22)
+$txtFilter.Anchor = 'Top, Left, Right'
+$form.Controls.Add($txtFilter)
+
+$lblFilter = New-Object System.Windows.Forms.Label
+$lblFilter.Text = 'filter'
+$lblFilter.ForeColor = [System.Drawing.Color]::Gray
+$lblFilter.Location = New-Object System.Drawing.Point(398, 77)
+$lblFilter.Size = New-Object System.Drawing.Size(40, 20)
+$lblFilter.Anchor = 'Top, Right'
+$form.Controls.Add($lblFilter)
+
+$btnAll = New-Object System.Windows.Forms.Button
+$btnAll.Text = 'Select All'
+$btnAll.Location = New-Object System.Drawing.Point(444, 73)
+$btnAll.Size = New-Object System.Drawing.Size(85, 24)
+$btnAll.Anchor = 'Top, Right'
+$form.Controls.Add($btnAll)
+
+$btnNone = New-Object System.Windows.Forms.Button
+$btnNone.Text = 'Select None'
+$btnNone.Location = New-Object System.Drawing.Point(535, 73)
+$btnNone.Size = New-Object System.Drawing.Size(89, 24)
+$btnNone.Anchor = 'Top, Right'
+$form.Controls.Add($btnNone)
+
+$clbScenarios = New-Object System.Windows.Forms.CheckedListBox
+$clbScenarios.Location = New-Object System.Drawing.Point(12, 102)
+$clbScenarios.Size = New-Object System.Drawing.Size(612, 124)
+$clbScenarios.Anchor = 'Top, Left, Right'
+$clbScenarios.CheckOnClick = $true
+$form.Controls.Add($clbScenarios)
+
+# ---- target status -------------------------------------------------------
+$lblStatus = New-Object System.Windows.Forms.Label
+$lblStatus.Text = 'Target status:'
+$lblStatus.Location = New-Object System.Drawing.Point(12, 236)
+$lblStatus.Size = New-Object System.Drawing.Size(90, 22)
+$form.Controls.Add($lblStatus)
+
+$cboStatus = New-Object System.Windows.Forms.ComboBox
+$cboStatus.Location = New-Object System.Drawing.Point(104, 233)
+$cboStatus.Size = New-Object System.Drawing.Size(170, 22)
+$cboStatus.DropDownStyle = 'DropDownList'
+foreach ($s in (Get-HarnessOperationalStatuses)) { [void]$cboStatus.Items.Add($s) }
+$cboStatus.SelectedIndex = 0
+$cboStatus.Enabled = $false      # regression mode uses each row's own column
+$form.Controls.Add($cboStatus)
+
+$lblStatusHint = New-Object System.Windows.Forms.Label
+$lblStatusHint.Text = "regression mode uses each scenario's required_status"
+$lblStatusHint.ForeColor = [System.Drawing.Color]::Gray
+$lblStatusHint.Location = New-Object System.Drawing.Point(282, 236)
+$lblStatusHint.Size = New-Object System.Drawing.Size(342, 22)
+$lblStatusHint.Anchor = 'Top, Left, Right'
+$form.Controls.Add($lblStatusHint)
+
+# ---- buttons -------------------------------------------------------------
+$btnRun = New-Object System.Windows.Forms.Button
+$btnRun.Text = 'Run ADD + Push Status'
+$btnRun.Location = New-Object System.Drawing.Point(12, 264)
+$btnRun.Size = New-Object System.Drawing.Size(170, 30)
+$form.Controls.Add($btnRun)
+
+$btnAbort = New-Object System.Windows.Forms.Button
+$btnAbort.Text = 'Abort'
+$btnAbort.Location = New-Object System.Drawing.Point(190, 264)
+$btnAbort.Size = New-Object System.Drawing.Size(90, 30)
+$btnAbort.Enabled = $false
+$form.Controls.Add($btnAbort)
+
+$btnReport = New-Object System.Windows.Forms.Button
+$btnReport.Text = 'Open Report'
+$btnReport.Location = New-Object System.Drawing.Point(288, 264)
+$btnReport.Size = New-Object System.Drawing.Size(110, 30)
+$form.Controls.Add($btnReport)
+
+# ---- log -----------------------------------------------------------------
+$txtLog = New-Object System.Windows.Forms.TextBox
+$txtLog.Location = New-Object System.Drawing.Point(12, 302)
+$txtLog.Size = New-Object System.Drawing.Size(612, 150)
+$txtLog.Anchor = 'Top, Bottom, Left, Right'
+$txtLog.Multiline = $true
+$txtLog.ReadOnly = $true
+$txtLog.ScrollBars = 'Both'
+$txtLog.WordWrap = $false
+$txtLog.BackColor = [System.Drawing.Color]::White
+$txtLog.Font = New-Object System.Drawing.Font('Consolas', 9)
+$form.Controls.Add($txtLog)
+
+# ---- the gate ------------------------------------------------------------
+$chkVerified = New-Object System.Windows.Forms.CheckBox
+$chkVerified.Text = 'I have verified the shipments and their statuses'
+$chkVerified.Location = New-Object System.Drawing.Point(12, 460)
+$chkVerified.Size = New-Object System.Drawing.Size(340, 24)
+$chkVerified.Enabled = $false
+$chkVerified.Anchor = 'Bottom, Left'
+$form.Controls.Add($chkVerified)
+
+$btnModify = New-Object System.Windows.Forms.Button
+$btnModify.Text = 'Send MODIFY'
+$btnModify.Location = New-Object System.Drawing.Point(494, 456)
+$btnModify.Size = New-Object System.Drawing.Size(130, 30)
+$btnModify.Enabled = $false
+$btnModify.Anchor = 'Bottom, Right'
+$form.Controls.Add($btnModify)
+
+# ---- status bar ----------------------------------------------------------
+$statusBar = New-Object System.Windows.Forms.StatusStrip
+$lblProgress = New-Object System.Windows.Forms.ToolStripStatusLabel
+$lblProgress.Text = 'Idle'
+$lblProgress.Spring = $true
+$lblProgress.TextAlign = 'MiddleLeft'
+$lblCounts = New-Object System.Windows.Forms.ToolStripStatusLabel
+$lblCounts.Text = '0 passed, 0 failed'
+[void]$statusBar.Items.Add($lblProgress)
+[void]$statusBar.Items.Add($lblCounts)
+$form.Controls.Add($statusBar)
+
+# ============================================================== log helper
+function Write-UiLog {
+    param([string]$Text)
+    if ($null -eq $Text) { return }
+    # Errors go in FULL and VERBATIM - nothing in this pipeline truncates
+    # error text, and the UI is no exception.
+    $txtLog.AppendText($Text.TrimEnd() + "`r`n")
+}
+
+# ============================================================== scenarios
+$script:AllScenarios = $scenarios
+function Update-ScenarioList {
+    $filter = $txtFilter.Text.Trim()
+    $checked = @{}
+    for ($i = 0; $i -lt $clbScenarios.Items.Count; $i++) {
+        if ($clbScenarios.GetItemChecked($i)) { $checked[[string]$clbScenarios.Items[$i]] = $true }
+    }
+    $clbScenarios.BeginUpdate()
+    $clbScenarios.Items.Clear()
+    foreach ($s in $script:AllScenarios) {
+        $label = ('{0}  -  {1}' -f $s.ScenarioId, $s.Name)
+        if ($filter -and ($label -notmatch [regex]::Escape($filter))) { continue }
+        $idx = $clbScenarios.Items.Add($label)
+        if ($checked.ContainsKey($label)) { $clbScenarios.SetItemChecked($idx, $true) }
+    }
+    $clbScenarios.EndUpdate()
+}
+
+function Get-SelectedScenarioIds {
+    $ids = @()
+    for ($i = 0; $i -lt $clbScenarios.Items.Count; $i++) {
+        if ($clbScenarios.GetItemChecked($i)) {
+            $ids += ([string]$clbScenarios.Items[$i]).Split('-')[0].Trim()
+        }
+    }
+    return $ids
+}
+
+# ============================================================== the work
+# Runs INSIDE the background runspace. It only ever calls the existing
+# scripts and pushes text into the shared queue - it never touches a control.
+$workScript = {
+    param($Sync, $RepoRoot, $Opts)
+
+    function Send-Line { param([string]$Text) $Sync['Queue'].Enqueue($Text) }
+
+    try {
+        $Sync['Error'] = ''
+        # Write-Host from the harness scripts lands on the information stream
+        # (6). Redirecting it into the pipeline is what lets the existing
+        # scripts stream into the log with no changes of their own.
+        if ($Opts.Phase -eq 'ADD') {
+            $Sync['Phase'] = 'Generating'
+            Send-Line "=== Generate-Payloads (run $($Opts.RunId)) ==="
+            $genArgs = @{
+                ConfigPath = $Opts.ConfigPath; ScenarioCsv = $Opts.ScenarioCsv
+                OutRoot = $Opts.OutRoot; StateDir = $Opts.StateDir; RunId = $Opts.RunId
+                Only = $Opts.Only
+            }
+            if ($Opts.StatusOverride) { $genArgs['RequiredStatusOverride'] = $Opts.StatusOverride }
+            & (Join-Path $RepoRoot 'Generate-Payloads.ps1') @genArgs 6>&1 |
+                ForEach-Object { Send-Line ([string]$_) }
+
+            if ($Sync['Cancelled']) { Send-Line 'Cancelled before verification.'; return }
+
+            $Sync['Phase'] = 'Verifying payloads'
+            Send-Line ''
+            Send-Line '=== Test-Payload (guardrail 7 - required before any send) ==='
+            & (Join-Path $RepoRoot 'Test-Payload.ps1') -ConfigPath $Opts.ConfigPath `
+                -OutRoot $Opts.OutRoot -RunId $Opts.RunId 6>&1 |
+                ForEach-Object { Send-Line ([string]$_) }
+
+            if ($Sync['Cancelled']) { Send-Line 'Cancelled before sending.'; return }
+
+            $Sync['Phase'] = 'Sending ADDs'
+            Send-Line ''
+            Send-Line '=== Send-Payloads (ADD only) ==='
+            & (Join-Path $RepoRoot 'Send-Payloads.ps1') -ConfigPath $Opts.ConfigPath `
+                -OutRoot $Opts.OutRoot -RunId $Opts.RunId -MsgTypes @('ADD') `
+                -CancelFlag $Sync 6>&1 | ForEach-Object { Send-Line ([string]$_) }
+
+            $Sync['AddDone'] = $true
+        }
+        else {
+            $Sync['Phase'] = 'Sending MODIFYs'
+            Send-Line ''
+            Send-Line '=== Send-Payloads (MODIFY / MODIFY2) ==='
+            Send-Line 'Scenarios that never reached their required status are SKIPPED here and say so.'
+            & (Join-Path $RepoRoot 'Send-Payloads.ps1') -ConfigPath $Opts.ConfigPath `
+                -OutRoot $Opts.OutRoot -RunId $Opts.RunId -MsgTypes @('MODIFY', 'MODIFY2') `
+                -Resume -CancelFlag $Sync 6>&1 | ForEach-Object { Send-Line ([string]$_) }
+
+            if (-not $Sync['Cancelled']) {
+                $Sync['Phase'] = 'Verifying in Oracle'
+                Send-Line ''
+                Send-Line '=== Verify-Ids (PostRun) ==='
+                try {
+                    & (Join-Path $RepoRoot 'Verify-Ids.ps1') -ConfigPath $Opts.ConfigPath `
+                        -OutRoot $Opts.OutRoot -Mode PostRun -RunId $Opts.RunId 6>&1 |
+                        ForEach-Object { Send-Line ([string]$_) }
+                } catch {
+                    # Verification failing must not lose the send results.
+                    Send-Line "Verification failed (the sends above still stand): $($_.Exception.Message)"
+                }
+            }
+        }
+
+        # The interim report after ADD is the whole reason the gate works: it
+        # is what the operator reads to check shipment ids against test names
+        # before deciding to tick the box.
+        $Sync['Phase'] = 'Writing report'
+        Send-Line ''
+        Send-Line '=== Publish-RunReport ==='
+        & (Join-Path $RepoRoot 'Publish-RunReport.ps1') -ConfigPath $Opts.ConfigPath `
+            -OutRoot $Opts.OutRoot -RunId $Opts.RunId 6>&1 |
+            ForEach-Object { Send-Line ([string]$_) }
+    }
+    catch {
+        # Verbatim, with the stack, and never shortened.
+        $Sync['Error'] = "$($_.Exception.Message)"
+        Send-Line ''
+        Send-Line '*** ERROR ***'
+        Send-Line "$($_.Exception.Message)"
+        if ($_.ScriptStackTrace) { Send-Line "$($_.ScriptStackTrace)" }
+    }
+    finally {
+        $Sync['Phase'] = ''
+        $Sync['Completed'] = $true
+    }
+}
+
+function Start-Work {
+    param([string]$Phase, [string]$RunId, [string[]]$Only, [string]$StatusOverride)
+
+    $sync['Cancelled'] = $false
+    $sync['Completed'] = $false
+    $sync['Error'] = ''
+    $sync['RunId'] = $RunId
+
+    $opts = @{
+        Phase = $Phase; RunId = $RunId; Only = $Only; StatusOverride = $StatusOverride
+        ConfigPath = $ConfigPath; ScenarioCsv = $ScenarioCsv
+        OutRoot = (Join-Path $RepoRoot 'out'); StateDir = (Join-Path $RepoRoot 'state')
+    }
+
+    $script:Runspace = [runspacefactory]::CreateRunspace()
+    $script:Runspace.ApartmentState = 'STA'
+    $script:Runspace.ThreadOptions = 'ReuseThread'
+    $script:Runspace.Open()
+
+    $script:Shell = [powershell]::Create()
+    $script:Shell.Runspace = $script:Runspace
+    [void]$script:Shell.AddScript($workScript).AddArgument($sync).AddArgument($RepoRoot).AddArgument($opts)
+    $script:AsyncState = $script:Shell.BeginInvoke()
+
+    $btnRun.Enabled = $false
+    $btnModify.Enabled = $false
+    $btnAbort.Enabled = $true
+    $timer.Start()
+}
+
+function Stop-Work {
+    # Dispose in the completion handler, never by tearing the runspace down
+    # mid-flight - that is how a shipment ends up half-sent.
+    $timer.Stop()
+    if ($script:Shell) {
+        try { if ($script:AsyncState) { [void]$script:Shell.EndInvoke($script:AsyncState) } } catch { }
+        $script:Shell.Dispose()
+        $script:Shell = $null
+    }
+    if ($script:Runspace) {
+        $script:Runspace.Close()
+        $script:Runspace.Dispose()
+        $script:Runspace = $null
+    }
+    $script:AsyncState = $null
+    $btnAbort.Enabled = $false
+    $btnRun.Enabled = $script:ConfigOk
+}
+
+# ============================================================== progress
+function Update-Progress {
+    $runId = [string]$sync['RunId']
+    if (-not $runId) { return }
+    $runDir = Join-Path (Join-Path $RepoRoot 'out') $runId
+    $pass = 0; $fail = 0; $done = 0
+    $runlog = Join-Path $runDir 'runlog.csv'
+    if (Test-Path $runlog) {
+        try {
+            foreach ($r in @(Import-Csv -Path $runlog)) {
+                $done++
+                if ([string]$r.Status -eq 'OK') { $pass++ } else { $fail++ }
+            }
+        } catch { }   # mid-append read: just try again on the next tick
+    }
+    $phase = [string]$sync['Phase']
+    if ($script:PhaseTotal -gt 0 -and $phase -like 'Sending*') {
+        $lblProgress.Text = ('{0} - case {1} of {2}' -f $phase, [Math]::Min($done + 1, $script:PhaseTotal), $script:PhaseTotal)
+    } elseif ($phase) {
+        $lblProgress.Text = $phase
+    }
+    $lblCounts.Text = ('{0} passed, {1} failed' -f $pass, $fail)
+}
+
+# ============================================================== timer
+# The ONLY place the log pane and progress are written. Everything the
+# runspace wants to say arrives through the queue.
+$timer = New-Object System.Windows.Forms.Timer
+$timer.Interval = 250
+$timer.Add_Tick({
+    $drained = 0
+    while ($sync['Queue'].Count -gt 0 -and $drained -lt 200) {
+        Write-UiLog ([string]$sync['Queue'].Dequeue())
+        $drained++
+    }
+    Update-Progress
+
+    if ($sync['Completed']) {
+        # Drain whatever landed between the loop above and completion.
+        while ($sync['Queue'].Count -gt 0) { Write-UiLog ([string]$sync['Queue'].Dequeue()) }
+        Stop-Work
+        if ($sync['Cancelled']) {
+            $lblProgress.Text = 'Cancelled'
+            Write-UiLog ''
+            Write-UiLog 'Run cancelled. The messages already sent are in the run log; nothing was torn down mid-put.'
+        } elseif ($sync['Error']) {
+            $lblProgress.Text = 'Failed'
+        } else {
+            $lblProgress.Text = 'Done'
+        }
+
+        # The gate opens only after the ADD phase actually completed.
+        if ($sync['AddDone'] -and -not $sync['Cancelled']) {
+            $chkVerified.Enabled = $true
+            Write-UiLog ''
+            Write-UiLog 'ADD phase complete. The interim report above lists every shipment id against its test name.'
+            Write-UiLog 'Check them, then tick the box at the bottom to unlock Send MODIFY.'
+        }
+        Update-ModifyGate
+    }
+})
+
+# ============================================================== the gate
+function Update-ModifyGate {
+    # Send MODIFY needs BOTH: the ADD phase finished, and the operator has
+    # ticked the box. There is deliberately no other route to a MODIFY.
+    $running = -not $sync['Completed']
+    $btnModify.Enabled = ($sync['AddDone'] -and $chkVerified.Checked -and -not $running)
+}
+
+# ============================================================== events
+$txtFilter.Add_TextChanged({ Update-ScenarioList })
+
+$btnAll.Add_Click({
+    for ($i = 0; $i -lt $clbScenarios.Items.Count; $i++) { $clbScenarios.SetItemChecked($i, $true) }
+})
+$btnNone.Add_Click({
+    for ($i = 0; $i -lt $clbScenarios.Items.Count; $i++) { $clbScenarios.SetItemChecked($i, $false) }
+})
+
+$modeChanged = {
+    $single = $rbSingle.Checked
+    $cboStatus.Enabled = $single
+    if ($single) {
+        $lblStatusHint.Text = 'single test mode: this status overrides the scenario column'
+        # Single-select: keep only the first ticked row.
+        $first = -1
+        for ($i = 0; $i -lt $clbScenarios.Items.Count; $i++) {
+            if ($clbScenarios.GetItemChecked($i)) {
+                if ($first -lt 0) { $first = $i } else { $clbScenarios.SetItemChecked($i, $false) }
+            }
+        }
+    } else {
+        $lblStatusHint.Text = "regression mode uses each scenario's required_status"
+    }
+}
+$rbFull.Add_CheckedChanged($modeChanged)
+$rbSingle.Add_CheckedChanged($modeChanged)
+
+$clbScenarios.Add_ItemCheck({
+    param($sender, $e)
+    # In single-test mode the list behaves as single-select.
+    if ($rbSingle.Checked -and $e.NewValue -eq 'Checked') {
+        for ($i = 0; $i -lt $clbScenarios.Items.Count; $i++) {
+            if ($i -ne $e.Index) { $clbScenarios.SetItemChecked($i, $false) }
+        }
+    }
+})
+
+$chkVerified.Add_CheckedChanged({ Update-ModifyGate })
+
+$btnRun.Add_Click({
+    $ids = @(Get-SelectedScenarioIds)
+    if ($ids.Count -eq 0) {
+        [System.Windows.Forms.MessageBox]::Show('Tick at least one scenario first.', 'Nothing selected', 'OK', 'Warning') | Out-Null
+        return
+    }
+    if ($rbSingle.Checked -and $ids.Count -ne 1) {
+        [System.Windows.Forms.MessageBox]::Show('Single test mode runs exactly one scenario.', 'Too many selected', 'OK', 'Warning') | Out-Null
+        return
+    }
+
+    # Ticking the gate has to mean "I checked THESE shipments", so a new run
+    # closes it again.
+    $chkVerified.Checked = $false
+    $chkVerified.Enabled = $false
+    $sync['AddDone'] = $false
+    $txtLog.Clear()
+
+    $runId = New-RunId
+    $override = ''
+    if ($rbSingle.Checked) { $override = [string]$cboStatus.SelectedItem }
+
+    # Messages in the ADD phase = one per scenario-side.
+    $script:PhaseTotal = 0
+    Write-UiLog "Run $runId  -  $($ids.Count) scenario(s): $($ids -join ', ')"
+    if ($override) { Write-UiLog "Target status override: $override" }
+    Write-UiLog ''
+    Start-Work -Phase 'ADD' -RunId $runId -Only $ids -StatusOverride $override
+})
+
+$btnModify.Add_Click({
+    $runId = [string]$sync['RunId']
+    if (-not $runId) { return }
+    $answer = [System.Windows.Forms.MessageBox]::Show(
+        "Send the MODIFY messages for run $runId?`r`n`r`nScenarios that never reached their required status will be skipped.",
+        'Send MODIFY', 'YesNo', 'Question')
+    if ($answer -ne 'Yes') { return }
+    $script:PhaseTotal = 0
+    Start-Work -Phase 'MODIFY' -RunId $runId -Only @() -StatusOverride ''
+})
+
+$btnAbort.Add_Click({
+    # Set the flag and let the runner stop at a message boundary. Nothing is
+    # killed mid-put or mid-API-call.
+    $sync['Cancelled'] = $true
+    $btnAbort.Enabled = $false
+    Write-UiLog ''
+    Write-UiLog 'Abort requested - stopping cleanly after the message in flight...'
+})
+
+$btnReport.Add_Click({
+    $repDir = Join-Path $RepoRoot 'reports'
+    if ($script:ConfigOk -and $cfg.PSObject.Properties['reporting'] -and $cfg.reporting.PSObject.Properties['dir'] -and $cfg.reporting.dir) {
+        $repDir = Resolve-HarnessPath -HarnessRoot $RepoRoot -Path ([string]$cfg.reporting.dir)
+    }
+    if (-not (Test-Path $repDir)) {
+        [System.Windows.Forms.MessageBox]::Show("No reports yet - $repDir does not exist.", 'Open Report', 'OK', 'Information') | Out-Null
+        return
+    }
+    $books = @(Get-ChildItem -Path $repDir -Filter '*.xlsx' -File | Sort-Object LastWriteTime -Descending)
+    if ($books.Count -eq 0) {
+        [System.Windows.Forms.MessageBox]::Show("No workbooks in $repDir yet.", 'Open Report', 'OK', 'Information') | Out-Null
+        return
+    }
+    Invoke-Item -Path $books[0].FullName
+})
+
+$form.Add_FormClosing({
+    param($sender, $e)
+    if (-not $sync['Completed']) {
+        $answer = [System.Windows.Forms.MessageBox]::Show(
+            "A run is still in progress.`r`n`r`nClose anyway? The run will be asked to stop cleanly first - shipments already sent stay sent.",
+            'Run in progress', 'YesNo', 'Warning')
+        if ($answer -ne 'Yes') { $e.Cancel = $true; return }
+
+        # Ask for a clean stop and WAIT for it rather than tearing the
+        # runspace down underneath an MQ put or an API call.
+        $sync['Cancelled'] = $true
+        $deadline = [datetime]::UtcNow.AddSeconds(60)
+        while (-not $sync['Completed'] -and [datetime]::UtcNow -lt $deadline) {
+            [System.Windows.Forms.Application]::DoEvents()
+            Start-Sleep -Milliseconds 200
+        }
+    }
+    Stop-Work
+})
+
+# ============================================================== startup
+$form.Add_Shown({
+    if (-not $script:ConfigOk) {
+        # Config is broken: say so in full and leave the run buttons dead.
+        $btnRun.Enabled = $false
+        $btnModify.Enabled = $false
+        Write-UiLog '*** CONFIGURATION ERROR - the harness cannot run ***'
+        Write-UiLog $loadError
+        Write-UiLog ''
+        Write-UiLog "Config : $ConfigPath"
+        Write-UiLog "Scenarios: $ScenarioCsv"
+        $lblProgress.Text = 'Config error'
+        return
+    }
+
+    Update-ScenarioList
+    Write-UiLog "Environment : $($cfg.mq.queueManager)  $($cfg.mq.host):$($cfg.mq.port)  $($cfg.mq.channel)"
+    Write-UiLog "Queues      : $(@($cfg.routing.bothQueues) -join ', ')"
+    Write-UiLog "Database    : $($cfg.database.user)@$($cfg.database.host):$($cfg.database.port)/$($cfg.database.serviceName)"
+    Write-UiLog "Scenarios   : $($script:AllScenarios.Count) enabled in $ScenarioCsv"
+    Write-UiLog ''
+
+    # Credentials: prompt at startup only when they are not already
+    # resolvable, and hold them in memory for the session. Neither secret is
+    # ever written to disk or shown in this log.
+    $dbTarget = 'TMS_DB'
+    if ($cfg.database.PSObject.Properties['credentialTarget'] -and $cfg.database.credentialTarget) {
+        $dbTarget = [string]$cfg.database.credentialTarget
+    }
+    $haveDb = [bool]([Environment]::GetEnvironmentVariable('TMS_DB_PASSWORD')) -or [bool](Get-CredManPassword -Target $dbTarget)
+    if ($haveDb) {
+        Write-UiLog "Oracle credential: resolved (env or Credential Manager '$dbTarget')."
+    } else {
+        Write-UiLog "Oracle credential: NOT resolvable - Verify-Ids will prompt, or set it with:"
+        Write-UiLog "  cmdkey /generic:$dbTarget /user:$($cfg.database.user) /pass"
+    }
+
+    $needsStatus = @($script:AllScenarios | Where-Object { $_.RequiredStatus }).Count -gt 0
+    try {
+        $st = Get-StatusApiSettings -Config $cfg
+        if (Test-StatusApiTokenAvailable -Settings $st) {
+            Write-UiLog "Status API token : resolved (env or Credential Manager '$($st.CredentialTarget)')."
+        } elseif ($needsStatus) {
+            Write-UiLog "Status API token : NOT resolvable, and $(@($script:AllScenarios | Where-Object { $_.RequiredStatus }).Count) scenario(s) need one. Set it with:"
+            Write-UiLog "  cmdkey /generic:$($st.CredentialTarget) /user:api /pass"
+        } else {
+            Write-UiLog 'Status API token : not needed - no scenario sets required_status.'
+        }
+    } catch {
+        Write-UiLog "Status API: $($_.Exception.Message)"
+    }
+    Write-UiLog ''
+    Write-UiLog 'Ready. Tick the scenarios to run, then Run ADD + Push Status.'
+})
+
+[void]$form.ShowDialog()
+$form.Dispose()

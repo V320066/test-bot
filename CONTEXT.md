@@ -495,6 +495,46 @@ in the wrong state - a MODIFY against the wrong state is worse than no MODIFY,
 because it looks like a real test result. The other queue side of the same
 scenario is unaffected.
 
+## The UI - `ui\Start-Harness.ps1`
+
+A single ~650x550 form, launched through `ui\Start-Harness.cmd` (WinForms
+needs STA; `powershell.exe` defaults to MTA). It is a **thin shell with no
+business logic** - it calls the same loader, generator, verifier, sender,
+status API and reporter a headless run uses, and a test fails the build if it
+starts calling core functions like `Set-RecordField` or `Send-MqPayload`
+directly.
+
+**The gate is the point.** ADDs go out, the interim workbook is written so
+shipment ids can be checked against test names, and `Send MODIFY` stays
+disabled until the ADD phase has completed **and** the "I have verified..."
+box is ticked. Starting a new run clears the tick - it has to mean "I checked
+*these* shipments". There is no other path to a MODIFY from the window.
+
+Two runner capabilities exist to support it, both usable headless because
+that is the rule:
+
+- `Generate-Payloads -Only <ids>` (filters BEFORE id allocation, so an
+  unselected scenario costs no shipment numbers) and
+  `-RequiredStatusOverride <status>` (the single-test mode override).
+- `Send-Payloads -MsgTypes ADD` then `-MsgTypes MODIFY,MODIFY2 -Resume`,
+  which is the two-phase flow, and `-CancelFlag <hashtable>`, checked
+  **between messages** so a run stops at a boundary rather than mid-put.
+
+Threading: a background runspace does the work, the UI thread drains a
+`[hashtable]::Synchronized` message queue on a 250ms timer, and no control is
+touched from inside the runspace. The harness scripts' `Write-Host` output is
+captured with `6>&1` and pushed onto that queue, which is why streaming their
+output needed no change to any of them. Abort sets `Cancelled`; closing the
+window mid-run prompts, then sets `Cancelled` and WAITS for a clean stop
+rather than tearing the runspace down. The runspace and PowerShell instance
+are disposed in the completion handler.
+
+The environment banner is colour-coded from what config actually says: green
+only for the known TEST queue manager, amber for anything unrecognised, red
+for a config error or a production-looking name. Unrecognised is treated as
+suspect rather than assumed safe - a wrong-environment run is the worst
+failure mode this window has.
+
 ## `$PSScriptRoot` is empty under `powershell.exe -File`
 
 On PS 5.1, `$PSScriptRoot`, `$PSCommandPath` and

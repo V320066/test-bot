@@ -1,5 +1,34 @@
 # TODO
 
+## Status as of 2026-08-28 - WinForms UI (Phase 4)
+
+- `ui\Start-Harness.ps1` + `ui\Start-Harness.cmd` (STA launcher). One form,
+  no tabs, ~650x550. Verified to launch and render on this machine, and to
+  close cleanly. `-ExecutionPolicy Bypass` was NOT blocked here; if it is on
+  another machine, say so rather than working around it.
+- Thin shell, no business logic - enforced by a test that fails if the form
+  starts calling `Set-RecordField`, `Send-MqPayload`, `Reserve-ShipmentIds`,
+  `New-StatusApiEnvelope` or `Invoke-DbCheckJava` directly.
+- Two runner capabilities were added rather than reimplemented in the form,
+  so both work headless: `Generate-Payloads -Only` / `-RequiredStatusOverride`
+  and `Send-Payloads -MsgTypes` / `-CancelFlag`. `-Only` filters before id
+  allocation so an unselected scenario burns no shipment numbers.
+- Streaming the harness scripts' output into the log pane needed NO change to
+  any of them: `Write-Host` goes to the information stream, so `6>&1` in the
+  runspace pushes it straight onto the queue.
+- A background runspace does the work; a 250ms `System.Windows.Forms.Timer`
+  on the UI thread drains a synchronized queue. No control is touched from
+  the runspace. Abort sets `Cancelled`, checked between messages. Closing
+  mid-run prompts, then waits for a clean stop instead of tearing the
+  runspace down.
+- Progress is read from `runlog.csv` on the timer tick rather than pushed
+  from the runspace - the runner is synchronous, so it could not report
+  progress mid-script without changing it.
+- NOT exercised end to end: a real run needs MQ and (for a status push) the
+  TS1 endpoint plus a load id, so the ADD -> gate -> MODIFY flow has only been
+  proven headless with `-DryRun` and mocks. Someone should do one real
+  single-test run before trusting it with 100 cases.
+
 ## Status as of 2026-08-28 - operational status API (Phase 3)
 
 - `lib/StatusApi.Common.ps1` is the whole client: transition map, the three

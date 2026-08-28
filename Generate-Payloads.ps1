@@ -35,7 +35,17 @@ param(
     [string] $TemplatesDir = '',
     [string] $OutRoot      = '',
     [string] $StateDir     = '',
-    [string] $RunId        = ''
+    [string] $RunId        = '',
+
+    # Restrict the run to these scenario ids. The filter runs BEFORE id
+    # allocation, so unselected scenarios cost no shipment numbers - ids are
+    # burned at allocation and never recycled.
+    [string[]] $Only       = @(),
+    # Force one operational status onto every scenario in this run, whatever
+    # its required_status column says. This is the UI's single-test override;
+    # it is a parameter rather than UI-side logic so a headless run can do the
+    # same thing.
+    [string] $RequiredStatusOverride = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -81,7 +91,31 @@ $disabled     = @($allScenarios | Where-Object { -not $_.Enabled })
 if ($disabled.Count -gt 0) {
     Write-Host "  disabled : $($disabled.Count) scenario(s) skipped ($(@($disabled | ForEach-Object { $_.ScenarioId }) -join ', '))" -ForegroundColor DarkGray
 }
+
+# -Only, applied before id allocation so an unselected scenario costs nothing.
+if ($Only.Count -gt 0) {
+    $wanted = @{}
+    foreach ($o in $Only) { if ($o.Trim()) { $wanted[$o.Trim()] = $true } }
+    $known = @{}
+    foreach ($s in $allScenarios) { $known[$s.ScenarioId] = $true }
+    foreach ($o in $wanted.Keys) {
+        if (-not $known.ContainsKey($o)) { throw "-Only names scenario '$o', which is not in $ScenarioCsv" }
+    }
+    $scenarios = @($scenarios | Where-Object { $wanted.ContainsKey($_.ScenarioId) })
+    Write-Host "  only     : $($scenarios.Count) scenario(s) selected" -ForegroundColor Cyan
+}
+
 if ($scenarios.Count -eq 0) { throw "no enabled scenarios in $ScenarioCsv" }
+
+if ($RequiredStatusOverride) {
+    $ov = $RequiredStatusOverride.Trim().ToUpper()
+    $valid = Get-HarnessOperationalStatuses
+    if ($valid -notcontains $ov) {
+        throw "-RequiredStatusOverride must be one of $($valid -join ', ') - got '$RequiredStatusOverride'"
+    }
+    foreach ($s in $scenarios) { $s.RequiredStatus = $ov }
+    Write-Host "  status   : required_status overridden to $ov for every scenario in this run" -ForegroundColor Cyan
+}
 
 # ---------------------------------------------------------------- id demand
 # One id per scenario per side; a NEW modify_ship_id consumes one more per side.
