@@ -53,6 +53,10 @@ java/build/
 .env
 *.xlsx
 logs/
+
+# Per-run .xlsx reports (Publish-RunReport.ps1). Belt to *.xlsx's braces -
+# the folder also catches .tmp leftovers from an interrupted write.
+reports/
 __pycache__/
 
 .DS_Store

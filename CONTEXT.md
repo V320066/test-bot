@@ -210,6 +210,14 @@ several messages back to back (ADD, MODIFY, sometimes DELETE), and
 pointed at a raw export silently imports the ADD and leaves the MODIFY
 baseline untouched. `Split-Samples.ps1` writes one message per file.
 
+**The extract/re-emit round-trip is proven against real traffic.** All 75
+split payloads under `payloads/raw/` survive `Get-PayloadRecord` ->
+`New-EnvelopeXml` byte-for-byte (verified 2026-08-27, enforced by
+`tests/11-RoundTrip.Tests.ps1`, which self-skips on clones without the
+gitignored raw data). One asymmetry: the splits carry no `<?xml ...?>`
+declaration while generated payloads do (owner decision 2026-08-06), so the
+comparison starts at `<LegacyData`.
+
 **No `record-baseline-add.txt` is needed.** Diffing all five same-shipment
 ADD/MODIFY pairs in the real samples found no operation-semantics field - no
 `UPDATE_FLAG`, nothing that marks a record as an ADD rather than a MODIFY.
@@ -300,17 +308,29 @@ and never recycled, even if the run fails.
 
 ### scenarios.csv columns
 
+Every row is loaded and validated by `Import-HarnessScenarios`
+(`lib/Harness.Common.ps1`) - the single scenario registry loader, shared by
+the generator and the UI so neither re-implements it. It validates **every
+row before returning any of them**, and names the CSV row and line number in
+the message, because ids are burned at allocation time: a bad file must fail
+at zero cost.
+
 | Column | Meaning |
 |---|---|
 | `scenario_id` | unique key; duplicate ids fail the run |
+| `enabled` | blank or `Y` = run it; `N` skips the row without deleting it. Blank means enabled, so files written before the column existed keep working |
+| `name` | optional short human label, carried to the manifest's `Name` column |
 | `description` | free text |
 | `queue` | blank = config default, `LA`, `WM`, `BOTH`, or a full queue name |
+| `required_status` | blank or one of `PLANNED`, `OPEN`, `TENDERED`, `TENDER_ACCEPTED` - the operational status the shipment must reach between its ADD and its MODIFY (Phase 3). **Blank means no status push at all**, which is the shipped default: leaving it blank keeps a run byte-identical to the pre-status-API behaviour. `PLANNED` is where a shipment already sits after its ADD, so it too makes no API calls |
+| `action_sequence` | blank derives the historical plan - `ADD;MODIFY`, plus `MODIFY2` when `modify2_fields` is populated. An explicit `;` list of `ADD`/`MODIFY`/`MODIFY2` overrides it, which is what lets an ADD-only or MODIFY-only case ship as a row rather than a code change. Setting `modify2_fields` while omitting `MODIFY2` fails the run rather than silently dropping the second MODIFY |
 | `fields` | `FIELD=VALUE;FIELD=VALUE` applied to ADD **and** MODIFY |
 | `add_fields` / `modify_fields` | per-message overrides, same syntax |
 | `modify2_fields` | if non-empty, a **second** MODIFY is generated and sent after the first (the two-MODIFYs-in-a-row shape) |
 | `modify_ship_id` | blank = same id as ADD; `NEW` = allocate a fresh id (the never-added shape); or an explicit 8-digit id |
 | `delay_seconds` | overrides `timing.addToModifyDelaySeconds` for this scenario |
 | `allow_invalid_dates` | `Y` downgrades the date rule to a warning for this scenario |
+| `expected_status` | blank, `PRESENT`, or `ABSENT` (anything else fails the run, BEFORE ids are burned). Overrides Verify-Ids' PostRun expectation: `ABSENT` on an ADDed id enforces absence; either value on a modify-only id turns its informational check into an enforced one. Blank keeps the defaults. PreFlight ignores it. NOTE: this is an existence check on `COMM_DTL.MSG_ID`, NOT a `COMM_STAT_CD` value check - see TODO.md |
 
 Values may contain tokens: `{{SHIPMENT_ID}}`, `{{SCENARIO_ID}}`, `{{TODAY}}`,
 `{{TODAY+n}}`, `{{TODAY-n}}` (yyyyMMdd). Any other `{{...}}` left after
@@ -321,8 +341,14 @@ resolution fails the run. Field values are padded by the field map, so
 
 ### out/&lt;RunId&gt;/manifest.csv (written by Generate-Payloads)
 
-`RunId, Seq, ScenarioId, Description, Queue, QueueLabel, MsgType (ADD|MODIFY|MODIFY2),
-LegacyShipNum, File, AppliedFields, DelayAfterSeconds`
+`RunId, Seq, ScenarioId, Name, Description, Queue, QueueLabel, MsgType (ADD|MODIFY|MODIFY2),
+LegacyShipNum, File, AppliedFields, DelayAfterSeconds, ExpectedStatus, RequiredStatus,
+ActionSequence`
+
+(`Name` and `ExpectedStatus` added 2026-08-27, `RequiredStatus` and
+`ActionSequence` 2026-08-28; every consumer reads manifest columns by NAME via
+`Get-RowValue`, so manifests written before then still work - the new columns
+just read as blank.)
 
 ### out/&lt;RunId&gt;/verify-payloads.csv (written by Test-Payload)
 
@@ -337,6 +363,67 @@ MqMessageId, Error` - appended one row per message, immediately, so `-Resume`
 can skip anything already OK. The shipment column is named `LegacyShipNum` and
 timestamps are UTC ISO-8601, deliberately matching the Datadog CSV exports so
 correlation is a join.
+
+## Run reports - real .xlsx, never CSV
+
+`Publish-RunReport.ps1 -RunId <id>` builds one timestamped workbook per
+invocation: `<reporting.dir>/report-<RunId>-<utcstamp>.xlsx` (config
+`reporting.dir`, default `reports/`, gitignored - reports carry real shipment
+ids).
+
+**Route decision (2026-08-28): raw OpenXML via `System.IO.Compression`
+(`lib/Xlsx.Common.ps1`), NOT Excel COM.** Both were probed on the AVD and both
+work, but COM was rejected because (a) the Mac dev box has no Excel, so the
+suite could never test a COM writer, and (b) EXCEL.EXE measurably lingers
+~10 seconds after `Quit()` even with correct `ReleaseComObject` hygiene - an
+orphan-process risk on the locked-down AVD. The OpenXML output was verified
+in REAL Excel 16 via a one-off COM check (all cell types, XML escaping, and
+preserved space runs read back correctly; zero orphaned EXCEL.EXE). If a COM
+route is ever reconsidered, any orphan check must POLL with a timeout - an
+instant check reports phantom leaks on every run.
+
+Writer facts worth keeping: inline strings only (no sharedStrings part), all
+text cells `xml:space="preserve"` (whitespace is data here too), **CR encoded
+as `&#13;`** because every XML parser normalises a literal CRLF in element
+text to a bare LF and a verbatim fault body must survive intact, numeric .NET
+values become native numeric cells, ship numbers stay strings, builds to
+`.tmp` then moves into place, and the sheet renderer defuses the PS 5.1 comma
+trap (`@(, @(row1), @(row2))` wraps row1 - found via the real-Excel check).
+
+**Crash-safety - the journal.** Collection appends one JSON line per message
+to `out/<RunId>/report-journal.jsonl` (UTF-8 no BOM, flushed per case): a
+failure at case 90 keeps the first 89. The workbook is built ONLY from the
+journal, so `-FromJournal` rebuilds it without touching any run artifact
+(proven by a test that hides manifest.csv during the rebuild). A corrupt
+trailing line (torn write) is skipped with a warning, never fatal.
+
+Sheets, in workbook order:
+
+1. `Summary` - run id, overall result, report/collection timestamps, the
+   environment (queue manager, host(port), channel, queues, database target),
+   then test-case and message counts with pass/fail/not-run tallies.
+2. `Results` - **one row per test case**, where a test case is a scenario on
+   one queue side. Test id, name, queue, result, shipment ids, actions sent,
+   required vs reached operational status, per-step ADD/MODIFY/MODIFY2
+   outcome, DB verification, first/last send timestamps, error.
+3. `Errors` - failed items only, with the **full verbatim** text. Nothing in
+   this pipeline shortens an error string.
+4. `Messages` - one row per message: manifest x Test-Payload proof x runlog.
+5. `Comparison` - LA vs WM ship + send status per scenario/message, the
+   deliverable view.
+6. `Verification` - verify-*-results.
+
+Only manifest.csv is required; every other artifact degrades to blank
+columns. Every sheet but `Summary` carries an autofilter, the header row is
+frozen and bold everywhere, and pass/fail/not-run cells are colour-coded
+through named styles (`New-XlsxCell -Value x -Style pass|fail|warn`) so no
+sheet builder hard-codes a stylesheet index.
+
+Two writer traps worth keeping in mind. Excel reserves fill indices 0 and 1
+(none, gray125), so a real colour has to start at index 2 or every fill in
+the workbook lands one slot off. And `autoFilter` must come *after*
+`sheetData` in the worksheet part - the schema is order-sensitive and Excel
+rejects the file outright otherwise.
 
 ## Guardrails - preserve all of these
 

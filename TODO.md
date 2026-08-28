@@ -1,5 +1,109 @@
 # TODO
 
+## Status as of 2026-08-28 - scenario registry loader (Phase 1)
+
+- `Import-HarnessScenarios` in `lib/Harness.Common.ps1` is now the one
+  scenario loader. It validates EVERY row up front and names the CSV row and
+  line - duplicate ids, `enabled`, `queue`, `required_status`,
+  `action_sequence`, `modify_ship_id`, `delay_seconds`,
+  `allow_invalid_dates`, `expected_status`, plus every field name in every
+  mutation column and the width of its resolved value. Unknown fields and
+  over-wide values used to surface part-way through generation with ids
+  already burned; they now fail before the first id is allocated.
+- Token values are measured AFTER resolution: `PICKUP_DATE_1={{TODAY+7}}` is
+  11 raw characters against an 8-wide field, so a naive width check would
+  reject every date scenario in the registry.
+- `scenarios.csv` gained three columns: `enabled`, `required_status`,
+  `action_sequence`. All are optional and blank-default to the old
+  behaviour. `required_status` is blank on all 8 shipped rows on purpose -
+  see the open question below. `RequiredStatus` and `ActionSequence` now
+  reach the manifest.
+- **Quick-Test.ps1 gained `-StateDir`**, closing the "test suite mutates the
+  REAL `state/next_id.txt`" item below. `tests/08` now allocates from a
+  sandbox under `TestTmp`, so a suite run no longer burns ids off the live
+  watermark. Before this, running the suite twice in a day failed the
+  legacy-absorb test because the first run had pushed the watermark past
+  95000123. A new test pins the reason the default still points at the real
+  `state/`: Quick-Test and the batch harness must share one watermark.
+- Deviation from the Phase 1 brief, deliberate: the brief says "pad or
+  truncate every written value to the declared width". This harness
+  **throws** on an over-wide value instead (CONTEXT.md guardrail 2). Silently
+  truncating a field is exactly the class of defect the whole project exists
+  to avoid - it produces a record that still parses and still sends but means
+  something different. Padding short values is unchanged.
+
+## Status as of 2026-08-28 - .xlsx run reports
+
+- `Publish-RunReport.ps1` + `lib/Xlsx.Common.ps1`: one timestamped .xlsx per
+  run under `reports/` (config `reporting.dir`; folder gitignored). Raw
+  OpenXML through `System.IO.Compression` - no Excel, no modules. Excel COM
+  was probed (works, Office 16.0) but rejected: untestable on the Mac and
+  EXCEL.EXE lingers ~10s after Quit() (orphan risk). Output verified to open
+  in real Excel via a one-off COM check, zero orphans. See CONTEXT.md
+  "Run reports".
+- Crash-safe collection: JSON-lines journal `out/<RunId>/report-journal.jsonl`
+  appended per case; `-FromJournal` rebuilds the workbook from the journal
+  alone (the case-90 recovery path). Torn trailing lines skip with a warning.
+- New tests in `tests/12-Report.Tests.ps1` (structural zip/XML checks only,
+  so they pass on the Mac): writer parts, escaping + space preservation,
+  numeric cells, sheet-name sanitising, the PS comma-trap regression,
+  publish/rebuild/truncated-journal/no-manifest paths.
+- **The full report spec arrived 2026-08-28 and the workbook now matches it.**
+  (It had been truncated in transit twice, so the earlier sheet layout was my
+  design under a "choose whatever is optimal" delegation.) Added since:
+  - a `Summary` sheet carrying the ENVIRONMENT - queue manager, host(port),
+    channel, queues, database target - plus pass/fail/not-run tallies. The
+    environment is written into the journal at collection time, not read from
+    config at build time, so `-FromJournal` months later still names the queue
+    manager the run actually went to.
+  - a `Results` sheet at the spec's granularity: one row per TEST CASE
+    (scenario x queue side), not per message, with required vs reached
+    operational status and per-step ADD/MODIFY/MODIFY2 outcomes.
+  - an `Errors` sheet: failed items only, full verbatim text.
+  - autofilter and pass/fail colour-coding, via named styles.
+  The old `Run` sheet is renamed `Summary`; `Messages`, `Comparison` and
+  `Verification` are unchanged and still carry the per-message detail.
+- `status-results.csv` is read if the run produced one (Phase 3) and reaches
+  the journal, Summary counts, Results and Errors. A run whose scenarios all
+  leave `required_status` blank simply has no such file and Results reports
+  "not requested".
+- Two OpenXML traps found while adding the colours, both now covered by
+  tests: Excel reserves fill indices 0 and 1, so a real fill must start at 2;
+  and `autoFilter` must follow `sheetData` in the worksheet part or Excel
+  refuses the file. A third, subtler one: a literal CRLF in cell text is
+  normalised to LF by every XML parser, so CR is now written as `&#13;` -
+  without it a Windows-newline fault body came back altered, which is exactly
+  what "never shorten or change error text" is meant to prevent.
+
+## Status as of 2026-08-27 - scenarios.csv columns + round-trip tests
+
+- `scenarios.csv` gained two OPTIONAL columns: `name` (short human label,
+  second column) and `expected_status` (last column; blank / `PRESENT` /
+  `ABSENT`, validated before any id is burned). Both flow into the manifest
+  as `Name` / `ExpectedStatus`; old CSVs and old manifests without them keep
+  working (`Get-RowValue` reads absent columns as blank).
+- `Verify-Ids.ps1` PostRun honours `ExpectedStatus`: `ABSENT` on an ADDed id
+  enforces absence, and either value on a modify-only id upgrades the
+  informational check to an enforced one. PreFlight is unchanged.
+- **`expected_status` is an existence check, not a `COMM_STAT_CD` check.**
+  Checking an actual status code would need `DbCheck.java` to select and
+  report a second column - a Java 6 source change compiled off-box (JDK 8,
+  `-source/-target 1.6`) and re-embedded via `Install-DbCheck.ps1`. Not done;
+  open item below.
+- All 8 scenario rows now carry a `name`; `expected_status` is deliberately
+  blank everywhere, INCLUDING `S07_NEVER_ADDED`: its modify-only id will
+  likely be FOUND in `COMM_DTL` simply because PCS logs every received
+  message - FOUND there does not mean a shipment was created. Setting
+  `ABSENT` on it would fail the run for the wrong reason. Ask the owner what
+  the right expectation is before filling it in.
+- New tests: `tests/10-FieldMapLoader.Tests.ps1` (fieldmap/config loader
+  validation failures, new-column validation and backward compat) and
+  `tests/11-RoundTrip.Tests.ps1` (all 75 raw payloads round-trip
+  extract->re-emit byte-for-byte, self-skipping where `payloads/raw/` is
+  absent; every scenario round-trips from disk against the baseline with
+  shipment numbers and timestamps masked). `tests/05` gained ExpectedStatus
+  coverage.
+
 ## Status as of 2026-08-06
 
 Transport, Oracle plumbing and the payload baseline are all wired and verified
@@ -94,6 +198,14 @@ Oracle config now points at `COMM_DTL`, and the envelope now carries the
 
 ## Open questions - ask the owner, don't guess
 
+- **Should `expected_status` check `COMM_STAT_CD` values (e.g. `SNT`) rather
+  than existence?** Today it is PRESENT/ABSENT on `COMM_DTL.MSG_ID` because
+  `DbCheck.java` only reports FOUND/MISSING per id. A value check needs
+  DbCheck to select and print a second column: Java 6 source change, compiled
+  off-box, re-embedded via `Install-DbCheck.ps1`, plus offline-SQL and
+  read-back support. Also decide what `S07_NEVER_ADDED` should expect - see
+  the 2026-08-27 status note on why `ABSENT` there is probably wrong.
+
 - **Verification no longer proves a shipment landed - ACCEPTED.** `PCS_RO` can
   only see the PCS communication tables, so `Verify-Ids` proves PCS received
   the message and forwarded it, not that TMS created a shipment. The owner
@@ -130,13 +242,19 @@ Oracle config now points at `COMM_DTL`, and the envelope now carries the
   `Quick-Test.ps1 -StatusText226` and `tests/00-Baseline.Tests.ps1` reference
   the name. Either identify what it really is, or drop the field and its
   Quick-Test switch.
-- **The test suite mutates the REAL `state/next_id.txt`.** `Quick-Test.ps1`
-  has no `-StateDir` parameter, so `tests/08-QuickTest.Tests.ps1` allocates
-  from the live watermark; a few suite runs pushed it from 10450003 to
-  95000137. Nothing was ever sent from those ids so none are truly consumed,
-  but the watermark is now near the top of its band. Either give Quick-Test a
-  `-StateDir` so tests can be sandboxed, or reset the watermark by hand after
-  running the suite.
+- ~~**The test suite mutates the REAL `state/next_id.txt`.**~~ **FIXED
+  2026-08-28** by giving `Quick-Test.ps1` a `-StateDir` parameter and pointing
+  `tests/08` at a sandbox. The live watermark sits near the top of its band
+  (earlier suite runs pushed it from 10450003 to ~95000137) but nothing was
+  ever sent from those ids, and no further suite run will move it. Reset it by
+  hand if the band matters.
+
+- **Which `required_status` does each scenario actually need?** All 8 shipped
+  rows are blank, which means no status push - deliberately, so the column's
+  arrival changed no behaviour. Blank is also the only honest default while
+  `ProcessLoadReturnToOpen` (PLANNED -> OPEN) is still unverified. The owner
+  should decide per scenario; the UI's single-test mode can override one at a
+  time in the meantime.
 
 - **`SECOND_NUM` (offset 10, 8 digits): meaning unknown.** It varies per
   shipment in the samples. If it must be unique, synthetic shipments currently

@@ -92,6 +92,11 @@
     "_odpNote": "Optional path to Oracle.ManagedDataAccess.dll. If blank or not found, the scripts run in offline mode: they emit a .sql file for you to run in SQL Developer and read the results back from an exported CSV. Offline mode needs no driver and is the expected path on a locked-down image."
   },
 
+  "reporting": {
+    "_comment": "Publish-RunReport.ps1 output folder for the per-run .xlsx report, resolved against the harness root when relative. One timestamped workbook per invocation; the JSON-lines journal it is built from lives in out/<RunId>/report-journal.jsonl. Gitignored (reports/ and *.xlsx) - reports carry real shipment ids.",
+    "dir": "reports"
+  },
+
   "logging": {
     "_comment": "Run log under dir (resolved against the harness root when relative): one line per MQ put (with the returned message id) and per DB query. payloadTruncateLength caps how many characters of a payload body appear on a log line; 0 logs no body at all. Credentials are NEVER logged.",
     "dir": "logs",
