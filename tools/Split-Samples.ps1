@@ -22,11 +22,16 @@
 param(
     [Parameter(Mandatory = $true)]
     [string] $SourceDir,
-    [string] $OutDir = (Join-Path (Split-Path $PSScriptRoot -Parent) 'samples')
+    [string] $OutDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+# $PSScriptRoot is EMPTY while parameters are bound under `powershell.exe -File`
+# (PS 5.1), so this path defaults HERE rather than in the param block. A path
+# passed in explicitly is left exactly as given.
+if (-not $OutDir) { $OutDir = Join-Path (Split-Path $PSScriptRoot -Parent) 'samples' }
 
 if (-not (Test-Path $SourceDir)) { throw "source directory not found: $SourceDir" }
 if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Force -Path $OutDir | Out-Null }

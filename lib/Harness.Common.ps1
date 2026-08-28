@@ -920,22 +920,36 @@ function ConvertTo-CsvField {
     return $Value
 }
 
-function Add-RunLogEntry {
-    # Appends one row immediately (that is what makes -Resume possible after a
-    # mid-run failure). UTF-8 without BOM.
-    param([string]$Path, [hashtable]$Row)
+function Add-CsvRow {
+    # Appends one row to a CSV, writing the header first if the file is new.
+    # Every append is flushed before the next case starts, which is what makes
+    # both -Resume and the report journal survive a mid-run crash.
+    # UTF-8 without BOM.
+    param([string]$Path, [string[]]$Columns, [hashtable]$Row)
     $utf8 = New-Object System.Text.UTF8Encoding($false)
     if (-not (Test-Path $Path)) {
-        [System.IO.File]::AppendAllText($Path, (($HarnessRunLogColumns -join ',') + [Environment]::NewLine), $utf8)
+        [System.IO.File]::AppendAllText($Path, (($Columns -join ',') + [Environment]::NewLine), $utf8)
     }
     $vals = @()
-    foreach ($c in $HarnessRunLogColumns) {
+    foreach ($c in $Columns) {
         $v = ''
         if ($Row.ContainsKey($c)) { $v = [string]$Row[$c] }
         $vals += (ConvertTo-CsvField -Value $v)
     }
     [System.IO.File]::AppendAllText($Path, (($vals -join ',') + [Environment]::NewLine), $utf8)
 }
+
+function Add-RunLogEntry {
+    # Appends one run-log row immediately (that is what makes -Resume possible
+    # after a mid-run failure).
+    param([string]$Path, [hashtable]$Row)
+    Add-CsvRow -Path $Path -Columns $HarnessRunLogColumns -Row $Row
+}
+
+# status-results.csv, written per shipment by Send-Payloads and read by
+# Publish-RunReport. Error holds the VERBATIM fault body - never shortened.
+$HarnessStatusResultColumns = @('TimestampUtc', 'RunId', 'ScenarioId', 'QueueLabel', 'LegacyShipNum',
+                                'SystemLoadId', 'RequiredStatus', 'StatusReached', 'Ok', 'ElapsedMs', 'Error')
 
 # ---------------------------------------------------------------- CSV helpers
 function Get-RowValue {

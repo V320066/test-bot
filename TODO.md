@@ -1,5 +1,47 @@
 # TODO
 
+## Status as of 2026-08-28 - operational status API (Phase 3)
+
+- `lib/StatusApi.Common.ps1` is the whole client: transition map, the three
+  SOAP operations, fault handling, retry policy, DB verification and the
+  `Set-ShipmentStatus` orchestrator. `Set-ShipmentStatus.ps1` is a thin CLI
+  over it (`-WhatIfEnvelope` prints the exact request bodies and sends
+  nothing). `Send-Payloads.ps1` calls it between ADD and MODIFY when a
+  scenario sets `required_status`. `tests/13-StatusApi.Tests.ps1` covers all
+  of it with a mocked HTTP layer and a mocked DB - no network, no database.
+- **BLOCKED, and this is the headline.** The brief's Phase 3 schema hints
+  (`SHPM_T`, `LD_LEG_T`, `LD_LEG_DETL_T`) name exactly the tables that were
+  already proven not to exist for `PCS_RO` on 2026-08-06. The
+  `SystemLoadID` lookup and the `CUR_OPTLSTAT_ID` verification poll both
+  depend on them, so **neither can run through the current grant**. Nothing
+  was guessed: `Get-SystemLoadId` throws with that as the stated reason,
+  verification without a reader returns `UNVERIFIED` rather than a silent
+  pass, and `statusApi.statusIdMap` ships empty.
+- I could not run the exploratory queries myself (no route to the database
+  from this session), so `sql/explore-loadid.sql` holds them, read-only and
+  annotated, for someone with TMS visibility. It answers three things:
+  (1) the join from the 8-digit shipment number to `LD_LEG_ID`, (2) whether
+  `SystemPlanID` is its own identifier, (3) the `CUR_OPTLSTAT_ID` -> status
+  name mapping. **Until those come back, drive a status with an explicit
+  `-SystemLoadId`** (or `Send-Payloads -SystemLoadIdCsv`).
+- `PLANNED -> OPEN` stays marked UNVERIFIED in config and in the CLI's own
+  output. `processTenderAccept` is the confirmed one (200 OK against TS1).
+- Nothing was ever sent to TS1 from this session - a status transition
+  changes real shipment state, so it needs a human to say go.
+
+## Bug fixed 2026-08-28 - every entry point was broken under `-File`
+
+`$PSScriptRoot` (and `$PSCommandPath`, and `$MyInvocation.MyCommand.Path`)
+are ALL empty while parameters are bound under `powershell.exe -File` on
+PS 5.1, so a default of `(Join-Path $PSScriptRoot 'config.json')` failed with
+"Cannot bind argument to parameter 'Path' because it is an empty string".
+RUNBOOK-AVD.md line 25 documents `-File` as the execution-policy escape
+hatch, so this broke the harness on its own target machine - 17 scripts,
+including `Quick-Test.ps1` and `Generate-Payloads.ps1`. Path defaults now sit
+in the script body. A static test in `tests/01-Lib.Tests.ps1` fails the build
+if any param block reintroduces it - it caught three scripts the first sweep
+missed, which is why it is a test and not a note.
+
 ## Status as of 2026-08-28 - scenario registry loader (Phase 1)
 
 - `Import-HarnessScenarios` in `lib/Harness.Common.ps1` is now the one

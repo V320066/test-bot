@@ -21,11 +21,16 @@
 param(
     [string] $Javac = 'javac',
     [switch] $FromClasses,
-    [string] $BuildDir = (Join-Path $PSScriptRoot 'build')
+    [string] $BuildDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+# $PSScriptRoot is EMPTY while parameters are bound under `powershell.exe -File`
+# (PS 5.1), so these paths default HERE rather than in the param block. A path
+# passed in explicitly is left exactly as given.
+if (-not $BuildDir) { $BuildDir = Join-Path $PSScriptRoot 'build' }
 
 function Invoke-NativeHere {
     param([string]$Exe, [string[]]$Arguments)

@@ -25,9 +25,9 @@
 #>
 [CmdletBinding()]
 param(
-    [string] $ConfigPath = (Join-Path $PSScriptRoot 'config.json'),
-    [string] $OutRoot    = (Join-Path $PSScriptRoot 'out'),
-    [string] $StateDir   = (Join-Path $PSScriptRoot 'state'),
+    [string] $ConfigPath = '',
+    [string] $OutRoot    = '',
+    [string] $StateDir   = '',
     [string] $OutFile    = '',
     [switch] $CheckDb,
     [string] $DbPassword
@@ -35,6 +35,13 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+# $PSScriptRoot is EMPTY while parameters are bound under `powershell.exe -File`
+# (PS 5.1), so these paths default HERE rather than in the param block. A path
+# passed in explicitly is left exactly as given.
+if (-not $ConfigPath) { $ConfigPath = Join-Path $PSScriptRoot 'config.json' }
+if (-not $OutRoot) { $OutRoot = Join-Path $PSScriptRoot 'out' }
+if (-not $StateDir) { $StateDir = Join-Path $PSScriptRoot 'state' }
 . (Join-Path $PSScriptRoot 'lib/Harness.Common.ps1')
 
 $cfg = Import-HarnessConfig -Path $ConfigPath

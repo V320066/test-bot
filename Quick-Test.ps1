@@ -141,19 +141,26 @@ param(
     [int]    $CheckAfterSeconds = 20,
     [string] $DbPassword,            # skip the prompt (automation)
 
-    [string] $ConfigPath = (Join-Path $PSScriptRoot 'config.json'),
-    [string] $OutDir     = (Join-Path $PSScriptRoot 'out/quick'),
+    [string] $ConfigPath = '',
+    [string] $OutDir     = '',
 
     # Where the shared id watermark lives. Defaults to the real state/ folder,
     # which is the point - Quick-Test and Generate-Payloads must draw from the
     # SAME watermark so they can never hand out the same shipment id. Override
     # it only to sandbox a run (the test suite does, so a suite run no longer
     # burns real ids off the live watermark).
-    [string] $StateDir   = (Join-Path $PSScriptRoot 'state')
+    [string] $StateDir   = ''
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+# $PSScriptRoot is EMPTY while parameters are bound under `powershell.exe -File`
+# (PS 5.1), so these paths default HERE rather than in the param block. A path
+# passed in explicitly is left exactly as given.
+if (-not $ConfigPath) { $ConfigPath = Join-Path $PSScriptRoot 'config.json' }
+if (-not $OutDir) { $OutDir = Join-Path $PSScriptRoot 'out/quick' }
+if (-not $StateDir) { $StateDir = Join-Path $PSScriptRoot 'state' }
 
 # Script-scope state referenced before first assignment - StrictMode requires
 # these to exist.

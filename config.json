@@ -92,6 +92,35 @@
     "_odpNote": "Optional path to Oracle.ManagedDataAccess.dll. If blank or not found, the scripts run in offline mode: they emit a .sql file for you to run in SQL Developer and read the results back from an exported CSV. Offline mode needs no driver and is the expected path on a locked-down image."
   },
 
+  "statusApi": {
+    "_comment": "Operational status transitions between a shipment's ADD and its MODIFY. baseUrl is ENVIRONMENT-SPECIFIC and belongs here, never in a script body - the value below is the TS1 TEST environment. The SOAP 1.2 envelope namespace deliberately travels with Content-Type application/xml rather than application/soap+xml: that combination is what the server accepts, do not 'correct' it. Transition map: PLANNED is where a shipment sits after its ADD and needs NO calls; OPEN takes one ProcessLoadReturnToOpen; TENDERED takes one processTender; TENDER_ACCEPTED takes processTender THEN processTenderAccept and is never reachable in a single call.",
+    "_statusNote": "ProcessLoadReturnToOpen (PLANNED -> OPEN) is UNVERIFIED: the only observed run returned HTTP 500 with a soapenv:Fault (Server.userException) while SystemPlanID was set equal to SystemLoadID. processTenderAccept is confirmed working (200 OK against TS1). See TODO.md.",
+    "baseUrl": "https://abus-tms-mulews-ts1.jdadelivers.com/webservices/services/TransportationManager2",
+    "environment": "TS1",
+    "credentialTarget": "TMS_STATUS_API",
+    "_credentialNote": "NO TOKEN LIVES IN THIS FILE. Resolution order matches the DB password: 1) TMS_STATUS_API_TOKEN environment variable, 2) Windows Credential Manager generic credential named by credentialTarget (cmdkey /generic:TMS_STATUS_API /user:api /pass), 3) interactive prompt, held in memory for the session only. The value is the base64 blob that follows 'Basic '. Never written to disk, never logged, never committed - the Authorization header is excluded from every log line.",
+    "timeoutSeconds": 60,
+    "retry": {
+      "_comment": "Backoff applies ONLY to genuine transients: connection failures, timeouts, and 5xx responses that are NOT SOAP userExceptions. A userException means the request was understood and rejected, so retrying only wastes time and muddies the log.",
+      "maxAttempts": 3,
+      "initialDelaySeconds": 2,
+      "backoffMultiplier": 2
+    },
+    "verify": {
+      "_comment": "After each call the shipment's status is confirmed by POLLING THE DATABASE for CUR_OPTLSTAT_ID. The HTTP response is never taken as proof on its own, and a bare Start-Sleep is never the verification mechanism.",
+      "timeoutSeconds": 120,
+      "pollIntervalSeconds": 5
+    },
+    "defaults": {
+      "_comment": "carrierCode is overridable per scenario - some scenarios vary the carrier.",
+      "carrierCode": "WENL",
+      "tenderAcceptedBy": "Test"
+    },
+    "statusIdMap": {
+      "_comment": "CUR_OPTLSTAT_ID -> operational status name. EMPTY ON PURPOSE: the mapping is not derivable from anything PCS_RO can see. 335 has been observed as a load status value but which name it carries is unconfirmed, and guessing here would silently mis-report every verification. Fill it in once sql/explore-loadid.sql question 3 is answered."
+    }
+  },
+
   "reporting": {
     "_comment": "Publish-RunReport.ps1 output folder for the per-run .xlsx report, resolved against the harness root when relative. One timestamped workbook per invocation; the JSON-lines journal it is built from lives in out/<RunId>/report-journal.jsonl. Gitignored (reports/ and *.xlsx) - reports carry real shipment ids.",
     "dir": "reports"

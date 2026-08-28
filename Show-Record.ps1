@@ -20,8 +20,8 @@
 param(
     [string]   $RecordPath   = '',
     [string]   $PayloadPath  = '',
-    [string]   $FieldMapPath = (Join-Path $PSScriptRoot 'fieldmap.csv'),
-    [string]   $TemplatesDir = (Join-Path $PSScriptRoot 'templates'),
+    [string]   $FieldMapPath = '',
+    [string]   $TemplatesDir = '',
     [string[]] $Field        = @(),
     [switch]   $Ruler,
     [ValidateRange(1, 1000)]
@@ -31,6 +31,12 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+# $PSScriptRoot is EMPTY while parameters are bound under `powershell.exe -File`
+# (PS 5.1), so these paths default HERE rather than in the param block. A path
+# passed in explicitly is left exactly as given.
+if (-not $FieldMapPath) { $FieldMapPath = Join-Path $PSScriptRoot 'fieldmap.csv' }
+if (-not $TemplatesDir) { $TemplatesDir = Join-Path $PSScriptRoot 'templates' }
 . (Join-Path $PSScriptRoot 'lib/Harness.Common.ps1')
 
 $fieldMap = Import-HarnessFieldMap -Path $FieldMapPath

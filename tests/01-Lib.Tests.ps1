@@ -217,3 +217,40 @@ It 'run log rows append immediately with CSV quoting for embedded commas' {
     Assert-Equal 'boom, with comma "x"' $rows[0].Error 'quoting round-trips'
     Assert-True (@($rows[0].PSObject.Properties.Name) -contains 'LegacyShipNum') 'LegacyShipNum column name (Datadog join)'
 }
+
+It 'no entry-point script resolves a path from $PSScriptRoot in its param block' {
+    # $PSScriptRoot - and $PSCommandPath, and $MyInvocation.MyCommand.Path -
+    # are ALL empty while parameters are bound under `powershell.exe -File` on
+    # PS 5.1. A default of (Join-Path $PSScriptRoot 'config.json') therefore
+    # dies with "Cannot bind argument to parameter 'Path' because it is an
+    # empty string" - and RUNBOOK-AVD.md documents `-File` as the
+    # execution-policy escape hatch, so this broke the harness on the AVD.
+    # Defaults belong in the body, where $PSScriptRoot is populated again.
+    $scripts = @(Get-ChildItem -Path $RepoRoot -Filter '*.ps1' -File) +
+               @(Get-ChildItem -Path (Join-Path $RepoRoot 'tools') -Filter '*.ps1' -File -ErrorAction SilentlyContinue) +
+               @(Get-ChildItem -Path (Join-Path $RepoRoot 'java') -Filter '*.ps1' -File -ErrorAction SilentlyContinue)
+    $bad = @()
+    foreach ($s in $scripts) {
+        $text = [System.IO.File]::ReadAllText($s.FullName)
+        $m = [regex]::Match($text, '(?ms)^param\s*\((?<body>.*?)^\)\s*$')
+        if (-not $m.Success) { continue }
+        if ($m.Groups['body'].Value -match '\$PSScriptRoot') { $bad += $s.Name }
+    }
+    Assert-Equal '' ($bad -join ', ') 'these scripts break under powershell.exe -File'
+}
+
+It 'Add-CsvRow writes a header once and quotes embedded newlines' {
+    # status-results.csv carries verbatim SOAP fault bodies, which contain
+    # commas, quotes and newlines. If any of those broke the CSV the error
+    # text would be silently mangled - the one thing this pipeline promises
+    # not to do.
+    $p = Join-Path $TestTmp 'addcsvrow.csv'
+    $cols = @('A', 'B')
+    $fault = "line1`r`nline2, `"quoted`""
+    Add-CsvRow -Path $p -Columns $cols -Row @{ A = '1'; B = $fault }
+    Add-CsvRow -Path $p -Columns $cols -Row @{ A = '2' }
+    $rows = @(Import-Csv -Path $p)
+    Assert-Equal 2 $rows.Count 'two rows, one header'
+    Assert-Equal $fault $rows[0].B 'newlines, commas and quotes all round-trip'
+    Assert-Equal '' $rows[1].B 'a missing key writes blank, not a shifted column'
+}

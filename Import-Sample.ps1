@@ -24,13 +24,18 @@ param(
     [string] $SamplePath,
     [ValidateSet('Auto', 'Add', 'Modify')]
     [string] $Kind = 'Auto',
-    [string] $TemplatesDir = (Join-Path $PSScriptRoot 'templates'),
+    [string] $TemplatesDir = '',
     [string] $OutPath = '',
     [switch] $NoWrite
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+# $PSScriptRoot is EMPTY while parameters are bound under `powershell.exe -File`
+# (PS 5.1), so these paths default HERE rather than in the param block. A path
+# passed in explicitly is left exactly as given.
+if (-not $TemplatesDir) { $TemplatesDir = Join-Path $PSScriptRoot 'templates' }
 . (Join-Path $PSScriptRoot 'lib/Harness.Common.ps1')
 
 if (-not (Test-Path $SamplePath)) { throw "sample not found: $SamplePath" }

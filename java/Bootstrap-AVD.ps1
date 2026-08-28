@@ -20,14 +20,20 @@
 #>
 [CmdletBinding()]
 param(
-    [string] $ClassDir   = (Join-Path $PSScriptRoot 'classes'),
-    [string] $ConfigPath = (Join-Path (Split-Path $PSScriptRoot -Parent) 'config.json'),
+    [string] $ClassDir   = '',
+    [string] $ConfigPath = '',
     [switch] $Force,
     [switch] $VerifyClasspath
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+# $PSScriptRoot is EMPTY while parameters are bound under `powershell.exe -File`
+# (PS 5.1), so these paths default HERE rather than in the param block. A path
+# passed in explicitly is left exactly as given.
+if (-not $ClassDir) { $ClassDir = Join-Path $PSScriptRoot 'classes' }
+if (-not $ConfigPath) { $ConfigPath = Join-Path (Split-Path $PSScriptRoot -Parent) 'config.json' }
 
 # ===EMBEDDED-CLASS-BEGIN=== (managed by Build-Embed.ps1 - do not hand-edit)
 $EmbeddedClassBase64 = @'

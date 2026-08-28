@@ -33,18 +33,34 @@
 #>
 [CmdletBinding()]
 param(
-    [string]   $ConfigPath = (Join-Path $PSScriptRoot 'config.json'),
-    [string]   $OutRoot    = (Join-Path $PSScriptRoot 'out'),
+    [string]   $ConfigPath = '',
+    [string]   $OutRoot    = '',
     [string]   $RunId      = '',
     [string]   $RunDir     = '',
     [switch]   $DryRun,
     [switch]   $Resume,
-    [string[]] $Only       = @()
+    [string[]] $Only       = @(),
+
+    # Operational status push between ADD and MODIFY (Phase 3). Scenarios with
+    # a blank required_status are unaffected either way.
+    [switch]   $SkipStatusPush,
+    # CSV of LegacyShipNum,SystemLoadId. The load-id lookup needs TMS tables
+    # PCS_RO cannot see, so this is how a known load id gets in by hand until
+    # the join path is settled - see sql/explore-loadid.sql.
+    [string]   $SystemLoadIdCsv = '',
+    [string]   $StatusToken     = ''
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+# $PSScriptRoot is EMPTY while parameters are bound under `powershell.exe -File`
+# (PS 5.1), so these paths default HERE rather than in the param block. A path
+# passed in explicitly is left exactly as given.
+if (-not $ConfigPath) { $ConfigPath = Join-Path $PSScriptRoot 'config.json' }
+if (-not $OutRoot) { $OutRoot = Join-Path $PSScriptRoot 'out' }
 . (Join-Path $PSScriptRoot 'lib/Harness.Common.ps1')
+. (Join-Path $PSScriptRoot 'lib/StatusApi.Common.ps1')
 
 $cfg = Import-HarnessConfig -Path $ConfigPath
 $dir = Resolve-RunDir -OutRoot $OutRoot -RunId $RunId -RunDir $RunDir
@@ -111,6 +127,33 @@ if (-not $DryRun) {
     $classpath = Get-MqClasspath -Config $cfg -HarnessRoot $PSScriptRoot
 }
 
+# ---------------------------------------------------------------- status push
+# A scenario's required_status says where the shipment must be before its
+# MODIFY is sent. Blank means no push at all, which is every scenario in the
+# shipped registry - so this whole block is inert unless someone opts in.
+$wantsStatus = @($manifest | Where-Object { (Get-RowValue $_ 'RequiredStatus') -ne '' }).Count -gt 0
+$statusSettings = $null
+$statusResultsPath = Join-Path $dir 'status-results.csv'
+$loadIdMap = @{}
+if ($wantsStatus -and -not $SkipStatusPush -and -not $DryRun) {
+    $statusSettings = Get-StatusApiSettings -Config $cfg
+    Write-Host "  status : pushing to required_status via $($statusSettings.Environment) ($($statusSettings.BaseUrl))" -ForegroundColor Cyan
+    if ($SystemLoadIdCsv) {
+        if (-not (Test-Path $SystemLoadIdCsv)) { throw "-SystemLoadIdCsv not found: $SystemLoadIdCsv" }
+        foreach ($r in @(Import-Csv -Path $SystemLoadIdCsv)) {
+            $k = (Get-RowValue $r 'LegacyShipNum').Trim()
+            if ($k) { $loadIdMap[$k] = (Get-RowValue $r 'SystemLoadId').Trim() }
+        }
+        Write-Host "  loadids: $($loadIdMap.Count) supplied from $SystemLoadIdCsv" -ForegroundColor DarkGray
+    }
+} elseif ($wantsStatus -and $SkipStatusPush) {
+    Write-Host '  status : -SkipStatusPush set - required_status is NOT being enforced this run' -ForegroundColor Yellow
+}
+
+# Scenario-sides whose status push failed. Their MODIFY is skipped rather than
+# sent against a shipment in the wrong state.
+$statusBlocked = @{}
+
 # ---------------------------------------------------------------- send loop
 Write-Host ''
 $sent = 0; $skipped = 0; $failed = 0
@@ -123,6 +166,22 @@ foreach ($row in $manifest) {
     if ($alreadyOk.ContainsKey($key)) {
         Write-Host "$label  SKIP (already OK)" -ForegroundColor Cyan
         $skipped++
+        continue
+    }
+
+    # The shipment never reached the status this scenario requires, so its
+    # MODIFY would land against a shipment in the wrong state. Record the
+    # skip explicitly - silence here would read as a passing test.
+    $sideKey = ('{0}|{1}' -f $row.ScenarioId, $row.Queue)
+    $gate = Get-StatusSkipDecision -MsgType ([string]$row.MsgType) -SideKey $sideKey -Blocked $statusBlocked
+    if ($gate.Skip) {
+        $why = $gate.Reason
+        Add-RunLogEntry -Path $runlogPath -Row @{
+            TimestampUtc = Get-UtcTimestamp; RunId = $thisRunId; ScenarioId = [string]$row.ScenarioId
+            MsgType = [string]$row.MsgType; Queue = [string]$row.Queue; LegacyShipNum = [string]$row.LegacyShipNum
+            Status = 'SKIPPED'; MqMessageId = ''; Error = "required status not reached, MODIFY not sent: $why" }
+        Write-Host "$label  SKIPPED - required status not reached" -ForegroundColor Yellow
+        $failed++
         continue
     }
 
@@ -190,10 +249,44 @@ foreach ($row in $manifest) {
         Write-Host "      waiting ${delay}s..." -ForegroundColor DarkGray
         Start-Sleep -Seconds $delay
     }
+
+    # ---- push to the required operational status, after the ADD ----------
+    # The gap above has already elapsed, so the shipment has had the
+    # configured time to appear before we go looking for its load id.
+    $required = (Get-RowValue $row 'RequiredStatus')
+    if ($statusSettings -and $row.MsgType -eq 'ADD' -and $required -ne '') {
+        $ship = [string]$row.LegacyShipNum
+        Write-Host "      status: driving $ship to $required..." -ForegroundColor DarkGray
+        $known = ''
+        if ($loadIdMap.ContainsKey($ship)) { $known = $loadIdMap[$ship] }
+        $sres = Set-ShipmentStatus -ShipmentNumber $ship -TargetStatus $required `
+                    -Settings $statusSettings -SystemLoadId $known -Token $StatusToken -Config $cfg
+        Add-CsvRow -Path $statusResultsPath -Columns $HarnessStatusResultColumns -Row @{
+            TimestampUtc = Get-UtcTimestamp; RunId = $thisRunId; ScenarioId = [string]$row.ScenarioId
+            QueueLabel = (Get-RowValue $row 'QueueLabel'); LegacyShipNum = $ship
+            SystemLoadId = [string]$sres.SystemLoadId; RequiredStatus = $required
+            StatusReached = [string]$sres.StatusReached; Ok = [string]$sres.Ok
+            ElapsedMs = [string]$sres.ElapsedMs
+            Error = [string]$sres.Error }   # verbatim fault body, never shortened
+
+        if ($sres.Ok) {
+            Write-Host "      status: reached $($sres.StatusReached)" -ForegroundColor Green
+        } else {
+            # Not fatal to the run: this scenario-side is failed and its
+            # MODIFY skipped, while other scenarios carry on.
+            $statusBlocked[$sideKey] = [string]$sres.Error
+            Write-Host "      status: FAILED - $($sres.Error)" -ForegroundColor Red
+            $failed++
+        }
+    }
 }
 
 Write-Host ''
 Write-Host ("Done: {0} sent, {1} skipped, {2} failed.  Run log: {3}" -f $sent, $skipped, $failed, $runlogPath) -ForegroundColor Cyan
+if ($statusBlocked.Count -gt 0) {
+    Write-Host ("Status: {0} scenario-side(s) never reached their required status; their MODIFYs were SKIPPED:" -f $statusBlocked.Count) -ForegroundColor Yellow
+    foreach ($k in $statusBlocked.Keys) { Write-Host "  $k - $($statusBlocked[$k])" -ForegroundColor Yellow }
+}
 if (-not $DryRun) {
     Write-Host "Next:  .\Verify-Ids.ps1 -Mode PostRun -RunId $thisRunId" -ForegroundColor White
 }

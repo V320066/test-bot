@@ -425,6 +425,90 @@ the workbook lands one slot off. And `autoFilter` must come *after*
 `sheetData` in the worksheet part - the schema is order-sensitive and Excel
 rejects the file outright otherwise.
 
+## Operational status API - `lib/StatusApi.Common.ps1`
+
+Between a shipment's ADD and its MODIFY, a scenario's `required_status` says
+where the shipment must be. Blank (every shipped row today) means no push at
+all, so the whole feature is inert until someone opts in.
+
+**The transition map.** A shipment sits in `PLANNED` right after creation:
+
+| Target | Calls |
+|---|---|
+| `PLANNED` | none at all |
+| `OPEN` | `ProcessLoadReturnToOpen` |
+| `TENDERED` | `processTender` |
+| `TENDER_ACCEPTED` | `processTender` **then** `processTenderAccept` |
+
+`TENDER_ACCEPTED` is never reachable in a single call - there is no direct
+`PLANNED` -> `TENDER_ACCEPTED` path.
+
+All three operations POST to the same endpoint (`config.statusApi.baseUrl`,
+environment-specific, TS1 today) with `Authorization: Basic <token>`,
+`Content-Type: application/xml` and a **present but empty** `SOAPAction`.
+Note the SOAP 1.2 envelope namespace travelling with `application/xml`
+rather than `application/soap+xml`: that combination is what the server
+accepts. **Do not "correct" it.** `ProcessLoadReturnToOpen` has a leading
+capital P on both the element and the OperationName, unlike the other two.
+
+**Two things are NOT proven. Do not build on either without checking.**
+
+1. **The `SystemLoadID` lookup cannot work through the current grant.** The
+   APIs key on `SystemLoadID`, not the 8-digit shipment number, so every
+   transition needs a DB lookup first - and the join runs through `SHPM_T` /
+   `LD_LEG_T` / `LD_LEG_DETL_T`, **none of which `PCS_RO` can see** (the same
+   finding recorded under "The real schema" above). So `Get-SystemLoadId`
+   throws immediately with that as the reason rather than emitting a query
+   that would die with ORA-00942 mid-run. Until an account with TMS
+   visibility runs `sql/explore-loadid.sql`, a load id must be supplied by
+   hand (`-SystemLoadId`, or `Send-Payloads -SystemLoadIdCsv`).
+2. **`PLANNED` -> `OPEN` is UNVERIFIED.** The only observed run returned HTTP
+   500 with a `soapenv:Fault` (`Server.userException`), with `SystemPlanID`
+   set equal to `SystemLoadID`. Whether `SystemPlanID` is a separate
+   identifier with its own column is open. `processTenderAccept` is confirmed
+   working (200 OK against TS1).
+
+**Verification is a DB poll, never the HTTP response.** After each call the
+client polls for `CUR_OPTLSTAT_ID` until the expected status appears or the
+timeout expires. A 200 is not proof: SOAP services return faults with a 200
+status, so every response is checked for a fault regardless of code. With no
+status reader available the result is `UNVERIFIED` and `Ok=$false` - honestly
+unverified, never a silent pass. `statusApi.statusIdMap` is deliberately
+EMPTY because the id-to-name mapping is not derivable from anything `PCS_RO`
+can see; an unmapped id reports as `UNMAPPED(<id>)` rather than being guessed.
+
+**Retry only on genuine transients**: connection failures, timeouts, and 5xx
+responses that are NOT SOAP `userException`s. A userException means the
+request was understood and rejected, so retrying wastes time and muddies the
+log.
+
+**Secrets.** The Basic auth token resolves exactly like the DB password -
+`TMS_STATUS_API_TOKEN`, then Credential Manager
+(`statusApi.credentialTarget`), then an in-memory prompt. It never touches
+disk, and **the Authorization header is excluded from every log line**. No
+error text is ever shortened anywhere in this pipeline: a fault body is the
+whole diagnostic.
+
+**When a status cannot be reached**, `Send-Payloads` records the scenario-side
+as failed and **skips its MODIFY** rather than sending it against a shipment
+in the wrong state - a MODIFY against the wrong state is worse than no MODIFY,
+because it looks like a real test result. The other queue side of the same
+scenario is unaffected.
+
+## `$PSScriptRoot` is empty under `powershell.exe -File`
+
+On PS 5.1, `$PSScriptRoot`, `$PSCommandPath` and
+`$MyInvocation.MyCommand.Path` are **all empty while parameters are being
+bound** under `-File`. A parameter default of
+`(Join-Path $PSScriptRoot 'config.json')` therefore dies with "Cannot bind
+argument to parameter 'Path' because it is an empty string" - and
+RUNBOOK-AVD.md documents `-File` as the execution-policy escape hatch, so
+this broke every entry point on the AVD. Path defaults are `''` in the param
+block and resolved in the script BODY, where `$PSScriptRoot` is populated
+again. A path passed in explicitly is left exactly as given, so relative
+paths still resolve against the caller's directory. `tests/01-Lib.Tests.ps1`
+fails the build if any param block reintroduces it.
+
 ## Guardrails - preserve all of these
 
 Each prevents a failure that would look like a defect in the system under test.

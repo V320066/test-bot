@@ -48,9 +48,16 @@ java/build/
 .claude/settings.local.json
 
 # Environment files, spreadsheets, run logs and Python caches - local data,
-# never committed. (The DB password itself never touches disk at all - it comes
-# from TMS_DB_PASSWORD, Windows Credential Manager, or an in-memory prompt.)
+# never committed. (Neither secret ever touches disk: the DB password comes
+# from TMS_DB_PASSWORD, Windows Credential Manager or an in-memory prompt, and
+# the status API's Basic auth token from TMS_STATUS_API_TOKEN, Credential
+# Manager or a prompt. The Authorization header is excluded from every log
+# line. These patterns are belt and braces for anything written by hand.)
 .env
+.env.*
+*.token
+*token.txt
+secrets.json
 *.xlsx
 logs/
 

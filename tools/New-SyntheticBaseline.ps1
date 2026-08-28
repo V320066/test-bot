@@ -19,12 +19,17 @@
 #>
 [CmdletBinding()]
 param(
-    [string] $OutPath = (Join-Path (Split-Path $PSScriptRoot -Parent) 'templates/record-baseline.txt'),
+    [string] $OutPath = '',
     [switch] $Force
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+# $PSScriptRoot is EMPTY while parameters are bound under `powershell.exe -File`
+# (PS 5.1), so this path defaults HERE rather than in the param block. A path
+# passed in explicitly is left exactly as given.
+if (-not $OutPath) { $OutPath = Join-Path (Split-Path $PSScriptRoot -Parent) 'templates/record-baseline.txt' }
 
 if ((Test-Path $OutPath) -and -not $Force) {
     throw "$OutPath already exists. Use -Force to overwrite it (you will LOSE a real imported baseline if one is there)."
