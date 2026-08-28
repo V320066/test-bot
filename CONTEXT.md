@@ -513,18 +513,30 @@ refuses to fall back to the load id, because sending `SystemPlanID` =
 `SystemLoadID` is almost certainly what the earlier
 `ProcessLoadReturnToOpen` HTTP 500 (`Server.userException`) was.
 
-### No default carrier, ever
+### No default carrier, ever - and read it BEFORE tendering
 
-We never assign carriers - the carrier is already on the load by the time it
-is tendered. `processTenderAccept` reads `CarrierCode` from the **load's own
-database row at call time** and **fails** if it cannot be resolved or is
-null. There is no fallback. The old `WENL` default came from a single
-observed Postman call and should never have been one: a hardcoded carrier
-risks either failing the accept or, far worse, succeeding **against the wrong
-carrier**. `WENL` is gone from config, from code and from tests as a default;
-it survives only as an example inside a fixture. `TenderAcceptedBy` is
-different - an audit string saying who accepted, not a business key - so it
-keeps a sensible default.
+We never assign carriers. The carrier is **already on the load from PLANNED
+onward and does not change through tender or accept** (owner, 2026-08-28), so
+the value read at any point in the walk is the value the accept will use.
+
+`processTenderAccept` therefore reads `CarrierCode` from the **load's own
+database row**, and **fails** if it cannot be resolved or is null. There is no
+fallback. The old `WENL` default came from a single observed Postman call and
+should never have been one: a hardcoded carrier risks either failing the
+accept or, far worse, succeeding **against the wrong carrier**. `WENL` is gone
+from config, code and tests as a default; it survives only as an example
+inside a fixture.
+
+Because the carrier is stable, `Set-ShipmentStatus` resolves it **once, up
+front, before the first call** on any walk that ends in an accept. That is not
+just an optimisation - it is what stops a load being **stranded**. Reading it
+at accept time would mean tendering successfully and only then discovering
+there is no carrier, leaving the load in `TENDERED` with no way to accept it
+and no way back. Held back before the tender, the load stays exactly where it
+was. A tender-only walk never looks the carrier up at all.
+
+`TenderAcceptedBy` is different - an audit string saying who accepted, not a
+business key - so it keeps a sensible default.
 
 All three operations POST to the same endpoint (`config.statusApi.baseUrl`,
 environment-specific, TS1 today) with `Authorization: Basic <token>`,

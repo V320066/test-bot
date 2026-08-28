@@ -843,11 +843,37 @@ function Set-ShipmentStatus {
         'ProcessLoadReturnToOpen' = 'PLANNED'
     }
 
+    # Resolve the carrier UP FRONT, before the first call, whenever this walk
+    # ends in an accept.
+    #
+    # The carrier is already on the load from PLANNED onward and does not
+    # change through tender or accept - the value read now is the value the
+    # accept would use. Reading it early costs nothing and buys the thing that
+    # matters: if the load has no carrier we find out BEFORE tendering, rather
+    # than tendering successfully and then failing the accept, which would
+    # strand the load in TENDERED with no way back.
+    $resolvedCarrier = $CarrierCode
+    if ($plan -contains 'processTenderAccept') {
+        try {
+            $resolvedCarrier = Resolve-CarrierCode -SystemLoadId $result.SystemLoadId `
+                                    -ShipmentNumber $ShipmentNumber -CarrierCode $CarrierCode `
+                                    -CarrierReader $CarrierReader
+        } catch {
+            $sw.Stop()
+            $result.Error = ("$($_.Exception.Message)  Nothing was sent - the tender was held back rather than " +
+                             "leaving the load stranded in TENDERED with no carrier to accept with.")
+            $result.ElapsedMs = [int]$sw.ElapsedMilliseconds
+            return $result
+        }
+    }
+
     $calls = @()
     foreach ($op in $plan) {
+        # $resolvedCarrier was read before the walk started, so the accept
+        # reuses that value rather than hitting the database a second time.
         $call = Invoke-StatusApiOperation -Operation $op -SystemLoadId $result.SystemLoadId `
                     -Settings $Settings -ShipmentNumber $ShipmentNumber -SystemPlanId $SystemPlanId `
-                    -CarrierCode $CarrierCode -Token $Token -HttpInvoker $HttpInvoker `
+                    -CarrierCode $resolvedCarrier -Token $Token -HttpInvoker $HttpInvoker `
                     -CarrierReader $CarrierReader -Logger $Logger -Config $Config
         $calls += $call
         if (-not $call.Ok) {

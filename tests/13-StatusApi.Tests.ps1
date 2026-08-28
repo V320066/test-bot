@@ -448,7 +448,11 @@ It 'a tender rejection between the two calls stops the accept from being sent' {
     Assert-Match $res.Error 'TENDER REJECTED'
 }
 
-It 'an unresolvable carrier fails the transition after the tender, without accepting' {
+It 'an unresolvable carrier holds back the TENDER, so no load is stranded' {
+    # The carrier is on the load from PLANNED onward and does not change
+    # through tender or accept, so it can be read BEFORE tendering. That is
+    # the whole point: tendering first and only then discovering there is no
+    # carrier would leave the load stuck in TENDERED with no way to accept it.
     $state = [pscustomobject]@{ Bodies = @(); Status = 'PLANNED' }
     $invoker = {
         param($Url, $Body, $TimeoutSec)
@@ -458,19 +462,48 @@ It 'an unresolvable carrier fails the transition after the tender, without accep
         return [pscustomobject]@{ StatusCode = 200; Body = $script:OkBody; Transport = '' }
     }.GetNewClosure()
     $reader = { param($Ship) return $state.Status }.GetNewClosure()
-    # No CarrierReader and no -CarrierCode: the accept cannot be built.
+    # No CarrierReader and no -CarrierCode: the accept could never be built.
     $res = Set-ShipmentStatus -ShipmentNumber '10000001' -TargetStatus 'TENDER_ACCEPTED' -Settings $script:Set `
                 -SystemLoadId '23354896' -HttpInvoker $invoker -StatusReader $reader -Sleeper $script:NoSleep
     Assert-True (-not $res.Ok) 'no carrier means no accept'
-    Assert-Equal 1 $state.Bodies.Count 'the tender went out, the accept did not'
+    Assert-Equal 0 $state.Bodies.Count 'NOTHING was sent - not even the tender'
+    Assert-Equal 'PLANNED' $state.Status 'the load is left exactly where it was'
     Assert-Match $res.Error 'no default carrier by design'
+    Assert-Match $res.Error 'stranded in TENDERED'
+}
+
+It 'the carrier is read once up front, not again at accept time' {
+    # It cannot change between the two calls, so a second lookup would be a
+    # pointless round trip against a database this harness can barely reach.
+    $lookups = [pscustomobject]@{ Count = 0 }
+    $carrierReader = { param($LoadId) $lookups.Count++; return 'ABCD' }.GetNewClosure()
+    $f = New-FakeSystem
+    $res = Set-ShipmentStatus -ShipmentNumber '10000001' -TargetStatus 'TENDER_ACCEPTED' -Settings $script:Set `
+                -SystemLoadId '23354896' -HttpInvoker $f.Invoker -StatusReader $f.Reader `
+                -CarrierReader $carrierReader -Sleeper $script:NoSleep
+    Assert-True $res.Ok $res.Error
+    Assert-Equal 1 $lookups.Count 'exactly one carrier lookup for the whole walk'
+    Assert-Match $f.State.Bodies[1] '<ns0:CarrierCode>ABCD</ns0:CarrierCode>'
+}
+
+It 'a tender-only walk never looks the carrier up at all' {
+    $lookups = [pscustomobject]@{ Count = 0 }
+    $carrierReader = { param($LoadId) $lookups.Count++; return 'ABCD' }.GetNewClosure()
+    $f = New-FakeSystem
+    $res = Set-ShipmentStatus -ShipmentNumber '10000001' -TargetStatus 'TENDERED' -Settings $script:Set `
+                -SystemLoadId '23354896' -HttpInvoker $f.Invoker -StatusReader $f.Reader `
+                -CarrierReader $carrierReader -Sleeper $script:NoSleep
+    Assert-True $res.Ok $res.Error
+    Assert-Equal 0 $lookups.Count 'no carrier needed, so none read'
 }
 
 It 'a failed first call stops the walk - the second is never sent' {
     $r = New-Responder @(@{ Code = 500; Body = $script:FaultBody })
     $reader = { param($Ship) return 'PLANNED' }
+    # A carrier is supplied so the walk gets past the up-front carrier check;
+    # this test is about the TENDER failing, not about the carrier.
     $res = Set-ShipmentStatus -ShipmentNumber '10000001' -TargetStatus 'TENDER_ACCEPTED' -Settings $script:Set `
-                -SystemLoadId '23354896' -HttpInvoker $r.Invoker -StatusReader $reader -Sleeper $script:NoSleep
+                -SystemLoadId '23354896' -CarrierCode 'ABCD' -HttpInvoker $r.Invoker -StatusReader $reader -Sleeper $script:NoSleep
     Assert-True (-not $res.Ok)
     Assert-Equal 1 $r.State.Calls.Count 'processTenderAccept is never attempted after processTender fails'
     Assert-Equal $script:FaultBody $res.Error 'the fault body is the reported error'

@@ -48,23 +48,62 @@ The report omits the Comparison sheet entirely for single-sided runs rather
 than shipping blank LA columns. If the comparison is still wanted, the queue
 column has to go back to `BOTH`.
 
-### STILL BLOCKED - all on one thing
+### STILL BLOCKED - and the blocker is now precisely one thing
 
-The column names are confirmed; the readable OBJECT is not. On 2026-08-06
-`PCS_RO` could see only the nine PCS communication tables - nothing named
-`SHPM_T` or `LD_LEG%`. Three questions remain, all in
-`sql/explore-loadid.sql` (now rewritten around the confirmed names so
-whoever runs it has less to work out):
+The column names are confirmed; the readable OBJECT is not. Three questions
+remain:
 
   a) which table or view exposes `LD_LEG_ID` and `CUR_OPTLSTAT_ID`
   b) the join from the 8-digit shipment number (`COMM_DTL.MSG_ID` = `'0'` +
      the 8 digits) to `LD_LEG_ID`
   c) the exact carrier column on that same object
 
+**`tools/Probe-Schema.ps1` answers all three in one command** - read-only,
+no new tooling, no compiler, no write access. It reuses the installed
+`DbCheck.class` as an existence oracle (`SELECT <col> FROM <table> WHERE
+<col> IN (...)` with both table and column as free text, pointed at
+`ALL_TAB_COLUMNS`) and recovers an object name one character at a time,
+whole alphabet per query. `sql/explore-loadid.sql` remains the manual
+equivalent for anyone who prefers SQL Developer.
+
+**What actually stops it running here: there is no `TMS_DB` credential on
+this machine.** Not a permissions problem and not a tooling problem -
+verified 2026-08-28 by connecting with a deliberate wrong password and
+getting `ORA-01017` rather than a network or driver error. Route, listener,
+`ORAT` resolution, ojdbc11, the Java 17 JRE and `DbCheck.class` are all
+working; the probe's generated SQL was confirmed to pass through to the
+authentication stage intact. Only the secret is absent. (CONTEXT.md notes
+AVD profiles may be non-persistent, which would explain a credential that
+worked on 2026-08-06 being gone now.)
+
+To unblock, one of:
+
+```
+cmdkey /generic:TMS_DB /user:PCS_RO /pass
+$env:TMS_DB_PASSWORD = '...'                    # this session only
+.\tools\Probe-Schema.ps1 -DbPassword '...'      # one-off
+```
+
+then `.\tools\Probe-Schema.ps1`.
+
 Nothing was guessed and nothing was sent to TS1. `Get-SystemLoadId` throws
 naming the grant, verification returns UNVERIFIED, the carrier lookup fails
 rather than defaulting, and `-SystemLoadId` / `-CarrierCode` remain the
 manual interim path.
+
+### Carrier is stable across the walk - so it is read before the tender
+
+Owner, 2026-08-28: a load carries the same carrier at TENDER_ACCEPTED as at
+TENDERED, and the same one it had at PLANNED. The carrier is never assigned
+by this harness.
+
+That turned into a correctness fix, not just an optimisation.
+`Set-ShipmentStatus` now resolves the carrier **once, before the first call**
+on any walk ending in an accept. Reading it at accept time (the previous
+behaviour) meant a load with no carrier would be tendered successfully and
+only then fail, leaving it **stranded in TENDERED** with no way to accept and
+no way back. Held back before the tender, nothing is sent and the load stays
+where it was. A tender-only walk never reads the carrier at all.
 
 ## Status as of 2026-08-28 - WinForms UI (Phase 4)
 
