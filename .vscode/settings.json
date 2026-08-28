@@ -1,0 +1,20 @@
+{
+    // files.eol from the Task-3 validation pass: every multi-message export in
+    // payloads/raw/exports/ uses CRLF (16/16); the split single-message
+    // payloads contain no newlines at all. Majority = CRLF.
+    "files.eol": "\r\n",
+
+    // The whitespace inside a payload record is DATA. An editor that trims
+    // trailing whitespace or appends a final newline corrupts a payload in a
+    // way that still parses and still sends but means something different.
+    "files.trimTrailingWhitespace": false,
+    "files.insertFinalNewline": false,
+    "files.trimFinalNewlines": false,
+
+    // Payloads are UTF-8 without BOM (Task-3 scan: all ASCII, zero BOMs).
+    "files.encoding": "utf8",
+
+    "[xml]": {
+        "editor.formatOnSave": false
+    }
+}
