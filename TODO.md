@@ -92,10 +92,44 @@ Confirmed readable: `COMM_DTL`, `COMM_DTL_ERR`, `COMM_DTL_MSG`,
 objects are visible in total, the rest being system views.
 
 **So questions (a), (b) and (c) are not answerable by anyone using this
-account.** The blocker is a GRANT on the TMS load tables, or a different
-account entirely. That is a request to whoever owns the database, not a
-task for this repo. `sql/explore-loadid.sql` and `tools/Probe-Schema.ps1`
-are both ready to run the moment such an account exists.
+account.** `sql/explore-loadid.sql` and `tools/Probe-Schema.ps1` are both
+ready to run the moment a suitable account exists.
+
+### ...and it is probably not a grant. It is probably the WRONG DATABASE.
+
+The owner ran Q1 by hand on 2026-08-28 and it also came back **empty**.
+Further probing of ORAT as `PCS_RO` the same day:
+
+| Object name pattern | Objects visible |
+|---|---|
+| `LD%` | 0 |
+| `SHPM%` | 0 |
+| `%SHIPMENT%` | 0 |
+| `%TENDER%` / `%TNDR%` | 0 |
+| `%LOAD%` (excluding Oracle internals) | 1 |
+
+and, more tellingly:
+
+- `PCS_RO` **owns 9 objects** - the COMM_* synonyms, exactly the nine from
+  the 2026-08-06 note.
+- There is **exactly one non-internal owner** visible in the entire
+  database. Everything else is Oracle's own dictionary and system views.
+
+That is not the shape of a TMS database with a missing grant. It is the
+shape of a database that simply **does not contain the load tables**.
+
+**Leading hypothesis: ORAT is the PCS integration database, and the load
+data lives in the TMS database** - the system behind
+`abus-tms-mulews-ts1.jdadelivers.com` (Blue Yonder / JDA TMS), which is
+almost certainly a separate Oracle instance with its own host, service and
+credentials. `config.json database` points only at PCS. If that is right,
+no grant on ORAT will ever help and what is actually needed is **connection
+details for the TMS database**.
+
+`sql/explore-loadid.sql` Q1-DIAG (D1-D5) distinguishes the three
+possibilities - wrong database, missing grant, different column names. D1 is
+the one that matters: it reports which database and which account a query
+actually ran against, which decides whether anything else is worth trying.
 
 Nothing was guessed and nothing was sent to TS1. `Get-SystemLoadId` throws
 naming the grant, verification returns UNVERIFIED, the carrier lookup fails

@@ -38,6 +38,10 @@
 --     Expect one row, possibly a table and a view over it.
 --
 --     >>> Send me: owner, table_name.
+--
+--     CAME BACK EMPTY on 2026-08-28. Work through Q1-DIAG below before going
+--     any further - an empty result here has three quite different causes and
+--     they need different fixes.
 -- ===========================================================================
 SELECT owner,
        table_name,
@@ -47,6 +51,74 @@ SELECT owner,
  GROUP BY owner, table_name
 HAVING COUNT(*) = 2
  ORDER BY owner, table_name;
+
+
+-- ===========================================================================
+-- Q1-DIAG. WHY WAS Q1 EMPTY?
+--
+--     Three possible causes, in order of likelihood:
+--
+--       1. WRONG DATABASE. ORAT on 10.48.22.178 is the PCS *integration*
+--          database - the COMM_* message log. The load data belongs to TMS,
+--          the system behind abus-tms-mulews-ts1.jdadelivers.com, which is
+--          very likely a SEPARATE Oracle instance. If so, no grant on ORAT
+--          will ever help and we need connection details for the TMS
+--          database instead. THIS IS THE MOST LIKELY ANSWER.
+--       2. NO GRANT. ALL_TAB_COLUMNS only shows objects you have privileges
+--          on, so the tables can exist and still be invisible. D3 settles it.
+--       3. DIFFERENT COLUMN NAMES in this environment. D2 settles it.
+--
+--     >>> Send me the output of D1 first - it tells us which database and
+--         which account you were actually connected as, which decides
+--         whether the rest is worth running at all.
+-- ===========================================================================
+
+-- D1. Where am I, and as whom? Run this in the SAME connection as Q1.
+SELECT USER                                        AS connected_as,
+       SYS_CONTEXT('USERENV', 'DB_NAME')           AS db_name,
+       SYS_CONTEXT('USERENV', 'SERVICE_NAME')      AS service_name,
+       SYS_CONTEXT('USERENV', 'SERVER_HOST')       AS server_host,
+       SYS_CONTEXT('USERENV', 'ISDBA')             AS is_dba
+  FROM dual;
+
+-- D2. Loosen the match: EITHER column, and anything that merely looks like
+--     them. Catches a naming difference between environments.
+SELECT owner, table_name, column_name
+  FROM all_tab_columns
+ WHERE column_name IN ('LD_LEG_ID', 'CUR_OPTLSTAT_ID')
+    OR column_name LIKE '%LD\_LEG%' ESCAPE '\'
+    OR column_name LIKE '%OPTLSTAT%'
+    OR column_name LIKE '%OPTL\_STAT%' ESCAPE '\'
+ ORDER BY owner, table_name, column_name;
+
+-- D3. Do the tables exist but are simply not granted to you? DBA_TAB_COLUMNS
+--     ignores object privileges. Needs DBA or SELECT_CATALOG_ROLE; if it
+--     errors with ORA-00942, you do not have that and cause 2 stays open.
+SELECT owner, table_name, column_name
+  FROM dba_tab_columns
+ WHERE column_name IN ('LD_LEG_ID', 'CUR_OPTLSTAT_ID')
+ ORDER BY owner, table_name, column_name;
+
+-- D4. Any load- or shipment-shaped object at all, whatever its columns are
+--     called. If this is empty too, cause 1 (wrong database) is confirmed.
+SELECT owner, object_name, object_type
+  FROM all_objects
+ WHERE object_type IN ('TABLE', 'VIEW', 'SYNONYM', 'MATERIALIZED VIEW')
+   AND (   object_name LIKE 'LD%'
+        OR object_name LIKE '%LOAD%'
+        OR object_name LIKE 'SHPM%'
+        OR object_name LIKE '%SHIPMENT%'
+        OR object_name LIKE '%TNDR%'
+        OR object_name LIKE '%TENDER%')
+ ORDER BY owner, object_name;
+
+-- D5. What CAN this account see? If it is only the COMM_* tables, you are on
+--     the PCS database and the load data is not here.
+SELECT owner, COUNT(*) AS objects
+  FROM all_objects
+ WHERE object_type IN ('TABLE', 'VIEW', 'SYNONYM')
+ GROUP BY owner
+ ORDER BY objects DESC;
 
 
 -- ===========================================================================
