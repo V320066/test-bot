@@ -70,17 +70,28 @@ if ($plan.Count -eq 0) {
 }
 Write-Host "  calls      : $($plan -join ' then ')" -ForegroundColor DarkGray
 if ($TargetStatus -eq 'OPEN') {
-    Write-Host '  WARNING: PLANNED -> OPEN is UNVERIFIED (one observed run returned HTTP 500, Server.userException).' -ForegroundColor Yellow
+    Write-Host '  NOTE: PLANNED -> OPEN is still formally UNVERIFIED. The earlier HTTP 500 (Server.userException)' -ForegroundColor Yellow
+    Write-Host "        most likely came from sending SystemPlanID = SystemLoadID; it is now the constant $($settings.SystemPlanId)." -ForegroundColor Yellow
+}
+if ($TargetStatus -eq 'TENDER_ACCEPTED' -and -not $CarrierCode) {
+    Write-Host '  NOTE: processTenderAccept reads the carrier from the load. With no readable load object yet,' -ForegroundColor Yellow
+    Write-Host '        pass -CarrierCode explicitly or this will fail rather than guess one.' -ForegroundColor Yellow
 }
 
 if ($WhatIfEnvelope) {
     $loadId = $SystemLoadId
     if (-not $loadId) { $loadId = '{SYSTEM_LOAD_ID}' }
+    $planId = $SystemPlanId
+    if (-not $planId) { $planId = [string]$settings.SystemPlanId }
     foreach ($op in $plan) {
         Write-Host ''
         Write-Host "--- $op ---" -ForegroundColor Cyan
-        $carrier = $CarrierCode; if (-not $carrier) { $carrier = $settings.CarrierCode }
-        Write-Host (New-StatusApiEnvelope -Operation $op -SystemLoadId $loadId -SystemPlanId $SystemPlanId `
+        # The carrier is read from the load at call time and has no default,
+        # so a preview with nothing to read shows a placeholder rather than
+        # inventing a value that might then get sent for real.
+        $carrier = $CarrierCode
+        if (-not $carrier) { $carrier = '{CARRIER_FROM_LOAD}' }
+        Write-Host (New-StatusApiEnvelope -Operation $op -SystemLoadId $loadId -SystemPlanId $planId `
                         -CarrierCode $carrier -TenderAcceptedBy $settings.TenderAcceptedBy)
     }
     Write-Host ''

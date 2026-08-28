@@ -28,7 +28,10 @@ function Edit-RecordByte {
 It 'a clean generated run passes and writes the proof with SHA-256 per payload' {
     & $tp -ConfigPath $TestConfig -RunDir $script:RunA 6>$null
     $proof = @(Import-Csv -Path (Join-Path $script:RunA 'verify-payloads.csv'))
-    Assert-Equal 34 $proof.Count
+    # Derived from the manifest, not hard-coded: the run shape changes
+    # whenever the registry or the status matrix does, and a literal here
+    # would fail for reasons that have nothing to do with the proof.
+    Assert-Equal (@(Get-RunManifest $script:RunA)).Count $proof.Count 'one proof row per manifest message'
     Assert-Equal 0 (@($proof | Where-Object { $_.Result -ne 'PASS' })).Count 'all PASS'
     foreach ($row in $proof) { Assert-Match $row.Sha256 '^[0-9A-F]{64}$' "hash for $($row.File)" }
 }
@@ -43,7 +46,7 @@ It 'a byte changed OUTSIDE any intended field fails that payload with its offset
     $bad = @($proof | Where-Object { $_.File -eq $victim.File })[0]
     Assert-Equal 'FAIL' $bad.Result
     Assert-Match $bad.Detail 'offset 130' 'names the corrupted offset'
-    Assert-Equal 33 (@($proof | Where-Object { $_.Result -eq 'PASS' })).Count 'only the victim fails'
+    Assert-Equal ($m.Count - 1) (@($proof | Where-Object { $_.Result -eq 'PASS' })).Count 'only the victim fails'
 }
 
 It 'a trailing newline on a payload file fails it' {

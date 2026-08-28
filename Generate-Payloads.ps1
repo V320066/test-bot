@@ -41,11 +41,11 @@ param(
     # allocation, so unselected scenarios cost no shipment numbers - ids are
     # burned at allocation and never recycled.
     [string[]] $Only       = @(),
-    # Force one operational status onto every scenario in this run, whatever
-    # its required_status column says. This is the UI's single-test override;
-    # it is a parameter rather than UI-side logic so a headless run can do the
-    # same thing.
-    [string] $RequiredStatusOverride = ''
+    # Which operational statuses this run covers. Blank = every settable
+    # status, which is the full matrix. Naming one is how single-test mode
+    # pins a run to a single status; it is a parameter rather than UI-side
+    # logic so a headless run can do exactly the same thing.
+    [string[]] $Statuses = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -107,24 +107,52 @@ if ($Only.Count -gt 0) {
 
 if ($scenarios.Count -eq 0) { throw "no enabled scenarios in $ScenarioCsv" }
 
-if ($RequiredStatusOverride) {
-    $ov = $RequiredStatusOverride.Trim().ToUpper()
-    $valid = Get-HarnessOperationalStatuses
-    if ($valid -notcontains $ov) {
-        throw "-RequiredStatusOverride must be one of $($valid -join ', ') - got '$RequiredStatusOverride'"
+# ---------------------------------------------------------------- the matrix
+# A full regression is the MATRIX of scenarios x settable operational
+# statuses: every scenario runs against every status it is applicable to, and
+# each scenario x status pair is its own test case with its own shipment id.
+# -Statuses narrows the run; blank means every settable status.
+$runStatuses = @()
+$validStatuses = Get-HarnessOperationalStatuses
+if ($Statuses.Count -gt 0) {
+    foreach ($st in $Statuses) {
+        $t = $st.Trim().ToUpper()
+        if ($t -eq '') { continue }
+        if ($validStatuses -notcontains $t) {
+            throw "-Statuses must name settable statuses ($($validStatuses -join ', ')) - got '$st'"
+        }
+        if ($runStatuses -notcontains $t) { $runStatuses += $t }
     }
-    foreach ($s in $scenarios) { $s.RequiredStatus = $ov }
-    Write-Host "  status   : required_status overridden to $ov for every scenario in this run" -ForegroundColor Cyan
+    if ($runStatuses.Count -eq 0) { throw '-Statuses names no statuses' }
+} else {
+    $runStatuses = @($validStatuses)
 }
+Write-Host "  statuses : $($runStatuses -join ', ')" -ForegroundColor Cyan
 
 # ---------------------------------------------------------------- id demand
-# One id per scenario per side; a NEW modify_ship_id consumes one more per side.
+# One id per test case (scenario x status) per queue side; a NEW
+# modify_ship_id consumes one more.
 $plan = @()
-foreach ($s in $scenarios) {
-    foreach ($q in @(Get-QueueTargets -Config $cfg -QueueColumn $s.Queue)) {
-        $plan += [pscustomobject]@{ Scenario = $s; ScenarioId = $s.ScenarioId; Queue = $q }
+foreach ($st in $runStatuses) {
+    foreach ($s in $scenarios) {
+        # A scenario unique to one status only runs there.
+        if ($s.ApplicableStatuses -notcontains $st) { continue }
+        foreach ($q in @(Get-QueueTargets -Config $cfg -QueueColumn $s.Queue)) {
+            $plan += [pscustomobject]@{
+                Scenario   = $s
+                ScenarioId = $s.ScenarioId
+                Status     = $st
+                TestCaseId = (Get-TestCaseId -ScenarioId $s.ScenarioId -Status $st)
+                Queue      = $q
+            }
+        }
     }
 }
+if ($plan.Count -eq 0) {
+    throw ("no test cases: none of the selected scenarios are applicable to $($runStatuses -join ', '). " +
+           'Check the applicable_statuses column.')
+}
+Write-Host "  cases    : $($plan.Count) (scenario x status x queue side)" -ForegroundColor Cyan
 $idsNeeded = 0
 foreach ($p in $plan) {
     $idsNeeded++
@@ -206,7 +234,8 @@ for ($pi = 0; $pi -lt $plan.Count; $pi++) {
     $allowInvalid = $s.AllowInvalidDates
     $scenarioName = $s.Name
     $expStatus    = $s.ExpectedStatus
-    $reqStatus    = $s.RequiredStatus
+    $reqStatus    = $p.Status          # this case's status, not the scenario's
+    $testCaseId   = $p.TestCaseId
 
     $sharedPairs  = @(ConvertFrom-FieldSpec -Text (Get-RowValue $s.Row0 'fields'))
     $addPairs     = @(ConvertFrom-FieldSpec -Text (Get-RowValue $s.Row0 'add_fields'))
@@ -227,7 +256,7 @@ for ($pi = 0; $pi -lt $plan.Count; $pi++) {
     $messages = @()
     foreach ($mt in $s.ActionSequence) { $messages += $byType[$mt] }
 
-    Write-Host ("[{0}/{1}] {2} -> {3}  ship {4}{5}" -f ($pi + 1), $plan.Count, $sid, $queueLabel, $shipId,
+    Write-Host ("[{0}/{1}] {2} -> {3}  ship {4}{5}" -f ($pi + 1), $plan.Count, $testCaseId, $queueLabel, $shipId,
         $(if ($modShipId -ne $shipId) { " (MODIFY uses $modShipId)" } else { '' })) -ForegroundColor White
 
     for ($mi = 0; $mi -lt $messages.Count; $mi++) {
@@ -242,7 +271,10 @@ for ($pi = 0; $pi -lt $plan.Count; $pi++) {
                 -SenderId ([string]$cfg.envelope.senderId) -DestinationId ([string]$cfg.envelope.destinationId) `
                 -Action $msg.Action -Record $built.Record
 
-        $file = ('{0:d3}_{1}_{2}_{3}_{4}.xml' -f $seq, $sid, $queueLabel, $msg.ShipId, $msg.MsgType)
+        # The status is in the filename too: the same scenario now appears
+        # once per status, and without it the four files differ only by an
+        # opaque shipment number.
+        $file = ('{0:d3}_{1}_{2}_{3}_{4}_{5}.xml' -f $seq, $sid, $reqStatus, $queueLabel, $msg.ShipId, $msg.MsgType)
         Write-PayloadFile -Path (Join-Path $runDir $file) -Content $xml
 
         # Delay AFTER this message: the ADD->MODIFY (and MODIFY->MODIFY2) gap
@@ -254,6 +286,8 @@ for ($pi = 0; $pi -lt $plan.Count; $pi++) {
             RunId             = $RunId
             Seq               = $seq
             ScenarioId        = $sid
+            TestCaseId        = $testCaseId
+            Status            = $reqStatus
             Name              = $scenarioName
             Description       = $s.Description
             Queue             = $p.Queue

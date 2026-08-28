@@ -1,5 +1,71 @@
 # TODO
 
+## Status as of 2026-08-28 (later) - schema answers applied, matrix model
+
+Confirmed facts landed and are no longer treated as hints:
+
+- `LD_LEG_ID` **is** `SystemLoadID`; `CUR_OPTLSTAT_ID` is the status column.
+- The full 13-value `CUR_OPTLSTAT_ID` map is in `config.json
+  statusApi.statusIdMap` - all of it, not just the four settable ones,
+  because a poll has to be able to NAME whatever it finds. A load in a
+  non-settable status is reported by name and fails the case; it is never
+  "corrected". `315 TENDER_REJECTED` reads as a tender rejection rather than
+  a generic timeout, which is the case that would otherwise waste a whole
+  verify window saying nothing useful.
+- `SystemPlanID` is the constant **9999**, in config as a named constant. The
+  envelope builder now REFUSES to fall back to the load id, since that is
+  almost certainly what the earlier `ProcessLoadReturnToOpen` 500 was. OPEN
+  is therefore probably-correct-now but stays formally UNVERIFIED until a
+  real call succeeds.
+- **The WENL carrier default is gone** from config, code and tests.
+  `processTenderAccept` resolves the carrier from the load's own row at call
+  time and FAILS if it cannot - no fallback, because accepting against the
+  wrong carrier is worse than not accepting. `TenderAcceptedBy` keeps its
+  default; it is an audit string, not a business key.
+
+Scenario model reworked to the matrix (owner-approved 2026-08-28):
+
+- `required_status` -> `applicable_statuses` (`;` list, blank = all four
+  settable). Every scenario runs against every applicable status; each
+  scenario x status pair is its own test case with its own shipment id.
+- Test case id is `scenario_id@STATUS` (owner's choice), e.g.
+  `S03_ORIGIN_CHANGE@TENDERED`. No second numeric id was introduced.
+- `Generate-Payloads -Statuses` narrows a run; it is also how the UI's
+  single-test mode pins one scenario at one status. `-RequiredStatusOverride`
+  is gone, replaced by it.
+- Manifest gained `TestCaseId` and `Status`; Results gained both plus a
+  Status column; Summary gained the per-status pass/fail breakdown.
+- PLANNED still makes no API call, but IS verified at 305 - "no call needed"
+  is not "assume it worked".
+- A full run is now 8 scenarios x 4 statuses x 1 queue = **32 test cases, 68
+  messages** (was 34 messages).
+
+**WM ONLY (owner instruction 2026-08-28).** Every scenario is `queue=WM`;
+`BOTH` stays supported in code with its own test fixture but is unused.
+Consequence worth being explicit about: **the LA-vs-WM comparison that
+CONTEXT.md calls "the actual deliverable" cannot happen from a WM-only run.**
+The report omits the Comparison sheet entirely for single-sided runs rather
+than shipping blank LA columns. If the comparison is still wanted, the queue
+column has to go back to `BOTH`.
+
+### STILL BLOCKED - all on one thing
+
+The column names are confirmed; the readable OBJECT is not. On 2026-08-06
+`PCS_RO` could see only the nine PCS communication tables - nothing named
+`SHPM_T` or `LD_LEG%`. Three questions remain, all in
+`sql/explore-loadid.sql` (now rewritten around the confirmed names so
+whoever runs it has less to work out):
+
+  a) which table or view exposes `LD_LEG_ID` and `CUR_OPTLSTAT_ID`
+  b) the join from the 8-digit shipment number (`COMM_DTL.MSG_ID` = `'0'` +
+     the 8 digits) to `LD_LEG_ID`
+  c) the exact carrier column on that same object
+
+Nothing was guessed and nothing was sent to TS1. `Get-SystemLoadId` throws
+naming the grant, verification returns UNVERIFIED, the carrier lookup fails
+rather than defaulting, and `-SystemLoadId` / `-CarrierCode` remain the
+manual interim path.
+
 ## Status as of 2026-08-28 - WinForms UI (Phase 4)
 
 - `ui\Start-Harness.ps1` + `ui\Start-Harness.cmd` (STA launcher). One form,
@@ -320,12 +386,18 @@ Oracle config now points at `COMM_DTL`, and the envelope now carries the
   ever sent from those ids, and no further suite run will move it. Reset it by
   hand if the band matters.
 
-- **Which `required_status` does each scenario actually need?** All 8 shipped
-  rows are blank, which means no status push - deliberately, so the column's
-  arrival changed no behaviour. Blank is also the only honest default while
-  `ProcessLoadReturnToOpen` (PLANNED -> OPEN) is still unverified. The owner
-  should decide per scenario; the UI's single-test mode can override one at a
-  time in the meantime.
+- ~~**Which `required_status` does each scenario actually need?**~~
+  **ANSWERED 2026-08-28: the question was wrong.** There is no single status
+  per scenario - every scenario runs against every settable status, and
+  `applicable_statuses` narrows only the ones that are genuinely unique to
+  one. All 8 shipped rows leave it blank, meaning all four.
+
+- **Are any of the 8 scenarios actually unique to one status?** All of them
+  currently run against all four, which is the safe default but may be more
+  than is meaningful - a "MODIFY for a never-added shipment" case may not
+  need testing at four different statuses. Worth a pass by the owner to set
+  `applicable_statuses` where a scenario only makes sense somewhere specific;
+  it would cut the matrix from 32 cases without losing coverage.
 
 - **`SECOND_NUM` (offset 10, 8 digits): meaning unknown.** It varies per
   shipment in the samples. If it must be unique, synthetic shipments currently

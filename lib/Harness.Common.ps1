@@ -246,6 +246,17 @@ $script:HarnessMsgTypes            = @('ADD', 'MODIFY', 'MODIFY2')
 function Get-HarnessOperationalStatuses { return @($script:HarnessOperationalStatuses) }
 function Get-HarnessMsgTypes            { return @($script:HarnessMsgTypes) }
 
+function Get-TestCaseId {
+    # A test case is one scenario at one operational status, so neither half
+    # identifies it alone: S03_ORIGIN_CHANGE@TENDERED. The scenario id is
+    # reused rather than a second numeric id being introduced - one id per
+    # row, nothing to keep in sync.
+    param([string]$ScenarioId, [string]$Status)
+    $s = ([string]$Status).Trim().ToUpper()
+    if (-not $s) { return $ScenarioId }
+    return ('{0}@{1}' -f $ScenarioId, $s)
+}
+
 function ConvertTo-HarnessBool {
     # A yes/no CSV cell. Blank takes $Default so an omitted column keeps the
     # old behaviour of every file written before the column existed.
@@ -324,9 +335,32 @@ function Import-HarnessScenarios {
             catch { throw "$at : queue - $($_.Exception.Message)" }
         }
 
-        $required = (Get-RowValue $r 'required_status').Trim().ToUpper()
-        if ($required -ne '' -and $statuses -notcontains $required) {
-            throw "$at : required_status must be blank or one of $($statuses -join ', ') - got '$required'"
+        # applicable_statuses: which settable operational statuses this
+        # scenario runs against. EVERY scenario runs against EVERY settable
+        # status by default - a full regression is the matrix of scenarios x
+        # statuses - so blank means all four. A scenario that only makes sense
+        # at one status lists just that one.
+        #
+        # It replaces the old single-valued required_status, which encoded the
+        # wrong model (one status per scenario). required_status is still read
+        # as a one-element list so an older CSV keeps working.
+        $applicable = @()
+        $appRaw = (Get-RowValue $r 'applicable_statuses').Trim()
+        $legacyRaw = (Get-RowValue $r 'required_status').Trim()
+        if ($appRaw -eq '' -and $legacyRaw -ne '') { $appRaw = $legacyRaw }
+        if ($appRaw -eq '') {
+            $applicable = @($statuses)
+        } else {
+            foreach ($tok in ($appRaw -split '[;,]')) {
+                $t = $tok.Trim().ToUpper()
+                if ($t -eq '') { continue }
+                if ($statuses -notcontains $t) {
+                    throw "$at : applicable_statuses must be a ; list of $($statuses -join '/') - got '$tok'"
+                }
+                if ($applicable -contains $t) { throw "$at : applicable_statuses repeats '$t'" }
+                $applicable += $t
+            }
+            if ($applicable.Count -eq 0) { throw "$at : applicable_statuses is set but names no statuses" }
         }
 
         $expected = (Get-RowValue $r 'expected_status').Trim().ToUpper()
@@ -406,7 +440,7 @@ function Import-HarnessScenarios {
             Name              = (Get-RowValue $r 'name').Trim()
             Description       = (Get-RowValue $r 'description')
             Queue             = $queueCol
-            RequiredStatus    = $required
+            ApplicableStatuses = $applicable
             ActionSequence    = $sequence
             ExpectedStatus    = $expected
             ModifyShipId      = $modifyShipId
@@ -948,8 +982,9 @@ function Add-RunLogEntry {
 
 # status-results.csv, written per shipment by Send-Payloads and read by
 # Publish-RunReport. Error holds the VERBATIM fault body - never shortened.
-$HarnessStatusResultColumns = @('TimestampUtc', 'RunId', 'ScenarioId', 'QueueLabel', 'LegacyShipNum',
-                                'SystemLoadId', 'RequiredStatus', 'StatusReached', 'Ok', 'ElapsedMs', 'Error')
+$HarnessStatusResultColumns = @('TimestampUtc', 'RunId', 'ScenarioId', 'TestCaseId', 'Status', 'QueueLabel',
+                                'LegacyShipNum', 'SystemLoadId', 'RequiredStatus', 'StatusReached', 'Ok',
+                                'ElapsedMs', 'Error')
 
 # ---------------------------------------------------------------- CSV helpers
 function Get-RowValue {

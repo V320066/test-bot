@@ -194,7 +194,7 @@ $cboStatus.Enabled = $false      # regression mode uses each row's own column
 $form.Controls.Add($cboStatus)
 
 $lblStatusHint = New-Object System.Windows.Forms.Label
-$lblStatusHint.Text = "regression mode uses each scenario's required_status"
+$lblStatusHint.Text = 'regression mode: every scenario x every applicable status'
 $lblStatusHint.ForeColor = [System.Drawing.Color]::Gray
 $lblStatusHint.Location = New-Object System.Drawing.Point(282, 236)
 $lblStatusHint.Size = New-Object System.Drawing.Size(342, 22)
@@ -322,7 +322,10 @@ $workScript = {
                 OutRoot = $Opts.OutRoot; StateDir = $Opts.StateDir; RunId = $Opts.RunId
                 Only = $Opts.Only
             }
-            if ($Opts.StatusOverride) { $genArgs['RequiredStatusOverride'] = $Opts.StatusOverride }
+            # Single-test mode pins the run to one status. Regression mode
+            # leaves it blank, which means the full matrix: every scenario
+            # against every settable status it is applicable to.
+            if ($Opts.StatusOverride) { $genArgs['Statuses'] = @($Opts.StatusOverride) }
             & (Join-Path $RepoRoot 'Generate-Payloads.ps1') @genArgs 6>&1 |
                 ForEach-Object { Send-Line ([string]$_) }
 
@@ -527,7 +530,7 @@ $modeChanged = {
     $single = $rbSingle.Checked
     $cboStatus.Enabled = $single
     if ($single) {
-        $lblStatusHint.Text = 'single test mode: this status overrides the scenario column'
+        $lblStatusHint.Text = 'single test mode: one scenario at this one status'
         # Single-select: keep only the first ticked row.
         $first = -1
         for ($i = 0; $i -lt $clbScenarios.Items.Count; $i++) {
@@ -536,7 +539,7 @@ $modeChanged = {
             }
         }
     } else {
-        $lblStatusHint.Text = "regression mode uses each scenario's required_status"
+        $lblStatusHint.Text = 'regression mode: every scenario x every applicable status'
     }
 }
 $rbFull.Add_CheckedChanged($modeChanged)
@@ -678,17 +681,24 @@ $form.Add_Shown({
         Write-UiLog "  cmdkey /generic:$dbTarget /user:$($cfg.database.user) /pass"
     }
 
-    $needsStatus = @($script:AllScenarios | Where-Object { $_.RequiredStatus }).Count -gt 0
+    # Every scenario runs against every settable status it is applicable to,
+    # and anything other than PLANNED needs an API call, so a token is
+    # effectively always required now.
+    $needsStatus = @($script:AllScenarios | Where-Object {
+        @($_.ApplicableStatuses | Where-Object { $_ -ne 'PLANNED' }).Count -gt 0 }).Count
     try {
         $st = Get-StatusApiSettings -Config $cfg
         if (Test-StatusApiTokenAvailable -Settings $st) {
             Write-UiLog "Status API token : resolved (env or Credential Manager '$($st.CredentialTarget)')."
-        } elseif ($needsStatus) {
-            Write-UiLog "Status API token : NOT resolvable, and $(@($script:AllScenarios | Where-Object { $_.RequiredStatus }).Count) scenario(s) need one. Set it with:"
+        } elseif ($needsStatus -gt 0) {
+            Write-UiLog "Status API token : NOT resolvable, and $needsStatus scenario(s) need one. Set it with:"
             Write-UiLog "  cmdkey /generic:$($st.CredentialTarget) /user:api /pass"
         } else {
-            Write-UiLog 'Status API token : not needed - no scenario sets required_status.'
+            Write-UiLog 'Status API token : not needed - every scenario is PLANNED-only.'
         }
+        Write-UiLog "Status API       : $($st.Environment)  plan id $($st.SystemPlanId)"
+        Write-UiLog 'NOTE: OPEN is still formally unverified, and TENDER_ACCEPTED needs a carrier read'
+        Write-UiLog '      from the load - both are blocked on a DB grant. See TODO.md.'
     } catch {
         Write-UiLog "Status API: $($_.Exception.Message)"
     }

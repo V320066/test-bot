@@ -89,8 +89,11 @@ function Get-StatusApiSettings {
         BackoffMultiplier   = [double]$(if ($retry) { Get-Prop $retry 'backoffMultiplier' 2 }  else { 2 })
         VerifyTimeoutSeconds= [int]$(if ($verify) { Get-Prop $verify 'timeoutSeconds' 120 }   else { 120 })
         PollIntervalSeconds = [int]$(if ($verify) { Get-Prop $verify 'pollIntervalSeconds' 5 } else { 5 })
-        CarrierCode         = [string]$(if ($defs) { Get-Prop $defs 'carrierCode' 'WENL' }     else { 'WENL' })
+        # No CarrierCode here on purpose - see Resolve-CarrierCode.
         TenderAcceptedBy    = [string]$(if ($defs) { Get-Prop $defs 'tenderAcceptedBy' 'Test' } else { 'Test' })
+        # SystemPlanID is the constant 9999 for every load: not derived, not
+        # looked up. Named here rather than inlined as a magic number.
+        SystemPlanId        = [string](Get-Prop $s 'systemPlanId' '9999')
         StatusIdMap         = (Get-Prop $s 'statusIdMap' $null)
     }
 }
@@ -151,10 +154,24 @@ function New-StatusApiEnvelope {
         [string] $Operation,
         [Parameter(Mandatory = $true)][string] $SystemLoadId,
         [string] $SystemPlanId = '',
-        [string] $CarrierCode = 'WENL',
+        [string] $CarrierCode = '',
         [string] $TenderAcceptedBy = 'Test'
     )
     $nl = "`r`n"
+    # No carrier default, ever. See Resolve-CarrierCode for why: accepting
+    # against the wrong carrier is worse than failing to accept at all.
+    if ($Operation -eq 'processTenderAccept' -and -not $CarrierCode) {
+        throw ('processTenderAccept needs a CarrierCode resolved from the load - there is no default. ' +
+               'Resolve-CarrierCode is what should have produced it.')
+    }
+    # SystemPlanID is the constant 9999. It must be passed in from config
+    # rather than defaulting to the load id, which is exactly what the
+    # earlier HTTP 500 did.
+    if ($Operation -eq 'ProcessLoadReturnToOpen' -and -not $SystemPlanId) {
+        throw ('ProcessLoadReturnToOpen needs SystemPlanID (the constant 9999, from ' +
+               'config.statusApi.systemPlanId). It deliberately does NOT fall back to the load id - ' +
+               'that is what the earlier Server.userException 500 almost certainly was.')
+    }
     switch ($Operation) {
         'processTender' {
             return (@(
@@ -191,12 +208,7 @@ function New-StatusApiEnvelope {
                 '</soap:Envelope>') -join $nl)
         }
         'ProcessLoadReturnToOpen' {
-            # SystemPlanID defaults to SystemLoadID because that is what the
-            # one observed run used - and that run returned a fault, so this
-            # default is a REPRODUCTION of the unverified case, not a
-            # recommendation. See sql/explore-loadid.sql question 2.
             $plan = $SystemPlanId
-            if (-not $plan) { $plan = $SystemLoadId }
             return (@(
                 '<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope">',
                 '  <soap:Header />',
@@ -339,13 +351,50 @@ function Invoke-StatusApiOperation {
         [string] $CarrierCode = '',
         [string] $TenderAcceptedBy = '',
         [scriptblock] $HttpInvoker,
+        [scriptblock] $CarrierReader,
         [scriptblock] $Logger,
         $Config
     )
-    $carrier = $CarrierCode;      if (-not $carrier) { $carrier = $Settings.CarrierCode }
-    $by      = $TenderAcceptedBy; if (-not $by)      { $by      = $Settings.TenderAcceptedBy }
+    $by = $TenderAcceptedBy; if (-not $by) { $by = $Settings.TenderAcceptedBy }
+
+    # The carrier is read from the load, never defaulted. Only the accept
+    # needs it, so nothing else pays for a lookup it will not use.
+    #
+    # A carrier that cannot be resolved is a FAILED RESULT, not an exception:
+    # this function's contract is that a service-level failure comes back as
+    # an object so the caller can fail one scenario and carry on. Letting it
+    # throw would abort the whole run over one unreadable load.
+    $carrier = ''
+    if ($Operation -eq 'processTenderAccept') {
+        try {
+            $carrier = Resolve-CarrierCode -SystemLoadId $SystemLoadId -ShipmentNumber $ShipmentNumber `
+                            -CarrierCode $CarrierCode -CarrierReader $CarrierReader
+        } catch {
+            $failed = [pscustomobject]@{
+                Operation       = $Operation
+                ShipmentNumber  = $ShipmentNumber
+                SystemLoadId    = $SystemLoadId
+                Attempt         = 0
+                StatusCode      = 0
+                Ok              = $false
+                IsUserException = $false
+                ElapsedMs       = 0
+                Error           = "$($_.Exception.Message)"
+                Body            = ''
+            }
+            if ($Logger) { & $Logger $failed }
+            elseif ($Config) {
+                Write-HarnessLog -Config $Config -Message ("statusapi op=$Operation ship=$ShipmentNumber loadId=$SystemLoadId carrier-unresolved error=$($failed.Error)")
+            }
+            return $failed
+        }
+    }
+    # SystemPlanID: the constant from config, not the load id.
+    $plan = $SystemPlanId
+    if (-not $plan) { $plan = [string]$Settings.SystemPlanId }
+
     $body = New-StatusApiEnvelope -Operation $Operation -SystemLoadId $SystemLoadId `
-                -SystemPlanId $SystemPlanId -CarrierCode $carrier -TenderAcceptedBy $by
+                -SystemPlanId $plan -CarrierCode $carrier -TenderAcceptedBy $by
 
     # Resolve the token once, and only when a real call is about to happen.
     $tok = $Token
@@ -423,11 +472,11 @@ function Invoke-ProcessTender {
 function Invoke-ProcessTenderAccept {
     param([string]$SystemLoadId, $Settings, [string]$ShipmentNumber = '', [string]$CarrierCode = '',
           [string]$TenderAcceptedBy = '', [string]$Token = '',
-          [scriptblock]$HttpInvoker, [scriptblock]$Logger, $Config)
+          [scriptblock]$HttpInvoker, [scriptblock]$CarrierReader, [scriptblock]$Logger, $Config)
     return (Invoke-StatusApiOperation -Operation 'processTenderAccept' -SystemLoadId $SystemLoadId `
                 -Settings $Settings -ShipmentNumber $ShipmentNumber -CarrierCode $CarrierCode `
                 -TenderAcceptedBy $TenderAcceptedBy -Token $Token `
-                -HttpInvoker $HttpInvoker -Logger $Logger -Config $Config)
+                -HttpInvoker $HttpInvoker -CarrierReader $CarrierReader -Logger $Logger -Config $Config)
 }
 
 function Invoke-ProcessLoadReturnToOpen {
@@ -480,6 +529,49 @@ function Get-SystemLoadId {
     return [string]$ids[0]
 }
 
+# ------------------------------------------------------------------ carrier
+function Resolve-CarrierCode {
+    <#
+        The carrier for processTenderAccept, read from the LOAD'S OWN database
+        row at call time.
+
+        We never assign carriers - the carrier is already on the load by the
+        time it is tendered - so there is deliberately NO default and no
+        fallback. The old WENL default came from a single observed Postman
+        call and should never have been one: sending a hardcoded carrier risks
+        either failing the accept or, far worse, succeeding against the WRONG
+        carrier. If it cannot be resolved, the transition fails.
+
+        -CarrierReader is the injection point: a scriptblock taking the load
+        id and returning the carrier code. It is also the seam the tests use.
+        -CarrierCode is an explicit operator override for the interim, in the
+        same spirit as -SystemLoadId; it is a stated value, not a default.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string] $SystemLoadId,
+        [string] $ShipmentNumber = '',
+        [string] $CarrierCode = '',
+        [scriptblock] $CarrierReader
+    )
+    if ($CarrierCode) { return $CarrierCode.Trim() }
+    if (-not $CarrierReader) {
+        throw ("cannot resolve the carrier for shipment ${ShipmentNumber} (load id ${SystemLoadId}): reading the " +
+               "carrier column needs the load-leg object, which the PCS_RO account cannot see. There is no default " +
+               "carrier by design - sending a hardcoded one could accept against the wrong carrier. Supply " +
+               "-CarrierCode explicitly, or settle the readable object with sql/explore-loadid.sql.")
+    }
+    $c = ''
+    try { $c = [string](& $CarrierReader $SystemLoadId) } catch {
+        throw ("carrier lookup failed for shipment ${ShipmentNumber} (load id ${SystemLoadId}): $($_.Exception.Message)")
+    }
+    $c = $c.Trim()
+    if (-not $c) {
+        throw ("no carrier on load ${SystemLoadId} (shipment ${ShipmentNumber}) - the carrier column is null or empty. " +
+               "A load with no carrier cannot be tender-accepted, and this harness will not invent one.")
+    }
+    return $c
+}
+
 # ------------------------------------------------------------------ verify
 function Wait-ShipmentStatus {
     <#
@@ -497,27 +589,58 @@ function Wait-ShipmentStatus {
         [Parameter(Mandatory = $true)][string] $TargetStatus,
         [Parameter(Mandatory = $true)] $Settings,
         [scriptblock] $StatusReader,
-        [scriptblock] $Sleeper
+        [scriptblock] $Sleeper,
+        # Statuses that mean "not there yet, keep polling" - normally just the
+        # status the load is transitioning OUT of. Anything else that is not
+        # the target is a hard failure, reported by name.
+        [string[]] $WaitingStatuses = @()
     )
     $target = $TargetStatus.Trim().ToUpper()
     if (-not $StatusReader) {
         return [pscustomobject]@{
             Reached = 'UNVERIFIED'; Ok = $false; ElapsedMs = 0; Polls = 0
             Error = ("cannot verify status for shipment ${ShipmentNumber}: reading CUR_OPTLSTAT_ID needs the " +
-                     "TMS load tables, which PCS_RO cannot see. The HTTP response alone is not proof of success.")
+                     "load-leg object, which PCS_RO cannot see. The HTTP response alone is not proof of success.")
         }
     }
+    $waiting = @()
+    foreach ($w in $WaitingStatuses) { $waiting += $w.Trim().ToUpper() }
+
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $deadlineMs = [double]$Settings.VerifyTimeoutSeconds * 1000
     $polls = 0
     $seen = ''
     while ($true) {
         $polls++
-        $seen = [string](& $StatusReader $ShipmentNumber)
-        if ($seen.Trim().ToUpper() -eq $target) {
+        $raw = [string](& $StatusReader $ShipmentNumber)
+        # The reader may hand back a raw CUR_OPTLSTAT_ID or an already-decoded
+        # name; a bare number is decoded through the confirmed map.
+        if ($raw -match '^\s*\d+\s*$') { $seen = ConvertFrom-StatusId -Settings $Settings -StatusId $raw }
+        else { $seen = $raw.Trim().ToUpper() }
+
+        if ($seen -eq $target) {
             $sw.Stop()
             return [pscustomobject]@{ Reached = $target; Ok = $true; ElapsedMs = [int]$sw.ElapsedMilliseconds; Polls = $polls; Error = '' }
         }
+
+        # Landed somewhere it was not going. Report it BY NAME and stop - do
+        # not keep polling until a timeout that says nothing, and never try to
+        # correct it. Tender rejection is the case that matters most: it is a
+        # plausible outcome of processTender and has to read as a rejection,
+        # not as "timed out".
+        if ($seen -and ($waiting -notcontains $seen)) {
+            $sw.Stop()
+            $desc = Get-StatusDescription -Settings $Settings -StatusName $seen
+            $msg = "shipment ${ShipmentNumber} reached $desc instead of $target"
+            if ($seen -eq 'TENDER_REJECTED') {
+                $msg = "shipment ${ShipmentNumber} was TENDER REJECTED - the load is at $desc, not $target. " +
+                       "This is a rejection by the service, not a timeout."
+            }
+            return [pscustomobject]@{
+                Reached = $seen; Ok = $false; ElapsedMs = [int]$sw.ElapsedMilliseconds; Polls = $polls; Error = $msg
+            }
+        }
+
         if ($sw.Elapsed.TotalMilliseconds -ge $deadlineMs) {
             $sw.Stop()
             return [pscustomobject]@{
@@ -531,23 +654,72 @@ function Wait-ShipmentStatus {
     }
 }
 
+function Get-StatusIdEntry {
+    # One statusIdMap row by CUR_OPTLSTAT_ID, or $null.
+    param($Settings, $StatusId)
+    $id = "$StatusId".Trim()
+    if ($id -eq '') { return $null }
+    $map = $Settings.StatusIdMap
+    if (-not $map) { return $null }
+    $p = $map.PSObject.Properties[$id]
+    if (-not $p -or -not $p.Value) { return $null }
+    return $p.Value
+}
+
 function ConvertFrom-StatusId {
-    # CUR_OPTLSTAT_ID -> operational status name, via config
-    # statusApi.statusIdMap. The mapping is NOT derivable from anything
-    # PCS_RO can see (335 has been observed as a load status value, with no
-    # lookup table in reach), so an unmapped id is reported as such rather
-    # than guessed at.
+    # CUR_OPTLSTAT_ID -> operational status NAME. The map is confirmed
+    # (2026-08-28) and covers all thirteen values, not just the four this
+    # harness can set: a poll has to be able to name whatever it finds. An id
+    # outside the map is still reported as UNMAPPED rather than guessed at.
     param($Settings, $StatusId)
     $id = "$StatusId".Trim()
     if ($id -eq '') { return '' }
+    $e = Get-StatusIdEntry -Settings $Settings -StatusId $id
+    if ($e) { return ([string]$e.name).ToUpper() }
+    return "UNMAPPED($id)"
+}
+
+function ConvertTo-StatusId {
+    # Operational status name -> CUR_OPTLSTAT_ID, for building a poll's
+    # comparison without hard-coding numbers anywhere.
+    param($Settings, [string]$StatusName)
+    $n = ([string]$StatusName).Trim().ToUpper()
+    if ($n -eq '') { return '' }
     $map = $Settings.StatusIdMap
     if ($map) {
         foreach ($p in $map.PSObject.Properties) {
             if ($p.Name -like '_*') { continue }
-            if ("$($p.Value)".Trim() -eq $id) { return $p.Name.ToUpper() }
+            if ($p.Value -and ([string]$p.Value.name).ToUpper() -eq $n) { return $p.Name }
         }
     }
-    return "UNMAPPED($id)"
+    return ''
+}
+
+function Get-SettableStatuses {
+    # The statuses this harness can actually drive a load to, read from the
+    # map's own 'settable' flag rather than restated in code.
+    param($Settings)
+    $out = @()
+    $map = $Settings.StatusIdMap
+    if ($map) {
+        foreach ($p in $map.PSObject.Properties) {
+            if ($p.Name -like '_*') { continue }
+            if ($p.Value -and $p.Value.settable) { $out += ([string]$p.Value.name).ToUpper() }
+        }
+    }
+    if ($out.Count -eq 0) { return (Get-HarnessOperationalStatuses) }
+    return @($out | Sort-Object)
+}
+
+function Get-StatusDescription {
+    # "TENDER_REJECTED (315, LL TNDR REJ - Tender Rejected)" - what a failure
+    # message should say, so an operator does not have to look the code up.
+    param($Settings, [string]$StatusName)
+    $id = ConvertTo-StatusId -Settings $Settings -StatusName $StatusName
+    if (-not $id) { return $StatusName }
+    $e = Get-StatusIdEntry -Settings $Settings -StatusId $id
+    if (-not $e) { return $StatusName }
+    return ('{0} ({1}, {2} - {3})' -f ([string]$e.name).ToUpper(), $id, $e.code, $e.description)
 }
 
 # ------------------------------------------------------------------ run gating
@@ -596,6 +768,7 @@ function Set-ShipmentStatus {
         [string] $Token = '',
         [scriptblock] $LoadIdReader,
         [scriptblock] $StatusReader,
+        [scriptblock] $CarrierReader,
         [scriptblock] $HttpInvoker,
         [scriptblock] $Logger,
         [scriptblock] $Sleeper,
@@ -618,12 +791,29 @@ function Set-ShipmentStatus {
     try { $plan = @(Get-StatusTransitionPlan -TargetStatus $target) }
     catch { $sw.Stop(); $result.Error = "$($_.Exception.Message)"; $result.ElapsedMs = [int]$sw.ElapsedMilliseconds; return $result }
 
-    # PLANNED: no calls. A shipment is already PLANNED after its ADD, so this
-    # is a success with nothing done, not a no-op failure.
+    # PLANNED: no API call at all - a shipment lands there after its ADD. It
+    # is still VERIFIED though: "no call needed" is not the same as "assume it
+    # worked", and a shipment that is not at 305 after its ADD is exactly the
+    # kind of thing this run exists to catch.
     if ($plan.Count -eq 0) {
+        if ($StatusReader) {
+            $v = Wait-ShipmentStatus -ShipmentNumber $ShipmentNumber -TargetStatus $target `
+                    -Settings $Settings -StatusReader $StatusReader -Sleeper $Sleeper
+            $sw.Stop()
+            $result.StatusReached = $v.Reached
+            $result.Ok = $v.Ok
+            $result.Error = $v.Error
+            $result.ElapsedMs = [int]$sw.ElapsedMilliseconds
+            return $result
+        }
+        # With nothing able to read the status, say so rather than claiming a
+        # pass off the back of a call that was never made.
         $sw.Stop()
-        $result.StatusReached = $target
-        $result.Ok = $true
+        $result.StatusReached = 'UNVERIFIED'
+        $result.Ok = $false
+        $result.Error = ("shipment ${ShipmentNumber} should already be $target after its ADD, but the status " +
+                         "cannot be read (the load-leg object is not visible to PCS_RO). Reporting UNVERIFIED " +
+                         "rather than assuming it landed.")
         $result.ElapsedMs = [int]$sw.ElapsedMilliseconds
         return $result
     }
@@ -638,12 +828,19 @@ function Set-ShipmentStatus {
         }
     }
 
-    # The status each operation is expected to land on, so every step can be
-    # verified rather than only the last.
+    # The status each operation is expected to land on, and the one it is
+    # coming FROM. The "from" is what a poll treats as "not there yet";
+    # anything else that is not the target is a hard failure named on the
+    # spot rather than a silent wait to timeout.
     $stepStatus = @{
         'processTender'           = 'TENDERED'
         'processTenderAccept'     = 'TENDER_ACCEPTED'
         'ProcessLoadReturnToOpen' = 'OPEN'
+    }
+    $stepFrom = @{
+        'processTender'           = 'PLANNED'
+        'processTenderAccept'     = 'TENDERED'
+        'ProcessLoadReturnToOpen' = 'PLANNED'
     }
 
     $calls = @()
@@ -651,7 +848,7 @@ function Set-ShipmentStatus {
         $call = Invoke-StatusApiOperation -Operation $op -SystemLoadId $result.SystemLoadId `
                     -Settings $Settings -ShipmentNumber $ShipmentNumber -SystemPlanId $SystemPlanId `
                     -CarrierCode $CarrierCode -Token $Token -HttpInvoker $HttpInvoker `
-                    -Logger $Logger -Config $Config
+                    -CarrierReader $CarrierReader -Logger $Logger -Config $Config
         $calls += $call
         if (-not $call.Ok) {
             $sw.Stop()
@@ -666,7 +863,8 @@ function Set-ShipmentStatus {
         # cannot confirm is how shipments end up in the wrong place.
         $want = $stepStatus[$op]
         $v = Wait-ShipmentStatus -ShipmentNumber $ShipmentNumber -TargetStatus $want `
-                -Settings $Settings -StatusReader $StatusReader -Sleeper $Sleeper
+                -Settings $Settings -StatusReader $StatusReader -Sleeper $Sleeper `
+                -WaitingStatuses @($stepFrom[$op])
         $result.StatusReached = $v.Reached
         if (-not $v.Ok) {
             $sw.Stop()

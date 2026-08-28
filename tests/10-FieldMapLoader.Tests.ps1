@@ -76,7 +76,9 @@ It 'a scenarios.csv without the new columns still generates (old contract intact
     $hdrOld = 'scenario_id,description,queue,fields,add_fields,modify_fields,modify2_fields,modify_ship_id,delay_seconds,allow_invalid_dates'
     $p = Join-Path $TestTmp 'oldcols.csv'
     Set-Content -Path $p -Value @($hdrOld, 'X3,a,LA,PICKUP_DATE_1={{TODAY+3}};DELIVERY_DATE_1={{TODAY+5}},,,,,,') -Encoding UTF8
-    & $gen -ConfigPath $TestConfig -ScenarioCsv $p -OutRoot $outRoot10 -StateDir $state10 -RunId 'run-oldcols' 6>$null
+    # -Statuses pins the run to one status so this stays a test about the old
+    # COLUMN contract rather than about the size of the status matrix.
+    & $gen -ConfigPath $TestConfig -ScenarioCsv $p -OutRoot $outRoot10 -StateDir $state10 -RunId 'run-oldcols' -Statuses TENDERED 6>$null
     $m = Get-RunManifest (Join-Path $outRoot10 'run-oldcols')
     Assert-Equal 2 $m.Count 'ADD + MODIFY generated'
     Assert-Equal '' (Get-RowValue $m[0] 'Name')
@@ -108,16 +110,36 @@ It 'the loader names the CSV row and line a bad value sits on' {
         'R3,Y,a,d,LA,NOT_A_STATUS,,,,,,,,,')
     # Assert-Throws matches by regex, so the parentheses need escaping.
     Assert-Throws { Import-Registry $csv } 'row 3 \(line 4\)'
-    Assert-Throws { Import-Registry $csv } 'required_status'
+    Assert-Throws { Import-Registry $csv } 'applicable_statuses'
 }
 
-It 'required_status accepts only the four operational statuses, case-normalised' {
-    foreach ($s in (Get-HarnessOperationalStatuses)) {
-        $csv = New-RegistryCsv "req-$s.csv" @("R1,Y,a,d,LA,$($s.ToLower()),,,,,,,,,")
-        Assert-Equal $s (Import-Registry $csv)[0].RequiredStatus "$s round-trips upper-cased"
-    }
-    $bad = New-RegistryCsv 'req-bad.csv' @('R1,Y,a,d,LA,SHIPPED,,,,,,,,,')
-    Assert-Throws { Import-Registry $bad } 'required_status must be blank or one of'
+It 'applicable_statuses defaults to every settable status - the matrix model' {
+    # EVERY scenario runs against EVERY settable status unless it says
+    # otherwise, so blank means all four rather than none.
+    $all = @(Get-HarnessOperationalStatuses)
+    $blank = @(Import-Registry (New-RegistryCsv 'app-blank.csv' @('R1,Y,a,d,LA,,,,,,,,,,')))
+    Assert-Equal $all.Count $blank[0].ApplicableStatuses.Count 'blank = all settable statuses'
+    foreach ($s in $all) { Assert-True ($blank[0].ApplicableStatuses -contains $s) "missing $s" }
+}
+
+It 'a scenario unique to one status lists only that status' {
+    $one = @(Import-Registry (New-RegistryCsv 'app-one.csv' @('R1,Y,a,d,LA,tendered,,,,,,,,,')))
+    Assert-Equal 'TENDERED' ($one[0].ApplicableStatuses -join ';') 'case-normalised, single entry'
+
+    $two = @(Import-Registry (New-RegistryCsv 'app-two.csv' @('R1,Y,a,d,LA,OPEN;TENDER_ACCEPTED,,,,,,,,,')))
+    Assert-Equal 'OPEN;TENDER_ACCEPTED' ($two[0].ApplicableStatuses -join ';') 'a delimited subset'
+
+    Assert-Throws { Import-Registry (New-RegistryCsv 'app-bad.csv' @('R1,Y,a,d,LA,SHIPPED,,,,,,,,,')) } 'applicable_statuses must be a'
+    Assert-Throws { Import-Registry (New-RegistryCsv 'app-dup.csv' @('R1,Y,a,d,LA,OPEN;OPEN,,,,,,,,,')) } 'repeats'
+}
+
+It 'an older CSV using required_status still loads, read as a one-element list' {
+    $p = Join-Path $TestTmp 'legacy-required.csv'
+    Set-Content -Path $p -Encoding UTF8 -Value @(
+        'scenario_id,queue,required_status,fields',
+        'R1,LA,TENDERED,')
+    $rows = @(Import-HarnessScenarios -Path $p -FieldMap $fmReal -Config $cfgReal)
+    Assert-Equal 'TENDERED' ($rows[0].ApplicableStatuses -join ';') 'the old single value becomes a one-status list'
 }
 
 It 'enabled drops a row from the run but -IncludeDisabled still returns it' {
@@ -152,7 +174,7 @@ It 'action_sequence is derived when blank and honoured when set' {
 }
 
 It 'an ADD-only scenario generates one message and no MODIFY' {
-    $csv = New-RegistryCsv 'addonly.csv' @('X4,Y,ADD only,d,LA,,ADD,PICKUP_DATE_1={{TODAY+3}};DELIVERY_DATE_1={{TODAY+5}},,,,,,,')
+    $csv = New-RegistryCsv 'addonly.csv' @('X4,Y,ADD only,d,LA,TENDERED,ADD,PICKUP_DATE_1={{TODAY+3}};DELIVERY_DATE_1={{TODAY+5}},,,,,,,')
     & $gen -ConfigPath $TestConfig -ScenarioCsv $csv -OutRoot $outRoot10 -StateDir $state10 -RunId 'run-addonly' 6>$null
     $m = @(Get-RunManifest (Join-Path $outRoot10 'run-addonly'))
     Assert-Equal 1 $m.Count 'exactly one message'
@@ -176,12 +198,33 @@ It 'a token value is measured after resolution, not as raw {{TODAY+7}}' {
     Assert-Equal 1 (@(Import-Registry $csv)).Count 'an 11-char token fitting an 8-wide field is fine'
 }
 
-It 'required_status and action_sequence reach the manifest' {
+It 'status, test case id and action sequence reach the manifest' {
     $csv = New-RegistryCsv 'reqman.csv' @('X5,Y,Tendered case,d,LA,tendered,,PICKUP_DATE_1={{TODAY+3}};DELIVERY_DATE_1={{TODAY+5}},,,,,,,')
     & $gen -ConfigPath $TestConfig -ScenarioCsv $csv -OutRoot $outRoot10 -StateDir $state10 -RunId 'run-reqman' 6>$null
     $m = Get-RunManifest (Join-Path $outRoot10 'run-reqman')
-    Assert-Equal 'TENDERED' (Get-RowValue $m[0] 'RequiredStatus')
+    Assert-Equal 'TENDERED' (Get-RowValue $m[0] 'Status')
+    Assert-Equal 'X5@TENDERED' (Get-RowValue $m[0] 'TestCaseId') 'scenario_id@STATUS'
     Assert-Equal 'ADD;MODIFY' (Get-RowValue $m[0] 'ActionSequence')
+}
+
+It 'a scenario applicable to two statuses becomes two test cases with two shipments' {
+    $csv = New-RegistryCsv 'twostat.csv' @('X6,Y,Two statuses,d,LA,PLANNED;TENDERED,,PICKUP_DATE_1={{TODAY+3}};DELIVERY_DATE_1={{TODAY+5}},,,,,,,')
+    & $gen -ConfigPath $TestConfig -ScenarioCsv $csv -OutRoot $outRoot10 -StateDir $state10 -RunId 'run-twostat' 6>$null
+    $m = @(Get-RunManifest (Join-Path $outRoot10 'run-twostat'))
+    $adds = @($m | Where-Object { $_.MsgType -eq 'ADD' })
+    Assert-Equal 2 $adds.Count 'one test case per applicable status'
+    $ids = @($adds | ForEach-Object { $_.LegacyShipNum } | Sort-Object -Unique)
+    Assert-Equal 2 $ids.Count 'each case gets its own shipment'
+    $cases = @($adds | ForEach-Object { Get-RowValue $_ 'TestCaseId' } | Sort-Object)
+    Assert-Equal 'X6@PLANNED,X6@TENDERED' ($cases -join ',')
+}
+
+It 'a status the scenario is not applicable to produces no case for it' {
+    $csv = New-RegistryCsv 'notapp.csv' @('X7,Y,Tendered only,d,LA,TENDERED,,PICKUP_DATE_1={{TODAY+3}};DELIVERY_DATE_1={{TODAY+5}},,,,,,,')
+    Assert-Throws {
+        & $gen -ConfigPath $TestConfig -ScenarioCsv $csv -OutRoot $outRoot10 -StateDir $state10 `
+            -RunId 'run-notapp' -Statuses OPEN 6>$null
+    } 'none of the selected scenarios are applicable'
 }
 
 It 'the shipped scenarios.csv loads clean against the real fieldmap' {
@@ -190,5 +233,8 @@ It 'the shipped scenarios.csv loads clean against the real fieldmap' {
     foreach ($r in $rows) {
         Assert-True ($r.ActionSequence.Count -ge 1) "$($r.ScenarioId) has an action sequence"
         Assert-True ($r.Name -ne '') "$($r.ScenarioId) carries a name"
+        Assert-True ($r.ApplicableStatuses.Count -ge 1) "$($r.ScenarioId) has at least one applicable status"
+        # The owner's decision: WM only, no BOTH.
+        Assert-Equal 'WM' $r.Queue "$($r.ScenarioId) must target WM only"
     }
 }

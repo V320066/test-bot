@@ -94,7 +94,7 @@
 
   "statusApi": {
     "_comment": "Operational status transitions between a shipment's ADD and its MODIFY. baseUrl is ENVIRONMENT-SPECIFIC and belongs here, never in a script body - the value below is the TS1 TEST environment. The SOAP 1.2 envelope namespace deliberately travels with Content-Type application/xml rather than application/soap+xml: that combination is what the server accepts, do not 'correct' it. Transition map: PLANNED is where a shipment sits after its ADD and needs NO calls; OPEN takes one ProcessLoadReturnToOpen; TENDERED takes one processTender; TENDER_ACCEPTED takes processTender THEN processTenderAccept and is never reachable in a single call.",
-    "_statusNote": "ProcessLoadReturnToOpen (PLANNED -> OPEN) is UNVERIFIED: the only observed run returned HTTP 500 with a soapenv:Fault (Server.userException) while SystemPlanID was set equal to SystemLoadID. processTenderAccept is confirmed working (200 OK against TS1). See TODO.md.",
+    "_statusNote": "ProcessLoadReturnToOpen (PLANNED -> OPEN) is still formally UNVERIFIED, but the earlier HTTP 500 (soapenv:Fault, Server.userException) is now most likely explained: that observed call sent SystemPlanID equal to SystemLoadID instead of the constant 9999. Probably-correct-now, but it stays UNVERIFIED until a real call actually succeeds. processTenderAccept is confirmed working (200 OK against TS1).",
     "baseUrl": "https://abus-tms-mulews-ts1.jdadelivers.com/webservices/services/TransportationManager2",
     "environment": "TS1",
     "credentialTarget": "TMS_STATUS_API",
@@ -111,13 +111,29 @@
       "timeoutSeconds": 120,
       "pollIntervalSeconds": 5
     },
+    "systemPlanId": "9999",
+    "_systemPlanIdNote": "SystemPlanID is the CONSTANT 9999 for every load. It is not derived and not looked up, which is why it lives here as a named constant rather than as a magic number inline. The earlier ProcessLoadReturnToOpen failure sent SystemPlanID equal to SystemLoadID; that is almost certainly what the 500 was about.",
+
     "defaults": {
-      "_comment": "carrierCode is overridable per scenario - some scenarios vary the carrier.",
-      "carrierCode": "WENL",
+      "_comment": "There is deliberately NO carrierCode default. We never assign carriers - the carrier is already on the load by the time it is tendered - so processTenderAccept reads CarrierCode from the load's own database row at call time. A hardcoded carrier would risk either failing the accept or, far worse, succeeding against the WRONG carrier. If the carrier cannot be resolved the transition FAILS; it never falls back. tenderAcceptedBy is different: an audit string saying who accepted, not a business key, so it keeps a sensible default.",
       "tenderAcceptedBy": "Test"
     },
+
     "statusIdMap": {
-      "_comment": "CUR_OPTLSTAT_ID -> operational status name. EMPTY ON PURPOSE: the mapping is not derivable from anything PCS_RO can see. 335 has been observed as a load status value but which name it carries is unconfirmed, and guessing here would silently mis-report every verification. Fill it in once sql/explore-loadid.sql question 3 is answered."
+      "_comment": "CUR_OPTLSTAT_ID -> operational status. CONFIRMED 2026-08-28. Every value is listed, not just the settable ones: the harness must be able to DECODE any status a load turns up in, and a poll that lands somewhere unexpected has to name it rather than time out anonymously. 'settable' marks the four this harness can drive to; the rest are read-only decode values. If a poll finds a load in a non-settable status, report it by name and fail the case - never try to correct it. 315 TENDER_REJECTED matters especially: it is a plausible outcome of processTender and must be reported as a tender rejection, not as a generic timeout.",
+      "300": { "name": "OPEN",            "code": "LL OPEN",      "description": "Open",            "settable": true },
+      "305": { "name": "PLANNED",         "code": "LL PLANNED",   "description": "Planned",         "settable": true },
+      "310": { "name": "TENDERED",        "code": "LL TENDERED",  "description": "Tendered",        "settable": true },
+      "315": { "name": "TENDER_REJECTED", "code": "LL TNDR REJ",  "description": "Tender Rejected", "settable": false },
+      "320": { "name": "TENDER_ACCEPTED", "code": "LL TNDR ACPT", "description": "Tender Accepted", "settable": true },
+      "325": { "name": "CONFIRMING",      "code": "LL LOADINGCN", "description": "Confirming",      "settable": false },
+      "330": { "name": "PICKED_UP",       "code": "LL LOADED CN", "description": "Picked Up",       "settable": false },
+      "335": { "name": "IN_TRANSIT",      "code": "LL INTRANSIT", "description": "In Transit",      "settable": false },
+      "340": { "name": "STOPPED",         "code": "LL STOPPED",   "description": "Stopped",         "settable": false },
+      "345": { "name": "COMPLETED",       "code": "LL COMPLETED", "description": "Completed",       "settable": false },
+      "350": { "name": "CLOSED",          "code": "LL CLOSED",    "description": "Closed",          "settable": false },
+      "355": { "name": "CANCELLED",       "code": "LL CANCELLED", "description": "Canceled",        "settable": false },
+      "360": { "name": "DELETED",         "code": "LL DELETE",    "description": "Deleted",         "settable": false }
     }
   },
 

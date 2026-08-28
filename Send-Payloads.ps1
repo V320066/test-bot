@@ -157,7 +157,7 @@ if (-not $DryRun) {
 # A scenario's required_status says where the shipment must be before its
 # MODIFY is sent. Blank means no push at all, which is every scenario in the
 # shipped registry - so this whole block is inert unless someone opts in.
-$wantsStatus = @($manifest | Where-Object { (Get-RowValue $_ 'RequiredStatus') -ne '' }).Count -gt 0
+$wantsStatus = @($manifest | Where-Object { (Get-RowValue $_ 'Status') -ne '' }).Count -gt 0
 $statusSettings = $null
 $statusResultsPath = Join-Path $dir 'status-results.csv'
 $loadIdMap = @{}
@@ -209,7 +209,10 @@ foreach ($row in $manifest) {
     # The shipment never reached the status this scenario requires, so its
     # MODIFY would land against a shipment in the wrong state. Record the
     # skip explicitly - silence here would read as a passing test.
-    $sideKey = ('{0}|{1}' -f $row.ScenarioId, $row.Queue)
+    # A test case is one scenario at one status on one queue side. The same
+    # scenario at a different status is a DIFFERENT case, so one failing must
+    # not skip the others - the status has to be in this key.
+    $sideKey = ('{0}|{1}|{2}' -f $row.ScenarioId, (Get-RowValue $row 'Status'), $row.Queue)
     $gate = Get-StatusSkipDecision -MsgType ([string]$row.MsgType) -SideKey $sideKey -Blocked $statusBlocked
     if ($gate.Skip) {
         $why = $gate.Reason
@@ -290,16 +293,19 @@ foreach ($row in $manifest) {
     # ---- push to the required operational status, after the ADD ----------
     # The gap above has already elapsed, so the shipment has had the
     # configured time to appear before we go looking for its load id.
-    $required = (Get-RowValue $row 'RequiredStatus')
+    $required = (Get-RowValue $row 'Status')
     if ($statusSettings -and $row.MsgType -eq 'ADD' -and $required -ne '') {
         $ship = [string]$row.LegacyShipNum
-        Write-Host "      status: driving $ship to $required..." -ForegroundColor DarkGray
+        $tcId = (Get-RowValue $row 'TestCaseId')
+        if (-not $tcId) { $tcId = Get-TestCaseId -ScenarioId ([string]$row.ScenarioId) -Status $required }
+        Write-Host "      status: driving $ship to $required ($tcId)..." -ForegroundColor DarkGray
         $known = ''
         if ($loadIdMap.ContainsKey($ship)) { $known = $loadIdMap[$ship] }
         $sres = Set-ShipmentStatus -ShipmentNumber $ship -TargetStatus $required `
                     -Settings $statusSettings -SystemLoadId $known -Token $StatusToken -Config $cfg
         Add-CsvRow -Path $statusResultsPath -Columns $HarnessStatusResultColumns -Row @{
             TimestampUtc = Get-UtcTimestamp; RunId = $thisRunId; ScenarioId = [string]$row.ScenarioId
+            TestCaseId = $tcId; Status = $required
             QueueLabel = (Get-RowValue $row 'QueueLabel'); LegacyShipNum = $ship
             SystemLoadId = [string]$sres.SystemLoadId; RequiredStatus = $required
             StatusReached = [string]$sres.StatusReached; Ok = [string]$sres.Ok

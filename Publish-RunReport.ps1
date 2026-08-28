@@ -126,7 +126,8 @@ if (-not $FromJournal) {
             File           = $file
             AppliedFields  = (Get-RowValue $row 'AppliedFields')
             ExpectedStatus = (Get-RowValue $row 'ExpectedStatus')
-            RequiredStatus = (Get-RowValue $row 'RequiredStatus')
+            Status         = (Get-RowValue $row 'Status')
+            TestCaseId     = (Get-RowValue $row 'TestCaseId')
             ActionSequence = (Get-RowValue $row 'ActionSequence')
             ProofResult    = $(if ($p) { [string]$p.Result } else { '' })
             ProofDetail    = $(if ($p) { (Get-RowValue $p 'Detail') } else { '' })
@@ -148,6 +149,8 @@ if (-not $FromJournal) {
             $st = [pscustomobject]@{
                 Type           = 'status'
                 ScenarioId     = [string]$row.ScenarioId
+                TestCaseId     = (Get-RowValue $row 'TestCaseId')
+                Status         = (Get-RowValue $row 'Status')
                 QueueLabel     = (Get-RowValue $row 'QueueLabel')
                 LegacyShipNum  = [string]$row.LegacyShipNum
                 SystemLoadId   = (Get-RowValue $row 'SystemLoadId')
@@ -213,15 +216,22 @@ $verifyFailed = @($verifies | Where-Object { $_.Ok -ne 'True' }).Count
 
 $statusFailed = @($statuses | Where-Object { $_.Ok -ne 'True' }).Count
 
-# One "test case" is a scenario on one queue side - the unit the owner reviews.
+# One "test case" is a scenario at ONE operational status on one queue side -
+# the unit the owner reviews. A full regression is the matrix of scenarios x
+# statuses, so the status is part of the key: the same scenario at TENDERED
+# and at OPEN are two different cases with two different shipments.
 # Its messages (ADD, MODIFY, MODIFY2) are its steps.
 $caseGroups = @()
 $groupSeen = @{}
 foreach ($c in $cases) {
-    $k = $c.ScenarioId + '|' + $c.QueueLabel
+    $cStatus = [string](Get-RowValue $c 'Status')
+    $k = $c.ScenarioId + '|' + $cStatus + '|' + $c.QueueLabel
     if ($groupSeen.ContainsKey($k)) { continue }
     $groupSeen[$k] = $true
-    $caseGroups += , @($cases | Where-Object { $_.ScenarioId -eq $c.ScenarioId -and $_.QueueLabel -eq $c.QueueLabel })
+    $caseGroups += , @($cases | Where-Object {
+        $_.ScenarioId -eq $c.ScenarioId -and
+        ([string](Get-RowValue $_ 'Status')) -eq $cStatus -and
+        $_.QueueLabel -eq $c.QueueLabel })
 }
 
 function Get-MsgOf { param($Group, [string]$Type)
@@ -246,8 +256,14 @@ function Get-VerifyFor { param([string]$ShipNum)
     if (-not $ShipNum) { return @() }
     return @($verifies | Where-Object { ([string]$_.Id).TrimStart('0').TrimStart() -eq $ShipNum.TrimStart('0') -or [string]$_.Id -eq $ShipNum })
 }
-function Get-StatusFor { param([string]$ScenarioId, [string]$QueueLabel)
-    $m = @($statuses | Where-Object { $_.ScenarioId -eq $ScenarioId -and (-not $QueueLabel -or $_.QueueLabel -eq $QueueLabel) })
+function Get-StatusFor { param([string]$ScenarioId, [string]$QueueLabel, [string]$Status)
+    # Matched on the status too: the same scenario is pushed to several
+    # statuses in one run, and picking the first row would report the wrong
+    # case's outcome.
+    $m = @($statuses | Where-Object {
+        $_.ScenarioId -eq $ScenarioId -and
+        (-not $QueueLabel -or $_.QueueLabel -eq $QueueLabel) -and
+        (-not $Status -or ([string](Get-RowValue $_ 'Status')) -eq $Status) })
     if ($m.Count -gt 0) { return $m[0] }
     return $null
 }
@@ -255,6 +271,7 @@ function Get-StatusFor { param([string]$ScenarioId, [string]$QueueLabel)
 # A test case passes when every message it sent is OK and nothing it was
 # checked against failed. Cases with nothing sent yet are "not run", not passes.
 $casePass = 0; $caseFail = 0; $caseNotRun = 0
+$statusTally = @{}
 $resultRows = @()
 foreach ($g in $caseGroups) {
     $first = $g[0]
@@ -268,8 +285,11 @@ foreach ($g in $caseGroups) {
     $sent = @($g | Where-Object { $_.SendStatus })
     $bad  = @($g | Where-Object { ($_.SendStatus -and $_.SendStatus -ne 'OK') -or ($_.ProofResult -and $_.ProofResult -ne 'PASS') })
 
-    $st = Get-StatusFor ([string]$first.ScenarioId) ([string]$first.QueueLabel)
-    $required = [string](Get-RowValue $first 'RequiredStatus')
+    $caseStatus = [string](Get-RowValue $first 'Status')
+    $caseId = [string](Get-RowValue $first 'TestCaseId')
+    if (-not $caseId) { $caseId = Get-TestCaseId -ScenarioId ([string]$first.ScenarioId) -Status $caseStatus }
+    $st = Get-StatusFor ([string]$first.ScenarioId) ([string]$first.QueueLabel) $caseStatus
+    $required = $caseStatus
     $reachedCell = New-XlsxCell -Value 'not requested' -Style 'default'
     $statusBad = $false
     if ($st) {
@@ -308,19 +328,29 @@ foreach ($g in $caseGroups) {
     $errs  = @($g | ForEach-Object { [string](Get-RowValue $_ 'SendError') } | Where-Object { $_ })
     if ($st -and $st.Ok -ne 'True' -and (Get-RowValue $st 'Error')) { $errs += [string]$st.Error }
 
-    if ($sent.Count -eq 0) { $caseNotRun++; $outcome = New-XlsxCell -Value 'NOT RUN' -Style 'warn' }
-    elseif ($bad.Count -eq 0 -and -not $statusBad -and -not $verifyBad) { $casePass++; $outcome = New-XlsxCell -Value 'PASS' -Style 'pass' }
-    else { $caseFail++; $outcome = New-XlsxCell -Value 'FAIL' -Style 'fail' }
+    $verdict = ''
+    if ($sent.Count -eq 0) { $caseNotRun++; $verdict = 'NOT RUN'; $outcome = New-XlsxCell -Value 'NOT RUN' -Style 'warn' }
+    elseif ($bad.Count -eq 0 -and -not $statusBad -and -not $verifyBad) { $casePass++; $verdict = 'PASS'; $outcome = New-XlsxCell -Value 'PASS' -Style 'pass' }
+    else { $caseFail++; $verdict = 'FAIL'; $outcome = New-XlsxCell -Value 'FAIL' -Style 'fail' }
+
+    # Per-status tallies for the Summary breakdown.
+    $sk = $caseStatus
+    if (-not $sk) { $sk = '(none)' }
+    if (-not $statusTally.ContainsKey($sk)) { $statusTally[$sk] = @{ Pass = 0; Fail = 0; NotRun = 0 } }
+    if ($verdict -eq 'PASS') { $statusTally[$sk].Pass++ }
+    elseif ($verdict -eq 'FAIL') { $statusTally[$sk].Fail++ }
+    else { $statusTally[$sk].NotRun++ }
 
     $resultRows += , @(
+        $caseId,
         [string]$first.ScenarioId,
+        $caseStatus,
         [string](Get-RowValue $first 'Name'),
         [string]$first.QueueLabel,
         $outcome,
         $addShip,
         $modShip,
         (@($g | ForEach-Object { [string]$_.MsgType }) -join ';'),
-        $required,
         $reachedCell,
         (Get-StepCell $add),
         (Get-StepCell $mod),
@@ -332,30 +362,36 @@ foreach ($g in $caseGroups) {
         ($errs -join '  |  ')
     )
 }
-$resultHeader = @('Test Id', 'Test Name', 'Queue', 'Result', 'Shipment Id', 'Modify Shipment Id',
-                  'Actions Sent', 'Required Status', 'Status Reached', 'ADD Result', 'MODIFY Result',
-                  'MODIFY2 Result', 'DB Verification', 'First Sent (UTC)', 'Last Sent (UTC)', 'Error')
+$resultHeader = @('Test Case', 'Scenario', 'Status', 'Test Name', 'Queue', 'Result',
+                  'Shipment Id', 'Modify Shipment Id', 'Actions Sent', 'Status Reached',
+                  'ADD Result', 'MODIFY Result', 'MODIFY2 Result', 'DB Verification',
+                  'First Sent (UTC)', 'Last Sent (UTC)', 'Error')
 
 # ---- Errors: failed cases only, FULL VERBATIM text, nothing shortened ------
-$errHeader = @('Test Id', 'Test Name', 'Queue', 'Source', 'MsgType', 'Shipment Id', 'Detail')
+$errHeader = @('Test Case', 'Test Name', 'Queue', 'Source', 'MsgType', 'Shipment Id', 'Detail')
 $errRows = @()
+function Get-CaseLabel { param($Row)
+    $id = [string](Get-RowValue $Row 'TestCaseId')
+    if ($id) { return $id }
+    return (Get-TestCaseId -ScenarioId ([string]$Row.ScenarioId) -Status ([string](Get-RowValue $Row 'Status')))
+}
 foreach ($c in $cases) {
     $proof = [string](Get-RowValue $c 'ProofResult')
     if ($proof -and $proof -ne 'PASS') {
-        $errRows += , @([string]$c.ScenarioId, [string](Get-RowValue $c 'Name'), [string]$c.QueueLabel,
+        $errRows += , @((Get-CaseLabel $c), [string](Get-RowValue $c 'Name'), [string]$c.QueueLabel,
                         (New-XlsxCell -Value 'Payload proof' -Style 'fail'), [string]$c.MsgType, [string]$c.LegacyShipNum,
                         [string](Get-RowValue $c 'ProofDetail'))
     }
     $send = [string](Get-RowValue $c 'SendStatus')
     if ($send -and $send -ne 'OK') {
-        $errRows += , @([string]$c.ScenarioId, [string](Get-RowValue $c 'Name'), [string]$c.QueueLabel,
+        $errRows += , @((Get-CaseLabel $c), [string](Get-RowValue $c 'Name'), [string]$c.QueueLabel,
                         (New-XlsxCell -Value 'MQ send' -Style 'fail'), [string]$c.MsgType, [string]$c.LegacyShipNum,
                         [string](Get-RowValue $c 'SendError'))
     }
 }
 foreach ($st in $statuses) {
     if ($st.Ok -eq 'True') { continue }
-    $errRows += , @([string]$st.ScenarioId, '', [string](Get-RowValue $st 'QueueLabel'),
+    $errRows += , @((Get-CaseLabel $st), '', [string](Get-RowValue $st 'QueueLabel'),
                     (New-XlsxCell -Value 'Status API' -Style 'fail'), [string](Get-RowValue $st 'RequiredStatus'),
                     [string]$st.LegacyShipNum, [string](Get-RowValue $st 'Error'))
 }
@@ -391,6 +427,24 @@ $runRows = @(
     , @('Test cases passed', (New-XlsxCell -Value $casePass -Style $(if ($casePass -gt 0) { 'pass' } else { 'default' })))
     , @('Test cases failed', (New-XlsxCell -Value $caseFail -Style $(if ($caseFail -gt 0) { 'fail' } else { 'default' })))
     , @('Test cases not run', (New-XlsxCell -Value $caseNotRun -Style $(if ($caseNotRun -gt 0) { 'warn' } else { 'default' })))
+)
+
+# Per-status breakdown. A run is a matrix of scenarios x statuses, so a single
+# pass/fail total hides the thing you most want to see: which STATUS is
+# failing. Ordered by the transition map, not alphabetically.
+$runRows += , @('', '')
+$runRows += , @('Per status', 'passed / failed / not run')
+$statusOrder = @(Get-HarnessOperationalStatuses)
+foreach ($k in @($statusTally.Keys)) { if ($statusOrder -notcontains $k) { $statusOrder += $k } }
+foreach ($k in $statusOrder) {
+    if (-not $statusTally.ContainsKey($k)) { continue }
+    $t = $statusTally[$k]
+    $style = 'pass'
+    if ($t.Fail -gt 0) { $style = 'fail' } elseif ($t.Pass -eq 0) { $style = 'warn' }
+    $runRows += , @($k, (New-XlsxCell -Value ('{0} / {1} / {2}' -f $t.Pass, $t.Fail, $t.NotRun) -Style $style))
+}
+
+$runRows += @(
     , @('', '')
     , @('Messages', $cases.Count)
     , @('PayloadProofFailures', (New-XlsxCell -Value $proofFailed -Style $(if ($proofFailed -gt 0) { 'fail' } else { 'default' })))
@@ -454,14 +508,27 @@ $sheets = @(
     @{ Name = 'Results';      Header = $resultHeader;      Rows = $resultRows; AutoFilter = $true }
     @{ Name = 'Errors';       Header = $errHeader;         Rows = $errRows;    AutoFilter = $true }
     @{ Name = 'Messages';     Header = $msgHeader;         Rows = $msgRows;    AutoFilter = $true }
-    @{ Name = 'Comparison';   Header = $cmpHeader;         Rows = $cmpRows;    AutoFilter = $true }
-    @{ Name = 'Verification'; Header = $verHeader;         Rows = $verRows;    AutoFilter = $true }
 )
+# The Comparison sheet only means anything when BOTH sides are in the run.
+# The registry currently targets WM only, so including it would produce a page
+# of blank LA columns that reads as missing data rather than as "not
+# applicable". It comes back on its own the moment a BOTH run happens.
+$sidesInRun = @($cases | ForEach-Object { [string]$_.QueueLabel } | Where-Object { $_ } | Sort-Object -Unique)
+$hasComparison = ($sidesInRun.Count -gt 1)
+if ($hasComparison) {
+    $sheets += @{ Name = 'Comparison'; Header = $cmpHeader; Rows = $cmpRows; AutoFilter = $true }
+}
+$sheets += @{ Name = 'Verification'; Header = $verHeader; Rows = $verRows; AutoFilter = $true }
 $null = New-XlsxWorkbook -Path $xlsxPath -Sheets $sheets
 
 Write-Host "  workbook : $xlsxPath" -ForegroundColor Cyan
-Write-Host ("  sheets   : Summary, Results ({0}), Errors ({1}), Messages ({2}), Comparison ({3}), Verification ({4})" -f `
-    $resultRows.Count, $errRows.Count, $msgRows.Count, $cmpRows.Count, $verRows.Count) -ForegroundColor DarkGray
+$cmpNote = "Comparison ($($cmpRows.Count)), "
+if (-not $hasComparison) { $cmpNote = '' }
+Write-Host ("  sheets   : Summary, Results ({0}), Errors ({1}), Messages ({2}), {3}Verification ({4})" -f `
+    $resultRows.Count, $errRows.Count, $msgRows.Count, $cmpNote, $verRows.Count) -ForegroundColor DarkGray
+if (-not $hasComparison) {
+    Write-Host ("  note     : single queue side ($($sidesInRun -join ', ')) - no LA-vs-WM Comparison sheet") -ForegroundColor DarkGray
+}
 $passColour = 'Green'; if ($caseFail -gt 0) { $passColour = 'Red' }
 Write-Host ("  cases    : {0} passed, {1} failed, {2} not run" -f $casePass, $caseFail, $caseNotRun) -ForegroundColor $passColour
 Write-Host ''

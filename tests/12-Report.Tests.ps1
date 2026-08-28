@@ -181,9 +181,26 @@ It 'publishes a timestamped workbook and a per-case journal for run-A' {
     $texts = @(Get-SheetCellTexts -Path $books[0].FullName -EntryName 'xl/worksheets/sheet4.xml')
     foreach ($row in $m) { Assert-True ($texts -contains [string]$row.LegacyShipNum) "ship $($row.LegacyShipNum) on Messages sheet" }
     $wb = [string](Read-XlsxEntry -Path $books[0].FullName -EntryName 'xl/workbook.xml')
-    foreach ($n in @('Summary', 'Results', 'Errors', 'Messages', 'Comparison', 'Verification')) {
+    foreach ($n in @('Summary', 'Results', 'Errors', 'Messages', 'Verification')) {
         Assert-Match $wb ('name="{0}"' -f $n) "$n sheet present"
     }
+    # run-A is WM-only, so there is no LA side to compare against. The sheet
+    # is omitted rather than shipped as a page of blank LA columns, which
+    # would read as missing data instead of "not applicable".
+    Assert-True ($wb -notmatch 'name="Comparison"') 'no Comparison sheet for a single-sided run'
+}
+
+It 'a BOTH-sided run does get the LA-vs-WM Comparison sheet' {
+    $runB = Join-Path $script:OutRootA 'run-cmp'
+    New-Item -ItemType Directory -Force -Path $runB | Out-Null
+    Set-Content -Encoding ASCII -Path (Join-Path $runB 'manifest.csv') -Value @(
+        'RunId,Seq,ScenarioId,TestCaseId,Status,Name,Description,Queue,QueueLabel,MsgType,LegacyShipNum,File,AppliedFields,DelayAfterSeconds,ExpectedStatus,ActionSequence',
+        'run-cmp,1,S1,S1@TENDERED,TENDERED,n,d,PCS.LA.I2.PAYLOAD,LA,ADD,10000001,001.xml,,0,,ADD;MODIFY',
+        'run-cmp,2,S1,S1@TENDERED,TENDERED,n,d,PCS.WM.I2.PAYLOAD,WM,ADD,10000002,002.xml,,0,,ADD;MODIFY')
+    & $pub -ConfigPath $TestConfig -OutRoot $script:OutRootA -RunId 'run-cmp' -ReportDir $repDir 6>$null
+    $book = @(Get-ChildItem -Path $repDir -Filter 'report-run-cmp-*.xlsx')[0]
+    $wb = [string](Read-XlsxEntry -Path $book.FullName -EntryName 'xl/workbook.xml')
+    Assert-Match $wb 'name="Comparison"' 'two sides in the run means the comparison is meaningful again'
 }
 
 It '-FromJournal rebuilds the workbook without touching run artifacts' {
@@ -235,20 +252,20 @@ It 'Results rolls messages up per test case and Errors keeps fault text verbatim
     New-Item -ItemType Directory -Force -Path $script:RunF | Out-Null
     $utf8 = New-Object System.Text.UTF8Encoding($false)
     Set-Content -Encoding ASCII -Path (Join-Path $script:RunF 'manifest.csv') -Value @(
-        'RunId,Seq,ScenarioId,Name,Description,Queue,QueueLabel,MsgType,LegacyShipNum,File,AppliedFields,DelayAfterSeconds,ExpectedStatus,RequiredStatus,ActionSequence',
-        'run-F,1,S1,Good case,d,PCS.LA.I2.PAYLOAD,LA,ADD,10000001,001.xml,,0,,TENDERED,ADD;MODIFY',
-        'run-F,2,S1,Good case,d,PCS.LA.I2.PAYLOAD,LA,MODIFY,10000001,002.xml,,0,,TENDERED,ADD;MODIFY',
-        'run-F,3,S2,Bad case,d,PCS.WM.I2.PAYLOAD,WM,ADD,10000002,003.xml,,0,,,ADD;MODIFY',
-        'run-F,4,S2,Bad case,d,PCS.WM.I2.PAYLOAD,WM,MODIFY,10000002,004.xml,,0,,,ADD;MODIFY')
+        'RunId,Seq,ScenarioId,TestCaseId,Status,Name,Description,Queue,QueueLabel,MsgType,LegacyShipNum,File,AppliedFields,DelayAfterSeconds,ExpectedStatus,ActionSequence',
+        'run-F,1,S1,S1@TENDERED,TENDERED,Good case,d,PCS.WM.I2.PAYLOAD,WM,ADD,10000001,001.xml,,0,,ADD;MODIFY',
+        'run-F,2,S1,S1@TENDERED,TENDERED,Good case,d,PCS.WM.I2.PAYLOAD,WM,MODIFY,10000001,002.xml,,0,,ADD;MODIFY',
+        'run-F,3,S2,S2@OPEN,OPEN,Bad case,d,PCS.WM.I2.PAYLOAD,WM,ADD,10000002,003.xml,,0,,ADD;MODIFY',
+        'run-F,4,S2,S2@OPEN,OPEN,Bad case,d,PCS.WM.I2.PAYLOAD,WM,MODIFY,10000002,004.xml,,0,,ADD;MODIFY')
     $log = @('TimestampUtc,RunId,ScenarioId,MsgType,Queue,LegacyShipNum,Status,MqMessageId,Error',
-             '2026-08-28T10:00:00Z,run-F,S1,ADD,PCS.LA.I2.PAYLOAD,10000001,OK,aaa,',
-             '2026-08-28T10:00:05Z,run-F,S1,MODIFY,PCS.LA.I2.PAYLOAD,10000001,OK,bbb,',
+             '2026-08-28T10:00:00Z,run-F,S1,ADD,PCS.WM.I2.PAYLOAD,10000001,OK,aaa,',
+             '2026-08-28T10:00:05Z,run-F,S1,MODIFY,PCS.WM.I2.PAYLOAD,10000001,OK,bbb,',
              '2026-08-28T10:00:09Z,run-F,S2,ADD,PCS.WM.I2.PAYLOAD,10000002,OK,ccc,',
              ('2026-08-28T10:00:12Z,run-F,S2,MODIFY,PCS.WM.I2.PAYLOAD,10000002,FAILED,,"{0}"' -f $script:Fault.Replace('"', '""')))
     [System.IO.File]::WriteAllText((Join-Path $script:RunF 'runlog.csv'), (($log -join "`r`n") + "`r`n"), $utf8)
     Set-Content -Encoding ASCII -Path (Join-Path $script:RunF 'status-results.csv') -Value @(
-        'ScenarioId,QueueLabel,LegacyShipNum,SystemLoadId,RequiredStatus,StatusReached,Ok,ElapsedMs,Error',
-        'S1,LA,10000001,23354896,TENDERED,TENDERED,True,1200,')
+        'ScenarioId,TestCaseId,Status,QueueLabel,LegacyShipNum,SystemLoadId,RequiredStatus,StatusReached,Ok,ElapsedMs,Error',
+        'S1,S1@TENDERED,TENDERED,WM,10000001,23354896,TENDERED,TENDERED,True,1200,')
 
     & $pub -ConfigPath $TestConfig -OutRoot $script:OutRootA -RunId 'run-F' -ReportDir $repDir 6>$null
     $book = @(Get-ChildItem -Path $repDir -Filter 'report-run-F-*.xlsx')[0]
@@ -262,6 +279,9 @@ It 'Results rolls messages up per test case and Errors keeps fault text verbatim
     Assert-True ($rTexts -contains 'PASS') 'the clean case reads PASS'
     Assert-True ($rTexts -contains 'FAIL') 'the broken case reads FAIL'
     Assert-True ($rTexts -contains 'TENDERED') 'the status it reached is reported'
+    # A test case is scenario@status, so both halves must be on the row.
+    Assert-True ($rTexts -contains 'S1@TENDERED') 'the case id names scenario and status'
+    Assert-True ($rTexts -contains 'S2@OPEN') 'the other case too'
     $rRaw = [string](Read-XlsxEntry -Path $book.FullName -EntryName 'xl/worksheets/sheet2.xml')
     Assert-Match $rRaw 's="2"' 'a pass cell is green-styled'
     Assert-Match $rRaw 's="3"' 'a fail cell is red-styled'
@@ -279,6 +299,14 @@ It 'Results rolls messages up per test case and Errors keeps fault text verbatim
         Assert-True ($sTexts -contains $want) "Summary reports '$want'"
     }
     Assert-True ($sTexts -contains 'FAIL') 'a run with a failed case is not summarised as a pass'
+
+    # Per-status breakdown: a single total would hide WHICH status is failing,
+    # which is the first thing you want from a matrix run.
+    Assert-True ($sTexts -contains 'Per status') 'Summary carries a per-status breakdown'
+    Assert-True ($sTexts -contains 'TENDERED') 'TENDERED row present'
+    Assert-True ($sTexts -contains 'OPEN') 'OPEN row present'
+    Assert-True ($sTexts -contains '1 / 0 / 0') 'TENDERED passed one case'
+    Assert-True ($sTexts -contains '0 / 1 / 0') 'OPEN failed one case'
 }
 
 It 'the environment is read from the journal, so -FromJournal still reports it' {

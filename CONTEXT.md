@@ -322,7 +322,7 @@ at zero cost.
 | `name` | optional short human label, carried to the manifest's `Name` column |
 | `description` | free text |
 | `queue` | blank = config default, `LA`, `WM`, `BOTH`, or a full queue name |
-| `required_status` | blank or one of `PLANNED`, `OPEN`, `TENDERED`, `TENDER_ACCEPTED` - the operational status the shipment must reach between its ADD and its MODIFY (Phase 3). **Blank means no status push at all**, which is the shipped default: leaving it blank keeps a run byte-identical to the pre-status-API behaviour. `PLANNED` is where a shipment already sits after its ADD, so it too makes no API calls |
+| `applicable_statuses` | `;` list of settable statuses this scenario runs against. **Blank means all four** - see "The matrix" below. A scenario unique to one status lists only that one. Replaces the old single-valued `required_status`, which encoded the wrong model; an older CSV using `required_status` still loads, read as a one-element list |
 | `action_sequence` | blank derives the historical plan - `ADD;MODIFY`, plus `MODIFY2` when `modify2_fields` is populated. An explicit `;` list of `ADD`/`MODIFY`/`MODIFY2` overrides it, which is what lets an ADD-only or MODIFY-only case ship as a row rather than a code change. Setting `modify2_fields` while omitting `MODIFY2` fails the run rather than silently dropping the second MODIFY |
 | `fields` | `FIELD=VALUE;FIELD=VALUE` applied to ADD **and** MODIFY |
 | `add_fields` / `modify_fields` | per-message overrides, same syntax |
@@ -339,16 +339,50 @@ resolution fails the run. Field values are padded by the field map, so
 
 **Adding a scenario is a row in this file, never a code change.**
 
+### The matrix - a run is scenarios x statuses
+
+**EVERY scenario runs against EVERY settable operational status.** A full
+regression is the matrix, not a list: one scenario at one status is one test
+case, with **its own shipment id** and its own row in the Results sheet. Some
+scenarios are unique to a single status and only run there - that is what
+`applicable_statuses` narrows.
+
+A test case is identified as `scenario_id@STATUS`, e.g.
+`S03_ORIGIN_CHANGE@TENDERED`. Neither half identifies it alone. The existing
+`scenario_id` is reused rather than introducing a second numeric id, so there
+is one identifier per row and nothing to keep in sync.
+
+`Generate-Payloads -Statuses` narrows a run to named statuses (blank = all
+four); that is also how the UI's single-test mode pins one scenario at one
+status. The Summary sheet carries a **per-status pass/fail breakdown**,
+because a single total hides the thing you most want from a matrix run:
+*which status* is failing.
+
+With 8 scenarios x 4 statuses x 1 queue, a full run is 32 test cases and 68
+messages.
+
+### WM only - the LA side is not sent
+
+**Owner decision 2026-08-28: only `PCS.WM.I2.PAYLOAD`.** Every shipped
+scenario has `queue=WM`. `BOTH` is still fully supported in code and covered
+by its own test fixture, but nothing in the registry uses it.
+
+The consequence to be aware of: the LA-vs-WM comparison described further up
+as "the deliverable" **cannot happen from a WM-only run**. The report omits
+the `Comparison` sheet entirely when a run has only one queue side, rather
+than shipping a page of blank LA columns that would read as missing data. Put
+`BOTH` back in the queue column and the sheet returns on its own.
+
 ### out/&lt;RunId&gt;/manifest.csv (written by Generate-Payloads)
 
-`RunId, Seq, ScenarioId, Name, Description, Queue, QueueLabel, MsgType (ADD|MODIFY|MODIFY2),
-LegacyShipNum, File, AppliedFields, DelayAfterSeconds, ExpectedStatus, RequiredStatus,
-ActionSequence`
+`RunId, Seq, ScenarioId, TestCaseId, Status, Name, Description, Queue, QueueLabel,
+MsgType (ADD|MODIFY|MODIFY2), LegacyShipNum, File, AppliedFields, DelayAfterSeconds,
+ExpectedStatus, ActionSequence`
 
-(`Name` and `ExpectedStatus` added 2026-08-27, `RequiredStatus` and
-`ActionSequence` 2026-08-28; every consumer reads manifest columns by NAME via
-`Get-RowValue`, so manifests written before then still work - the new columns
-just read as blank.)
+(`Name` and `ExpectedStatus` added 2026-08-27; `ActionSequence` 2026-08-28;
+`TestCaseId` and `Status` replaced `RequiredStatus` when the matrix model
+landed. Every consumer reads manifest columns by NAME via `Get-RowValue`, so
+older manifests still work - the new columns just read as blank.)
 
 ### out/&lt;RunId&gt;/verify-payloads.csv (written by Test-Payload)
 
@@ -402,15 +436,17 @@ Sheets, in workbook order:
 1. `Summary` - run id, overall result, report/collection timestamps, the
    environment (queue manager, host(port), channel, queues, database target),
    then test-case and message counts with pass/fail/not-run tallies.
-2. `Results` - **one row per test case**, where a test case is a scenario on
-   one queue side. Test id, name, queue, result, shipment ids, actions sent,
-   required vs reached operational status, per-step ADD/MODIFY/MODIFY2
-   outcome, DB verification, first/last send timestamps, error.
+2. `Results` - **one row per test case**, where a test case is one scenario at
+   one status on one queue side (`S03_ORIGIN_CHANGE@TENDERED`). Case id,
+   scenario, status, name, queue, result, shipment ids, actions sent, status
+   reached, per-step ADD/MODIFY/MODIFY2 outcome, DB verification, first/last
+   send timestamps, error.
 3. `Errors` - failed items only, with the **full verbatim** text. Nothing in
    this pipeline shortens an error string.
 4. `Messages` - one row per message: manifest x Test-Payload proof x runlog.
-5. `Comparison` - LA vs WM ship + send status per scenario/message, the
-   deliverable view.
+5. `Comparison` - LA vs WM ship + send status. **Omitted when the run has
+   only one queue side**, which is every run against the current WM-only
+   registry.
 6. `Verification` - verify-*-results.
 
 Only manifest.csv is required; every other artifact degrades to blank
@@ -435,13 +471,60 @@ all, so the whole feature is inert until someone opts in.
 
 | Target | Calls |
 |---|---|
-| `PLANNED` | none at all |
+| `PLANNED` | none at all - but still VERIFIED at 305 |
 | `OPEN` | `ProcessLoadReturnToOpen` |
 | `TENDERED` | `processTender` |
 | `TENDER_ACCEPTED` | `processTender` **then** `processTenderAccept` |
 
 `TENDER_ACCEPTED` is never reachable in a single call - there is no direct
-`PLANNED` -> `TENDER_ACCEPTED` path.
+`PLANNED` -> `TENDER_ACCEPTED` path. `PLANNED` needing no call is *not* the
+same as assuming it worked: a shipment that is not at 305 after its ADD is
+exactly what a run should catch, so it is polled like any other.
+
+### `CUR_OPTLSTAT_ID` - the confirmed status map (2026-08-28)
+
+| Id | Code | Status | Settable |
+|---|---|---|---|
+| 300 | `LL OPEN` | `OPEN` | yes |
+| 305 | `LL PLANNED` | `PLANNED` | yes |
+| 310 | `LL TENDERED` | `TENDERED` | yes |
+| 315 | `LL TNDR REJ` | `TENDER_REJECTED` | no |
+| 320 | `LL TNDR ACPT` | `TENDER_ACCEPTED` | yes |
+| 325 | `LL LOADINGCN` | `CONFIRMING` | no |
+| 330 | `LL LOADED CN` | `PICKED_UP` | no |
+| 335 | `LL INTRANSIT` | `IN_TRANSIT` | no |
+| 340 | `LL STOPPED` | `STOPPED` | no |
+| 345 | `LL COMPLETED` | `COMPLETED` | no |
+| 350 | `LL CLOSED` | `CLOSED` | no |
+| 355 | `LL CANCELLED` | `CANCELLED` | no |
+| 360 | `LL DELETE` | `DELETED` | no |
+
+All thirteen live in `config.json statusApi.statusIdMap`, not just the four
+settable ones: the harness must be able to **decode any status a load turns
+up in**. A poll that lands on a non-settable status reports it BY NAME and
+fails the case - it never tries to correct it, and never waits out a timeout
+that says nothing. `315 TENDER_REJECTED` is called out specially because it
+is a plausible outcome of `processTender` and must read as a tender
+rejection rather than a generic timeout.
+
+`SystemPlanID` is the **constant 9999** for every load - not derived, not
+looked up. It lives in config as a named constant. The envelope builder
+refuses to fall back to the load id, because sending `SystemPlanID` =
+`SystemLoadID` is almost certainly what the earlier
+`ProcessLoadReturnToOpen` HTTP 500 (`Server.userException`) was.
+
+### No default carrier, ever
+
+We never assign carriers - the carrier is already on the load by the time it
+is tendered. `processTenderAccept` reads `CarrierCode` from the **load's own
+database row at call time** and **fails** if it cannot be resolved or is
+null. There is no fallback. The old `WENL` default came from a single
+observed Postman call and should never have been one: a hardcoded carrier
+risks either failing the accept or, far worse, succeeding **against the wrong
+carrier**. `WENL` is gone from config, from code and from tests as a default;
+it survives only as an example inside a fixture. `TenderAcceptedBy` is
+different - an audit string saying who accepted, not a business key - so it
+keeps a sensible default.
 
 All three operations POST to the same endpoint (`config.statusApi.baseUrl`,
 environment-specific, TS1 today) with `Authorization: Basic <token>`,
@@ -451,22 +534,31 @@ rather than `application/soap+xml`: that combination is what the server
 accepts. **Do not "correct" it.** `ProcessLoadReturnToOpen` has a leading
 capital P on both the element and the OperationName, unlike the other two.
 
-**Two things are NOT proven. Do not build on either without checking.**
+**What is still NOT proven. Do not build on either without checking.**
 
-1. **The `SystemLoadID` lookup cannot work through the current grant.** The
-   APIs key on `SystemLoadID`, not the 8-digit shipment number, so every
-   transition needs a DB lookup first - and the join runs through `SHPM_T` /
-   `LD_LEG_T` / `LD_LEG_DETL_T`, **none of which `PCS_RO` can see** (the same
-   finding recorded under "The real schema" above). So `Get-SystemLoadId`
-   throws immediately with that as the reason rather than emitting a query
-   that would die with ORA-00942 mid-run. Until an account with TMS
-   visibility runs `sql/explore-loadid.sql`, a load id must be supplied by
-   hand (`-SystemLoadId`, or `Send-Payloads -SystemLoadIdCsv`).
-2. **`PLANNED` -> `OPEN` is UNVERIFIED.** The only observed run returned HTTP
-   500 with a `soapenv:Fault` (`Server.userException`), with `SystemPlanID`
-   set equal to `SystemLoadID`. Whether `SystemPlanID` is a separate
-   identifier with its own column is open. `processTenderAccept` is confirmed
-   working (200 OK against TS1).
+1. **The readable OBJECT is still unknown, so the lookups cannot run.** The
+   COLUMN names are confirmed - `LD_LEG_ID` *is* `SystemLoadID`, and
+   `CUR_OPTLSTAT_ID` is the status - but on 2026-08-06 the `PCS_RO` grant
+   could see only the nine PCS *communication* tables, nothing named
+   `SHPM_T` or `LD_LEG%`. Three things follow from that and are all blocked
+   on the same grant:
+   - which table or view exposes `LD_LEG_ID` and `CUR_OPTLSTAT_ID`,
+   - the join from the 8-digit shipment number (`COMM_DTL.MSG_ID`, stored as
+     `'0'` + the 8 digits) to `LD_LEG_ID`,
+   - the exact carrier column on that same object.
+
+   So `Get-SystemLoadId` throws naming the missing grant rather than emitting
+   a query that would die with ORA-00942 mid-run, verification returns
+   `UNVERIFIED` rather than a silent pass, and the carrier lookup fails
+   rather than defaulting. `sql/explore-loadid.sql` holds the read-only
+   queries for whoever has TMS visibility. Until then a load id and a carrier
+   must be supplied by hand (`-SystemLoadId` / `-CarrierCode`, or
+   `Send-Payloads -SystemLoadIdCsv`).
+2. **`PLANNED` -> `OPEN` is still formally UNVERIFIED**, but probably fixed:
+   the one observed failure sent `SystemPlanID` equal to `SystemLoadID`
+   rather than the constant 9999. It stays marked unverified until a real
+   call succeeds. `processTenderAccept` is confirmed working (200 OK against
+   TS1).
 
 **Verification is a DB poll, never the HTTP response.** After each call the
 client polls for `CUR_OPTLSTAT_ID` until the expected status appears or the

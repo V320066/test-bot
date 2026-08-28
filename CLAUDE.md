@@ -28,6 +28,15 @@ Hard rules that are easy to trip over:
   `java/Build-Embed.ps1` with a JDK 8-11.
 - Never weaken `Test-Payload.ps1` or the guardrails listed in CONTEXT.md.
 - Adding a scenario must remain a `scenarios.csv` row - never a code change.
+- **A run is the MATRIX of scenarios x settable statuses.** One scenario at
+  one status is one test case (`S03_ORIGIN_CHANGE@TENDERED`) with its own
+  shipment id. `applicable_statuses` blank means all four.
+- **Never default a carrier code.** `processTenderAccept` reads it from the
+  load's own row and fails if it cannot - accepting against the wrong carrier
+  is worse than not accepting. `SystemPlanID` is the constant 9999 and must
+  never fall back to the load id.
+- The registry is **WM only** by owner decision; `BOTH` still works but is
+  unused, so the LA-vs-WM Comparison sheet is omitted from single-sided runs.
 - Run the tests after changes: `pwsh -NoProfile -File tests/Run-Tests.ps1`.
   On Windows 9 tests fail on `.sh` stubs; that is environmental, not a
   regression. Anything else failing is.

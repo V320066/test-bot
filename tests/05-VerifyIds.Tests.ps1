@@ -14,7 +14,10 @@ It 'offline mode emits chunked SQL and instructions instead of failing (no drive
     $cfgA   = Import-HarnessConfig -Path $TestConfig
     $prefix = Get-LegacyIdPrefix -Config $cfgA
     $width  = 8 + $prefix.Length
-    Assert-Equal 18 ([regex]::Matches($sql, "'\d{$width}'")).Count 'all 18 run ids in the IN list'
+    # Derived from the run, not hard-coded - the id count moves whenever the
+    # scenario x status matrix does.
+    $runIds = @(Get-RunManifest $script:RunA | ForEach-Object { $_.LegacyShipNum } | Sort-Object -Unique)
+    Assert-Equal $runIds.Count ([regex]::Matches($sql, "'\d{$width}'")).Count 'every run id in the IN list'
     Assert-Match $sql ("SELECT $($cfgA.database.legacyIdColumn) FROM $($cfgA.database.shipmentTable)")
 }
 
@@ -25,8 +28,11 @@ It 'PostRun with a read-back CSV passes when every ADDed id is present' {
     Set-Content -Path $csv -Value (@('MSG_ID') + $addIds) -Encoding UTF8
     & $vi -Mode PostRun -ConfigPath $TestConfig -RunDir $script:RunA -ResultsCsv $csv 6>$null
     $res = @(Import-Csv -Path (Join-Path $script:RunA 'verify-postrun-results.csv'))
-    Assert-Equal 18 $res.Count 'all ids evaluated'
-    Assert-Equal 2 (@($res | Where-Object { $_.Role -eq 'MODIFY_ONLY' })).Count 'never-added ids reported separately'
+    $allIds = @($m | ForEach-Object { $_.LegacyShipNum } | Sort-Object -Unique)
+    Assert-Equal $allIds.Count $res.Count 'all ids evaluated'
+    # S07_NEVER_ADDED contributes one modify-only id per test case it runs in.
+    $s07 = @($m | Where-Object { $_.ScenarioId -eq 'S07_NEVER_ADDED' -and $_.MsgType -eq 'ADD' }).Count
+    Assert-Equal $s07 (@($res | Where-Object { $_.Role -eq 'MODIFY_ONLY' })).Count 'never-added ids reported separately'
 }
 
 It 'PostRun fails when an ADDed id is missing from the read-back' {
