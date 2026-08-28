@@ -95,6 +95,58 @@ objects are visible in total, the rest being system views.
 account.** `sql/explore-loadid.sql` and `tools/Probe-Schema.ps1` are both
 ready to run the moment a suitable account exists.
 
+### SETTLED 2026-08-28: ORAT is the wrong database. Full stop.
+
+The owner ran the diagnostics by hand. Connection identity came back:
+
+```
+CONNECTED_AS  DB_NAME  SERVICE_NAME  SERVER_HOST  IS_DBA
+PCS_RO        ORAT     SYS$USERS     azrts212     FALSE
+```
+
+So every query so far - mine and theirs - has run as `PCS_RO` against ORAT,
+the PCS integration database. The empty Q1 reproduces what I had already
+proven rather than adding anything. (`ISDBA=FALSE` also means
+`DBA_TAB_COLUMNS` was never an option.)
+
+The load-shaped object search returned **36 rows, every one of them Oracle's
+own internals**: `OLAPSYS.ALL$AW_LOAD_*` analytic-workspace views,
+`SYS.LOADER_*` SQL*Loader dictionary views, and `PUBLIC./<hash>_XLOAD`
+synonyms for internal Java classes. Not a single application object.
+
+Together with the probe results above - `LD%`, `SHPM%`, `%SHIPMENT%`,
+`%TENDER%` all zero, `PCS_RO` owning exactly 9 objects, exactly one
+non-internal owner in the database - this is conclusive. **ORAT does not
+contain the TMS load tables, and no grant on it will ever produce them.**
+
+### What is actually needed now (two separate things)
+
+1. **Connection details for the TMS database** - host, port, service name and
+   a read-only account for the Oracle instance behind
+   `abus-tms-mulews-ts1.jdadelivers.com` (Blue Yonder / JDA TMS, TS1). That
+   is a different system from PCS. Without it there is no load-id lookup, no
+   carrier lookup and **no status verification of any kind** - every status
+   push will report UNVERIFIED even when the API call succeeds.
+2. **The status API Basic auth token.** `Test-StatusApiTokenAvailable`
+   returns false - no `TMS_STATUS_API` credential and no
+   `TMS_STATUS_API_TOKEN`. Needed before any real TS1 call at all.
+
+### A possible way round the database - worth asking about
+
+The endpoint is an **Apache Axis** service (a plain GET returns the standard
+"Hi there, this is an AXIS service!" page, HTTP 200, no auth). If
+`TransportationManager2` exposes a query/get operation - something that
+returns a load given a shipment reference - then `SystemLoadID`, the current
+status and the carrier could all come from the API itself and the TMS
+database would not be needed at all.
+
+I could not enumerate its operations: `?wsdl` times out even at 240s (Axis
+generates WSDL dynamically and this is a large service). Someone with the
+TMS WSDL, its documentation, or the Postman collection that produced the
+original `processTenderAccept` call would know in minutes whether such an
+operation exists. **This is the cheapest thing left to check** - it could
+unblock everything without any database access.
+
 ### ...and it is probably not a grant. It is probably the WRONG DATABASE.
 
 The owner ran Q1 by hand on 2026-08-28 and it also came back **empty**.
