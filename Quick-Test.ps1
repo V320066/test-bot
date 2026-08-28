@@ -142,7 +142,14 @@ param(
     [string] $DbPassword,            # skip the prompt (automation)
 
     [string] $ConfigPath = (Join-Path $PSScriptRoot 'config.json'),
-    [string] $OutDir     = (Join-Path $PSScriptRoot 'out/quick')
+    [string] $OutDir     = (Join-Path $PSScriptRoot 'out/quick'),
+
+    # Where the shared id watermark lives. Defaults to the real state/ folder,
+    # which is the point - Quick-Test and Generate-Payloads must draw from the
+    # SAME watermark so they can never hand out the same shipment id. Override
+    # it only to sandbox a run (the test suite does, so a suite run no longer
+    # burns real ids off the live watermark).
+    [string] $StateDir   = (Join-Path $PSScriptRoot 'state')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -480,8 +487,8 @@ function Get-AutoId {
     # pre-build-4 state/quick-next-id.txt is absorbed (higher value wins) and
     # retired. The watermark is advanced BEFORE the id is used - ids are
     # burned at allocation, never recycled.
-    $statePath  = Join-Path $PSScriptRoot 'state/next_id.txt'
-    $legacyPath = Join-Path $PSScriptRoot 'state/quick-next-id.txt'
+    $statePath  = Join-Path $StateDir 'next_id.txt'
+    $legacyPath = Join-Path $StateDir 'quick-next-id.txt'
     New-Item -ItemType Directory -Force -Path (Split-Path $statePath) | Out-Null
     $n = [int]$cfg.idAllocation.start
     if (Test-Path $statePath) {

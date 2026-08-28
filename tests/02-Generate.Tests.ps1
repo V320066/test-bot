@@ -114,7 +114,7 @@ It 'an unresolved token fails the run (guardrail 3)' {
 
 It 'a too-long value throws rather than truncating (guardrail 2)' {
     $csv = New-ScenarioCsv 'long.csv' @('L1,a,LA,DESTINATION=123456,,,,,,')
-    Assert-Throws { & $gen -ConfigPath $TestConfig -ScenarioCsv $csv -OutRoot $script:OutRootA -StateDir $script:StateA -RunId 'run-long' 6>$null } 'chars but field'
+    Assert-Throws { & $gen -ConfigPath $TestConfig -ScenarioCsv $csv -OutRoot $script:OutRootA -StateDir $script:StateA -RunId 'run-long' 6>$null } 'but the field is only 5 wide'
 }
 
 It 'a past date fails the run unless allow_invalid_dates=Y' {

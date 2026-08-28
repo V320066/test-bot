@@ -10,6 +10,12 @@
                         reported separately - them showing up would mean the
                         integration created a shipment from a bare MODIFY
 
+    A scenario may override the PostRun expectation with expected_status
+    (scenarios.csv -> manifest ExpectedStatus): PRESENT / ABSENT. ABSENT on an
+    ADDed id enforces absence; either value on a modify-only id turns its
+    informational check into an enforced one. Blank keeps the defaults above.
+    PreFlight ignores it - before a send every id must be absent regardless.
+
     Three ways to reach Oracle, in order of preference:
       1. JDBC - database.oracleJdbcJar + DbCheck.class wired up. Password is
          prompted (or -DbPassword) and travels via stdin.
@@ -48,6 +54,7 @@ $cfg = Import-HarnessConfig -Path $ConfigPath
 # ---------------------------------------------------------------- collect ids
 $addIds = @()          # sent as an ADD (with or without a later MODIFY)
 $modifyOnlyIds = @()   # only ever on a MODIFY - the never-added scenario
+$expStatusById = @{}   # id -> PRESENT/ABSENT where a scenario declared one
 $dir = ''
 
 if ($Ids.Count -gt 0) {
@@ -65,6 +72,14 @@ if ($Ids.Count -gt 0) {
         $id = [string]$row.LegacyShipNum
         $allSet[$id] = $true
         if ([string]$row.MsgType -eq 'ADD') { $addSet[$id] = $true }
+        # Get-RowValue: manifests written before the ExpectedStatus column read as ''.
+        $es = (Get-RowValue $row 'ExpectedStatus').Trim().ToUpper()
+        if ($es) {
+            if ($expStatusById.ContainsKey($id) -and $expStatusById[$id] -ne $es) {
+                throw "manifest gives conflicting ExpectedStatus values ('$($expStatusById[$id])' vs '$es') for id $id"
+            }
+            $expStatusById[$id] = $es
+        }
     }
     $addIds        = @($allSet.Keys | Where-Object { $addSet.ContainsKey($_) })
     $modifyOnlyIds = @($allSet.Keys | Where-Object { -not $addSet.ContainsKey($_) })
@@ -119,7 +134,11 @@ foreach ($id in $addIds) {
     $ok = $true
     $expected = ''
     if ($Mode -eq 'PreFlight') { $expected = 'absent';  $ok = -not $isFound }
-    else                       { $expected = 'present'; $ok = $isFound }
+    else {
+        $expected = 'present'
+        if ($expStatusById.ContainsKey($id) -and $expStatusById[$id] -eq 'ABSENT') { $expected = 'absent' }
+        if ($expected -eq 'present') { $ok = $isFound } else { $ok = -not $isFound }
+    }
     $state = 'MISSING'
     if ($isFound) { $state = 'FOUND' }
     $results += [pscustomobject]@{ Id = $id; Role = 'ADD'; State = $state; Expected = $expected; Ok = $ok }
@@ -141,6 +160,17 @@ foreach ($id in $modifyOnlyIds) {
         $colour = 'Green'
         if (-not $ok) { $colour = 'Red' }
         Write-Host ("  {0}  {1,-7} (modify-only, expected absent)" -f $id, $state) -ForegroundColor $colour
+    } elseif ($expStatusById.ContainsKey($id)) {
+        # The scenario declared expected_status, so the check is enforced.
+        $expected = 'absent'
+        if ($expStatusById[$id] -eq 'PRESENT') { $expected = 'present' }
+        $ok = $false
+        if ($expected -eq 'present') { $ok = $isFound } else { $ok = -not $isFound }
+        $results += [pscustomobject]@{ Id = $id; Role = 'MODIFY_ONLY'; State = $state; Expected = $expected; Ok = $ok }
+        if (-not $ok) { $failures += "$id (modify-only) expected $expected but is $($state.ToLower())" }
+        $colour = 'Green'
+        if (-not $ok) { $colour = 'Red' }
+        Write-Host ("  {0}  {1,-7} (modify-only, expected {2})" -f $id, $state, $expected) -ForegroundColor $colour
     } else {
         # After the run this is informational: FOUND would mean the integration
         # created a shipment from a bare MODIFY - worth knowing either way.

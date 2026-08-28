@@ -72,3 +72,43 @@ It 'JDBC PreFlight passes for virgin ids' {
 It 'rejects a malformed id early' {
     Assert-Throws { & $vi -Mode PreFlight -ConfigPath $TestConfig -Ids 'abc' 6>$null } 'not an 8-digit'
 }
+
+# ---- expected_status (manifest ExpectedStatus column, added 2026-08-27) ----
+# Blank keeps the old defaults - the run-A tests above already prove that.
+$script:RunES = Join-Path $script:OutRootA 'run-ES'
+$esHdr = 'RunId,Seq,ScenarioId,Name,Description,Queue,QueueLabel,MsgType,LegacyShipNum,File,AppliedFields,DelayAfterSeconds,ExpectedStatus'
+
+It 'PostRun honours ExpectedStatus=ABSENT, including enforcing modify-only ids' {
+    New-Item -ItemType Directory -Force -Path $script:RunES | Out-Null
+    Set-Content -Path (Join-Path $script:RunES 'manifest.csv') -Encoding UTF8 -Value @(
+        $esHdr
+        'run-ES,1,E1,,a,PCS.LA.I2.PAYLOAD,LA,ADD,11000001,f1.xml,,0,ABSENT'
+        'run-ES,2,E1,,a,PCS.LA.I2.PAYLOAD,LA,MODIFY,11000001,f2.xml,,0,ABSENT'
+        'run-ES,3,E2,,b,PCS.LA.I2.PAYLOAD,LA,MODIFY,11000002,f3.xml,,0,ABSENT'
+    )
+    $csv = Join-Path $TestTmp 'es-none.csv'
+    Set-Content -Path $csv -Value @('MSG_ID') -Encoding UTF8
+    & $vi -Mode PostRun -ConfigPath $TestConfig -RunDir $script:RunES -ResultsCsv $csv 6>$null
+    $res = @(Import-Csv -Path (Join-Path $script:RunES 'verify-postrun-results.csv'))
+    Assert-Equal 'absent' (@($res | Where-Object { $_.Id -eq '11000001' })[0].Expected) 'ADDed id expectation flipped'
+    Assert-Equal 'absent' (@($res | Where-Object { $_.Id -eq '11000002' })[0].Expected) 'modify-only enforced, not informational'
+}
+
+It 'PostRun fails when an ExpectedStatus=ABSENT id turns up in the read-back' {
+    $csv = Join-Path $TestTmp 'es-found.csv'
+    Set-Content -Path $csv -Value @('MSG_ID', '11000002') -Encoding UTF8
+    Assert-Throws { & $vi -Mode PostRun -ConfigPath $TestConfig -RunDir $script:RunES -ResultsCsv $csv 6>$null } 'expected absent'
+}
+
+It 'conflicting ExpectedStatus values for one id throw' {
+    $dirC = Join-Path $script:OutRootA 'run-ESC'
+    New-Item -ItemType Directory -Force -Path $dirC | Out-Null
+    Set-Content -Path (Join-Path $dirC 'manifest.csv') -Encoding UTF8 -Value @(
+        $esHdr
+        'run-ESC,1,E3,,a,PCS.LA.I2.PAYLOAD,LA,ADD,11000003,f1.xml,,0,PRESENT'
+        'run-ESC,2,E3,,a,PCS.LA.I2.PAYLOAD,LA,MODIFY,11000003,f2.xml,,0,ABSENT'
+    )
+    $csv = Join-Path $TestTmp 'es-conflict.csv'
+    Set-Content -Path $csv -Value @('MSG_ID') -Encoding UTF8
+    Assert-Throws { & $vi -Mode PostRun -ConfigPath $TestConfig -RunDir $dirC -ResultsCsv $csv 6>$null } 'conflicting ExpectedStatus'
+}

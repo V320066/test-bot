@@ -60,32 +60,31 @@ Write-Host "  scenarios: $ScenarioCsv" -ForegroundColor DarkGray
 Write-Host "  baseline : $($baselines.Modify.Length) chars (MODIFY)$(if ($baselines.Add.Length -ne $baselines.Modify.Length -or -not [object]::ReferenceEquals($baselines.Add,$baselines.Modify)) { ', separate ADD baseline' })" -ForegroundColor DarkGray
 
 # ---------------------------------------------------------------- scenarios
-if (-not (Test-Path $ScenarioCsv)) { throw "scenario file not found: $ScenarioCsv" }
-$scenarios = @(Import-Csv -Path $ScenarioCsv | Where-Object { -not [string]::IsNullOrWhiteSpace((Get-RowValue $_ 'scenario_id')) })
-if ($scenarios.Count -eq 0) { throw "no scenarios in $ScenarioCsv" }
-
-# Guardrail 5: duplicate scenario_id fails the run.
-$seen = @{}
-foreach ($s in $scenarios) {
-    $sid = (Get-RowValue $s 'scenario_id').Trim()
-    if ($seen.ContainsKey($sid)) { throw "duplicate scenario_id '$sid' in $ScenarioCsv" }
-    $seen[$sid] = $true
+# The loader validates EVERY row - duplicate ids, unknown field names,
+# over-wide values, enabled, queue, required_status, action_sequence,
+# modify_ship_id, delay_seconds, expected_status - and names the CSV row it
+# failed on. It runs BEFORE id allocation on purpose: ids are burned at
+# allocation time and never recycled, so a bad file must fail at zero cost.
+$allScenarios = @(Import-HarnessScenarios -Path $ScenarioCsv -FieldMap $fieldMap -Config $cfg -IncludeDisabled)
+$scenarios    = @($allScenarios | Where-Object { $_.Enabled })
+$disabled     = @($allScenarios | Where-Object { -not $_.Enabled })
+if ($disabled.Count -gt 0) {
+    Write-Host "  disabled : $($disabled.Count) scenario(s) skipped ($(@($disabled | ForEach-Object { $_.ScenarioId }) -join ', '))" -ForegroundColor DarkGray
 }
+if ($scenarios.Count -eq 0) { throw "no enabled scenarios in $ScenarioCsv" }
 
 # ---------------------------------------------------------------- id demand
 # One id per scenario per side; a NEW modify_ship_id consumes one more per side.
 $plan = @()
 foreach ($s in $scenarios) {
-    $sid     = (Get-RowValue $s 'scenario_id').Trim()
-    $targets = @(Get-QueueTargets -Config $cfg -QueueColumn (Get-RowValue $s 'queue'))
-    foreach ($q in $targets) {
-        $plan += [pscustomobject]@{ Scenario = $s; ScenarioId = $sid; Queue = $q }
+    foreach ($q in @(Get-QueueTargets -Config $cfg -QueueColumn $s.Queue)) {
+        $plan += [pscustomobject]@{ Scenario = $s; ScenarioId = $s.ScenarioId; Queue = $q }
     }
 }
 $idsNeeded = 0
 foreach ($p in $plan) {
     $idsNeeded++
-    if ((Get-RowValue $p.Scenario 'modify_ship_id').Trim() -ceq 'NEW') { $idsNeeded++ }
+    if ($p.Scenario.ModifyShipId -ceq 'NEW') { $idsNeeded++ }
 }
 $idQueue = New-Object System.Collections.Queue
 foreach ($id in @(Reserve-ShipmentIds -Config $cfg -StateDir $StateDir -Count $idsNeeded)) { $idQueue.Enqueue($id) }
@@ -153,36 +152,36 @@ for ($pi = 0; $pi -lt $plan.Count; $pi++) {
     $queueLabel = Get-QueueLabel -Config $cfg -QueueName $p.Queue
 
     $shipId = [string]$idQueue.Dequeue()
-    $modifyShipCol = (Get-RowValue $s 'modify_ship_id').Trim()
     $modShipId = $shipId
-    if ($modifyShipCol -ceq 'NEW') { $modShipId = [string]$idQueue.Dequeue() }
-    elseif ($modifyShipCol -match '^\d{8}$') { $modShipId = $modifyShipCol }
-    elseif ($modifyShipCol -ne '') { throw "scenario ${sid}: modify_ship_id must be blank, NEW, or 8 digits - got '$modifyShipCol'" }
+    if ($s.ModifyShipId -ceq 'NEW') { $modShipId = [string]$idQueue.Dequeue() }
+    elseif ($s.ModifyShipId -ne '') { $modShipId = $s.ModifyShipId }
 
     $gap = $defaultGap
-    $gapCol = (Get-RowValue $s 'delay_seconds').Trim()
-    if ($gapCol -match '^\d+$') { $gap = [int]$gapCol }
-    elseif ($gapCol -ne '') { throw "scenario ${sid}: delay_seconds must be a whole number - got '$gapCol'" }
+    if ($s.DelaySeconds -ne '') { $gap = [int]$s.DelaySeconds }
 
-    $allowInvalid = ((Get-RowValue $s 'allow_invalid_dates').Trim().ToUpper() -eq 'Y')
+    $allowInvalid = $s.AllowInvalidDates
+    $scenarioName = $s.Name
+    $expStatus    = $s.ExpectedStatus
+    $reqStatus    = $s.RequiredStatus
 
-    $sharedPairs  = @(ConvertFrom-FieldSpec -Text (Get-RowValue $s 'fields'))
-    $addPairs     = @(ConvertFrom-FieldSpec -Text (Get-RowValue $s 'add_fields'))
-    $modPairs     = @(ConvertFrom-FieldSpec -Text (Get-RowValue $s 'modify_fields'))
-    $mod2Spec     = Get-RowValue $s 'modify2_fields'
-    $mod2Pairs    = @(ConvertFrom-FieldSpec -Text $mod2Spec)
+    $sharedPairs  = @(ConvertFrom-FieldSpec -Text (Get-RowValue $s.Row0 'fields'))
+    $addPairs     = @(ConvertFrom-FieldSpec -Text (Get-RowValue $s.Row0 'add_fields'))
+    $modPairs     = @(ConvertFrom-FieldSpec -Text (Get-RowValue $s.Row0 'modify_fields'))
+    $mod2Pairs    = @(ConvertFrom-FieldSpec -Text (Get-RowValue $s.Row0 'modify2_fields'))
 
-    # Message plan for this scenario-side: ADD, MODIFY, optional MODIFY2.
-    $messages = @(
-        [pscustomobject]@{ MsgType='ADD';    ShipId=$shipId;    Action=[string]$cfg.envelope.actionAdd;    Baseline=$baselines.Add;
-                           Pairs=@($defaultsBoth + $defaultsAdd    + $sharedPairs + $addPairs) }
-        [pscustomobject]@{ MsgType='MODIFY'; ShipId=$modShipId; Action=[string]$cfg.envelope.actionModify; Baseline=$baselines.Modify;
-                           Pairs=@($defaultsBoth + $defaultsModify + $sharedPairs + $modPairs) }
-    )
-    if (-not [string]::IsNullOrWhiteSpace($mod2Spec)) {
-        $messages += [pscustomobject]@{ MsgType='MODIFY2'; ShipId=$modShipId; Action=[string]$cfg.envelope.actionModify; Baseline=$baselines.Modify;
-                                        Pairs=@($defaultsBoth + $defaultsModify + $sharedPairs + $modPairs + $mod2Pairs) }
+    # Message plan for this scenario-side, in the order action_sequence asks
+    # for. MODIFY2 stacks on top of MODIFY's edits - it is the second MODIFY
+    # of the two-in-a-row shape, not an independent message.
+    $byType = @{
+        ADD     = [pscustomobject]@{ MsgType='ADD';     ShipId=$shipId;    Action=[string]$cfg.envelope.actionAdd;    Baseline=$baselines.Add;
+                                     Pairs=@($defaultsBoth + $defaultsAdd    + $sharedPairs + $addPairs) }
+        MODIFY  = [pscustomobject]@{ MsgType='MODIFY';  ShipId=$modShipId; Action=[string]$cfg.envelope.actionModify; Baseline=$baselines.Modify;
+                                     Pairs=@($defaultsBoth + $defaultsModify + $sharedPairs + $modPairs) }
+        MODIFY2 = [pscustomobject]@{ MsgType='MODIFY2'; ShipId=$modShipId; Action=[string]$cfg.envelope.actionModify; Baseline=$baselines.Modify;
+                                     Pairs=@($defaultsBoth + $defaultsModify + $sharedPairs + $modPairs + $mod2Pairs) }
     }
+    $messages = @()
+    foreach ($mt in $s.ActionSequence) { $messages += $byType[$mt] }
 
     Write-Host ("[{0}/{1}] {2} -> {3}  ship {4}{5}" -f ($pi + 1), $plan.Count, $sid, $queueLabel, $shipId,
         $(if ($modShipId -ne $shipId) { " (MODIFY uses $modShipId)" } else { '' })) -ForegroundColor White
@@ -211,7 +210,8 @@ for ($pi = 0; $pi -lt $plan.Count; $pi++) {
             RunId             = $RunId
             Seq               = $seq
             ScenarioId        = $sid
-            Description       = (Get-RowValue $s 'description')
+            Name              = $scenarioName
+            Description       = $s.Description
             Queue             = $p.Queue
             QueueLabel        = $queueLabel
             MsgType           = $msg.MsgType
@@ -219,6 +219,9 @@ for ($pi = 0; $pi -lt $plan.Count; $pi++) {
             File              = $file
             AppliedFields     = $built.AppliedFields
             DelayAfterSeconds = $delayAfter
+            ExpectedStatus    = $expStatus
+            RequiredStatus    = $reqStatus
+            ActionSequence    = ($s.ActionSequence -join ';')
         }
         Write-Host ("        {0,-7} {1}" -f $msg.MsgType, $file) -ForegroundColor DarkGray
     }

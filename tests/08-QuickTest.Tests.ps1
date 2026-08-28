@@ -5,10 +5,17 @@ $qt = Join-Path $RepoRoot 'Quick-Test.ps1'
 $fm = Import-HarnessFieldMap -Path (Join-Path $RepoRoot 'fieldmap.csv')
 $baseline = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'templates/record-baseline.txt'))
 
+# Every Quick-Test run in this file allocates from a SANDBOX watermark, never
+# the repo's real state/next_id.txt. Before -StateDir existed the suite burned
+# ids off the live watermark on every run and pushed it thousands of ids up the
+# band, and the absorb test below then failed on the second run of the day.
+$script:QuickState = Join-Path $TestTmp 'quick-state'
+New-Item -ItemType Directory -Force -Path $script:QuickState | Out-Null
+
 function Invoke-Quick {
     param([string]$OutName, [hashtable]$Params = @{})
     $outDir = Join-Path $TestTmp "quick-$OutName"
-    & $qt -NoSend -NoCheck -ConfigPath $TestConfig -OutDir $outDir @Params 6>$null
+    & $qt -NoSend -NoCheck -ConfigPath $TestConfig -OutDir $outDir -StateDir $script:QuickState @Params 6>$null
     $stamp = @(Get-ChildItem -Path $outDir -Directory | Sort-Object Name)
     return $stamp[$stamp.Count - 1].FullName
 }
@@ -114,22 +121,33 @@ It '-BothQueues generates a separate shipment per side' {
 }
 
 It 'auto ids come from the shared batch watermark, burned before use' {
-    $wmPath = Join-Path $RepoRoot 'state/next_id.txt'
+    $wmPath = Join-Path $script:QuickState 'next_id.txt'
     $dir1 = Invoke-Quick 'wm1'
     Assert-True (Test-Path $wmPath) 'shared watermark exists'
     $after1 = [int]((Get-Content $wmPath -Raw).Trim())
     $dir2 = Invoke-Quick 'wm2'
     $after2 = [int]((Get-Content $wmPath -Raw).Trim())
     Assert-Equal ($after1 + 1) $after2 'one id burned per shipment'
-    Assert-True (-not (Test-Path (Join-Path $RepoRoot 'state/quick-next-id.txt'))) 'legacy watermark retired'
+    Assert-True (-not (Test-Path (Join-Path $script:QuickState 'quick-next-id.txt'))) 'legacy watermark retired'
     $id1 = @(Get-ChildItem $dir1 -Filter '*_ADD.xml')[0].Name -replace '_ADD\.xml$', ''
     $id2 = @(Get-ChildItem $dir2 -Filter '*_ADD.xml')[0].Name -replace '_ADD\.xml$', ''
     Assert-True ($id1 -ne $id2) 'no id reuse between runs'
 }
 
+It 'Quick-Test and the batch harness share one watermark, so ids never collide' {
+    # The whole reason -StateDir defaults to the real state/ folder: point both
+    # tools at the same dir and the second one must not re-hand the first's id.
+    $shared = Join-Path $TestTmp 'shared-state'
+    New-Item -ItemType Directory -Force -Path $shared | Out-Null
+    $dir = & $qt -NoSend -NoCheck -ConfigPath $TestConfig -OutDir (Join-Path $TestTmp 'quick-shared') -StateDir $shared 6>$null
+    $quickId = @(Get-ChildItem (@(Get-ChildItem -Path (Join-Path $TestTmp 'quick-shared') -Directory | Sort-Object Name))[-1].FullName -Filter '*_ADD.xml')[0].Name -replace '_ADD\.xml$', ''
+    $batchIds = @(Reserve-ShipmentIds -Config (Import-HarnessConfig -Path $TestConfig) -StateDir $shared -Count 3)
+    Assert-True ($batchIds -notcontains $quickId) "batch re-handed Quick-Test's id $quickId"
+}
+
 It 'a legacy quick-next-id.txt ahead of the shared watermark is absorbed (higher wins)' {
-    $wmPath = Join-Path $RepoRoot 'state/next_id.txt'
-    $legacy = Join-Path $RepoRoot 'state/quick-next-id.txt'
+    $wmPath = Join-Path $script:QuickState 'next_id.txt'
+    $legacy = Join-Path $script:QuickState 'quick-next-id.txt'
     Set-Content -Path $legacy -Value '95000123' -Encoding ASCII
     $dir = Invoke-Quick 'wm3'
     $id = @(Get-ChildItem $dir -Filter '*_ADD.xml')[0].Name -replace '_ADD\.xml$', ''

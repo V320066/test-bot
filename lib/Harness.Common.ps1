@@ -237,6 +237,189 @@ function ConvertFrom-FieldSpec {
     return $pairs
 }
 
+# ---------------------------------------------------------------- scenarios
+# The four operational statuses a scenario may require. Order is the transition
+# map's, not alphabetical: PLANNED is where a shipment lands after its ADD.
+$script:HarnessOperationalStatuses = @('PLANNED', 'OPEN', 'TENDERED', 'TENDER_ACCEPTED')
+$script:HarnessMsgTypes            = @('ADD', 'MODIFY', 'MODIFY2')
+
+function Get-HarnessOperationalStatuses { return @($script:HarnessOperationalStatuses) }
+function Get-HarnessMsgTypes            { return @($script:HarnessMsgTypes) }
+
+function ConvertTo-HarnessBool {
+    # A yes/no CSV cell. Blank takes $Default so an omitted column keeps the
+    # old behaviour of every file written before the column existed.
+    param([AllowEmptyString()][string]$Text, [bool]$Default = $true)
+    $t = ([string]$Text).Trim()
+    if ($t -eq '') { return $Default }
+    switch ($t.ToUpper()) {
+        'Y'     { return $true }
+        'YES'   { return $true }
+        'TRUE'  { return $true }
+        '1'     { return $true }
+        'N'     { return $false }
+        'NO'    { return $false }
+        'FALSE' { return $false }
+        '0'     { return $false }
+    }
+    throw "expected a yes/no value (Y/N), got '$Text'"
+}
+
+function Import-HarnessScenarios {
+    <#
+        The scenario registry loader. Reads scenarios.csv and validates EVERY
+        row before returning any of them, so a bad file fails while zero
+        shipment ids have been burned (ids are consumed at allocation time and
+        never recycled). Every message names the CSV row it came from.
+
+        Validated here: duplicate ids, enabled, queue, required_status,
+        action_sequence, modify_ship_id, delay_seconds, allow_invalid_dates,
+        expected_status, and - when a -FieldMap is supplied - every field name
+        in every mutation column plus the width of its resolved value.
+
+        Mutation values are stored UNPADDED in the CSV on purpose: Excel and
+        Import-Csv both eat trailing whitespace, so a padded value would be
+        silently corrupted on the way in. The field map pads at build time.
+
+        Returns one PSCustomObject per row in file order, disabled rows
+        dropped unless -IncludeDisabled. `Row` carries the CSV row number so
+        callers can point a user at the line.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string] $Path,
+        [hashtable] $FieldMap,
+        $Config,
+        [switch] $IncludeDisabled
+    )
+    if (-not (Test-Path $Path)) { throw "scenario file not found: $Path" }
+
+    $statuses  = Get-HarnessOperationalStatuses
+    $msgTypes  = Get-HarnessMsgTypes
+    $specCols  = @('fields', 'add_fields', 'modify_fields', 'modify2_fields')
+    $out       = @()
+    $seen      = @{}
+    $rowNum    = 0
+
+    foreach ($r in @(Import-Csv -Path $Path)) {
+        $rowNum++
+        $sid = (Get-RowValue $r 'scenario_id').Trim()
+        # Row N of the data is line N+1 of the file - the header is line 1.
+        $at = "scenarios.csv row $rowNum (line $($rowNum + 1))"
+        # Excel leaves trailing all-blank rows behind; they are not an error.
+        if ($sid -eq '') { continue }
+        if ($seen.ContainsKey($sid)) { throw "$at : duplicate scenario_id '$sid' (first seen at row $($seen[$sid]))" }
+        $seen[$sid] = $rowNum
+        $at = "$at scenario '$sid'"
+
+        try { $enabled = ConvertTo-HarnessBool -Text (Get-RowValue $r 'enabled') -Default $true }
+        catch { throw "$at : enabled - $($_.Exception.Message)" }
+        try { $allowInvalidDates = ConvertTo-HarnessBool -Text (Get-RowValue $r 'allow_invalid_dates') -Default $false }
+        catch { throw "$at : allow_invalid_dates - $($_.Exception.Message)" }
+
+        # queue: blank falls back to the config default; anything else must
+        # resolve to real queue names now rather than mid-run.
+        $queueCol = (Get-RowValue $r 'queue').Trim()
+        if ($Config) {
+            try { $null = @(Get-QueueTargets -Config $Config -QueueColumn $queueCol) }
+            catch { throw "$at : queue - $($_.Exception.Message)" }
+        }
+
+        $required = (Get-RowValue $r 'required_status').Trim().ToUpper()
+        if ($required -ne '' -and $statuses -notcontains $required) {
+            throw "$at : required_status must be blank or one of $($statuses -join ', ') - got '$required'"
+        }
+
+        $expected = (Get-RowValue $r 'expected_status').Trim().ToUpper()
+        if ($expected -ne '' -and $expected -ne 'PRESENT' -and $expected -ne 'ABSENT') {
+            throw "$at : expected_status must be blank, PRESENT, or ABSENT - got '$expected'"
+        }
+
+        $modifyShipId = (Get-RowValue $r 'modify_ship_id').Trim()
+        if ($modifyShipId -ne '' -and $modifyShipId -cne 'NEW' -and $modifyShipId -notmatch '^\d{8}$') {
+            throw "$at : modify_ship_id must be blank, NEW, or 8 digits - got '$modifyShipId'"
+        }
+
+        $delayCol = (Get-RowValue $r 'delay_seconds').Trim()
+        if ($delayCol -ne '' -and $delayCol -notmatch '^\d+$') {
+            throw "$at : delay_seconds must be a whole number of seconds - got '$delayCol'"
+        }
+
+        # action_sequence: blank derives the historical plan (ADD, MODIFY, and
+        # MODIFY2 only when modify2_fields is populated). An explicit value
+        # wins, which is what lets an ADD-only or MODIFY-only scenario ship as
+        # a row rather than a code change.
+        $mod2Spec  = Get-RowValue $r 'modify2_fields'
+        $hasMod2   = -not [string]::IsNullOrWhiteSpace($mod2Spec)
+        $seqCol    = (Get-RowValue $r 'action_sequence').Trim()
+        $sequence  = @()
+        if ($seqCol -eq '') {
+            $sequence = @('ADD', 'MODIFY')
+            if ($hasMod2) { $sequence += 'MODIFY2' }
+        } else {
+            foreach ($tok in ($seqCol -split '[;,]')) {
+                $t = $tok.Trim().ToUpper()
+                if ($t -eq '') { continue }
+                if ($msgTypes -notcontains $t) {
+                    throw "$at : action_sequence must be a ; list of $($msgTypes -join '/') - got '$tok'"
+                }
+                if ($sequence -contains $t) { throw "$at : action_sequence repeats '$t'" }
+                $sequence += $t
+            }
+            if ($sequence.Count -eq 0) { throw "$at : action_sequence is set but names no actions" }
+            if ($hasMod2 -and $sequence -notcontains 'MODIFY2') {
+                throw "$at : modify2_fields is populated but action_sequence ($seqCol) omits MODIFY2 - the second MODIFY would be silently dropped"
+            }
+        }
+
+        # Field names and value widths. Doing it here means an unknown field or
+        # an over-long value fails on load, with the row, instead of part-way
+        # through generation with ids already burned.
+        if ($FieldMap) {
+            $tokenMap = @{ SHIPMENT_ID = '00000000'; SCENARIO_ID = $sid }
+            foreach ($col in $specCols) {
+                $spec = Get-RowValue $r $col
+                if ([string]::IsNullOrWhiteSpace($spec)) { continue }
+                $pairs = @()
+                try { $pairs = @(ConvertFrom-FieldSpec -Text $spec) }
+                catch { throw "$at : $col - $($_.Exception.Message)" }
+                foreach ($pair in $pairs) {
+                    if (-not $FieldMap.ContainsKey($pair.Field)) {
+                        throw "$at : $col names field '$($pair.Field)', which is not in fieldmap.csv"
+                    }
+                    $resolved = ''
+                    try { $resolved = Resolve-HarnessTokens -Text ([string]$pair.Value) -TokenMap $tokenMap }
+                    catch { throw "$at : $col - $($_.Exception.Message)" }
+                    $width = $FieldMap[$pair.Field].Length
+                    if ($resolved.Length -gt $width) {
+                        throw "$at : $col sets $($pair.Field)='$resolved' ($($resolved.Length) chars) but the field is only $width wide"
+                    }
+                }
+            }
+        }
+
+        if ((-not $enabled) -and (-not $IncludeDisabled)) { continue }
+
+        $out += [pscustomobject]@{
+            Row               = $rowNum
+            ScenarioId        = $sid
+            Enabled           = $enabled
+            Name              = (Get-RowValue $r 'name').Trim()
+            Description       = (Get-RowValue $r 'description')
+            Queue             = $queueCol
+            RequiredStatus    = $required
+            ActionSequence    = $sequence
+            ExpectedStatus    = $expected
+            ModifyShipId      = $modifyShipId
+            DelaySeconds      = $delayCol
+            AllowInvalidDates = $allowInvalidDates
+            Row0              = $r        # the raw CSV row, for the mutation columns
+        }
+    }
+
+    if ($out.Count -eq 0) { throw "no enabled scenarios in $Path" }
+    return $out
+}
+
 # ---------------------------------------------------------------- XML handling
 # The record travels inside <Data>...</Data>. Escaping is the minimal XML set;
 # extraction is a REGEX against raw text, never an XML parser - parsers may
