@@ -41,6 +41,10 @@
 [CmdletBinding()]
 param(
     [string] $ConfigPath = '',
+    # Deliberately blank. This file is tracked, so a default here would commit
+    # the PCS_RO password to the repo - the one thing config.json's own notes
+    # say must never happen. It resolves from TMS_DB_PASSWORD, then Credential
+    # Manager, and -DbPassword stays available for a genuine one-off.
     [string] $DbPassword = '',
     # The column whose owning object we want to identify. LD_LEG_ID is the
     # one that unblocks the most: it is SystemLoadID.

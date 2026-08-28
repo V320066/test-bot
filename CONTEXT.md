@@ -548,12 +548,26 @@ capital P on both the element and the OperationName, unlike the other two.
 
 **What is still NOT proven. Do not build on either without checking.**
 
-1. **The readable OBJECT is still unknown, so the lookups cannot run.** The
+1. **`PCS_RO` cannot see the load data. Verified live, 2026-08-28.** The
    COLUMN names are confirmed - `LD_LEG_ID` *is* `SystemLoadID`, and
-   `CUR_OPTLSTAT_ID` is the status - but on 2026-08-06 the `PCS_RO` grant
-   could see only the nine PCS *communication* tables, nothing named
-   `SHPM_T` or `LD_LEG%`. Three things follow from that and are all blocked
-   on the same grant:
+   `CUR_OPTLSTAT_ID` is the status - but the account cannot read any object
+   carrying them. This is no longer inferred from the 2026-08-06 note; it was
+   re-checked against the live database with `tools/Probe-Schema.ps1`:
+
+   > `SELECT COLUMN_NAME FROM ALL_TAB_COLUMNS WHERE COLUMN_NAME IN (...)`
+   > over 25 candidate names - `LD_LEG_ID`, `LD_ID`, `LOAD_ID`,
+   > `SYSTEM_LOAD_ID`, `CUR_OPTLSTAT_ID`, `OPTLSTAT_ID`, `STATUS_ID`,
+   > `SHPM_ID`, `SHIPMENT_ID`, `CARR_CD`, `CARRIER_CD`, `SCAC`, ... -
+   > returns **nothing**. Not one load, status or carrier column is visible
+   > anywhere in the database.
+
+   Only `MSG_ID` matched, which is the `COMM_DTL` column already in use. Eight
+   of the nine PCS communication tables are readable (`COMM_DTL_HIST` is not);
+   more than 40 objects are visible in total, but they are system views and
+   the comm tables.
+
+   **The fix is a GRANT, not a query.** No amount of SQL will reach data the
+   account cannot see. Three things follow, all blocked on that one grant:
    - which table or view exposes `LD_LEG_ID` and `CUR_OPTLSTAT_ID`,
    - the join from the 8-digit shipment number (`COMM_DTL.MSG_ID`, stored as
      `'0'` + the 8 digits) to `LD_LEG_ID`,

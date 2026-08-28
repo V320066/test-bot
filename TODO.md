@@ -66,30 +66,42 @@ no new tooling, no compiler, no write access. It reuses the installed
 whole alphabet per query. `sql/explore-loadid.sql` remains the manual
 equivalent for anyone who prefers SQL Developer.
 
-**What actually stops it running here: there is no `TMS_DB` credential on
-this machine.** Not a permissions problem and not a tooling problem -
-verified 2026-08-28 by connecting with a deliberate wrong password and
-getting `ORA-01017` rather than a network or driver error. Route, listener,
-`ORAT` resolution, ojdbc11, the Java 17 JRE and `DbCheck.class` are all
-working; the probe's generated SQL was confirmed to pass through to the
-authentication stage intact. Only the secret is absent. (CONTEXT.md notes
-AVD profiles may be non-persistent, which would explain a credential that
-worked on 2026-08-06 being gone now.)
+**RUN AGAINST THE LIVE DATABASE 2026-08-28. The answer is: `PCS_RO` cannot
+see any of it, and no query will fix that.**
 
-To unblock, one of:
+The credential was supplied and the probe connected successfully. The result:
 
 ```
-cmdkey /generic:TMS_DB /user:PCS_RO /pass
-$env:TMS_DB_PASSWORD = '...'                    # this session only
-.\tools\Probe-Schema.ps1 -DbPassword '...'      # one-off
+(a) which key columns can this account see?
+  missing LD_LEG_ID          missing CUR_OPTLSTAT_ID
+  missing CARR_CD            missing SHPM_ID
+  FOUND   MSG_ID             missing SCAC
+  missing CARRIER_CODE       missing CARR_ID
+  missing MRGE_CSLD_SEQ_NUM  missing SYSTEM_PLAN_ID
 ```
 
-then `.\tools\Probe-Schema.ps1`.
+A wider sweep of 25 candidate names - every plausible variant of
+`LD_LEG_ID` / `LOAD_ID` / `SYSTEM_LOAD_ID`, `CUR_OPTLSTAT_ID` /
+`OPTLSTAT_ID` / `STATUS_ID`, `SHPM_ID` / `SHIPMENT_ID`, `CARR_CD` /
+`CARRIER_CD` / `SCAC` - returned **nothing at all**. The only match anywhere
+was `MSG_ID`, the `COMM_DTL` column already in use.
+
+Confirmed readable: `COMM_DTL`, `COMM_DTL_ERR`, `COMM_DTL_MSG`,
+`COMM_DTL_MSG_TYP`, `COMM_HLTH_CHK`, `COMM_SEMAPHORE`, `COMM_STAT`,
+`TMS_COMM_DTL_ERR` (8 of the 9 - `COMM_DTL_HIST` is NOT visible). Over 40
+objects are visible in total, the rest being system views.
+
+**So questions (a), (b) and (c) are not answerable by anyone using this
+account.** The blocker is a GRANT on the TMS load tables, or a different
+account entirely. That is a request to whoever owns the database, not a
+task for this repo. `sql/explore-loadid.sql` and `tools/Probe-Schema.ps1`
+are both ready to run the moment such an account exists.
 
 Nothing was guessed and nothing was sent to TS1. `Get-SystemLoadId` throws
 naming the grant, verification returns UNVERIFIED, the carrier lookup fails
 rather than defaulting, and `-SystemLoadId` / `-CarrierCode` remain the
-manual interim path.
+manual interim path - which now looks like the LONG-TERM path, not a
+stopgap, unless the grant changes.
 
 ### Carrier is stable across the walk - so it is read before the tender
 
