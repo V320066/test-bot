@@ -201,6 +201,32 @@ function New-RecordFromBaseline {
         $rec = Set-RecordField -Record $rec -FieldMap $fieldMap -Name $k -Value ([string]$resolved[$k])
     }
 
+    # Derived fields (config record.derivedFields): a field that must ALWAYS
+    # equal another - DATE_197 (the pull date) equals the pickup date, by the
+    # owner's rule of 2026-09-03. Read from the record AFTER the edits above,
+    # so it follows whatever the pickup became on this message: today on an
+    # ADD whose pickup is today, moved on a date-change MODIFY, unchanged
+    # otherwise. An explicit value from the scenario or a defaults block wins.
+    # Written only when it actually differs, so an untouched baseline stays
+    # byte-identical - but when written it goes into AppliedFields, because
+    # Test-Payload must be able to account for every changed byte.
+    $derivedSection = $null
+    if ($cfg.record.PSObject.Properties['derivedFields']) { $derivedSection = $cfg.record.derivedFields }
+    if ($derivedSection) {
+        foreach ($dp in $derivedSection.PSObject.Properties) {
+            if ($dp.Name -like '_*') { continue }
+            $target = [string]$dp.Name; $source = [string]$dp.Value
+            if ($resolved.Contains($target)) { continue }        # explicit wins
+            if (-not $fieldMap.ContainsKey($target)) { throw "record.derivedFields: '$target' is not in fieldmap.csv" }
+            if (-not $fieldMap.ContainsKey($source)) { throw "record.derivedFields: source '$source' for '$target' is not in fieldmap.csv" }
+            $want = Get-RecordField $rec $fieldMap $source
+            if ((Get-RecordField $rec $fieldMap $target) -ne $want) {
+                $rec = Set-RecordField -Record $rec -FieldMap $fieldMap -Name $target -Value $want
+                $resolved[$target] = $want
+            }
+        }
+    }
+
     # Guardrail 1: the single most important check in the generator.
     if ($cfg.record.enforceLength -and $rec.Length -ne $Baseline.Length) {
         throw "record length changed from $($Baseline.Length) to $($rec.Length) - an edit altered the record width"

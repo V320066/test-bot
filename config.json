@@ -32,7 +32,13 @@
   "record": {
     "_comment": "The record is fixed-width. enforceLength makes the generator fail if any edit changes the total length, which is the single most important guardrail here. Leave expectedLength at 0 to take the length from record-baseline.txt. If ADD and MODIFY records differ structurally rather than just by a few fields, drop a templates/record-baseline-add.txt in place and it will be used for ADD messages; otherwise both types start from the shared baseline.",
     "enforceLength": true,
-    "expectedLength": 0
+    "expectedLength": 0,
+    "dateFormat": "yyyyMMdd",
+    "_dateFormatNote": "THE RECORD'S DATES ARE YEAR-MONTH-DAY (yyyyMMdd) - SETTLED BY THE SYSTEM UNDER TEST, 2026-09-03. The owner's prompt.md said year-day-month and the harness briefly wrote that; the Logic App then failed with: In function 'addHours', the value provided for date time string '2026-14-09T06:00:00' was not valid (action MaxDlvryTSP) - it had read our '20261409' as month 14. Every successful live run used yyyyMMdd, and the one sample with a day above 12 ('20260520') is only valid that way. This ONE pattern drives every {{TODAY}} token, every date-rule parse and Show-Record (lib ConvertTo-/ConvertFrom-HarnessDate). If the legacy side is ever proven to be day-month after all, that error is a Logic App defect and this value flips back to yyyyddMM - but do not change it on a hunch.",
+    "derivedFields": {
+      "_comment": "field -> source field. After a message's fields are applied, each derived field is written with the SOURCE field's value as it stands in the record, on ADD and MODIFY alike, unless the scenario (or a defaults block) set the derived field explicitly - an explicit value always wins. Owner rule 2026-09-03: the standalone 8-char date at offset 197 (DATE_197, the pull date) must ALWAYS match the pickup date. So an ADD whose pickup is today carries today; run tomorrow it carries tomorrow; a MODIFY carries the same as its ADD unless the scenario moves the pickup date, in which case DATE_197 moves with it. Derived fields are listed in AppliedFields so Test-Payload accounts for them.",
+      "DATE_197": "PICKUP_DATE_1"
+    }
   },
 
   "domain": {
@@ -51,7 +57,7 @@
   },
 
   "fieldDefaultsAdd": {
-    "_comment": "Applied to ADD messages only, after fieldDefaults and before scenario overrides. The baseline was captured from a MODIFY payload, so any in-record field that carries operation semantics - UPDATE_FLAG is the obvious candidate - must be set back to its ADD value here. Diff a real ADD against a real MODIFY to find them."
+    "_comment": "Applied to ADD messages only, after fieldDefaults and before scenario overrides. The baseline was captured from a MODIFY payload, so any in-record field that carries operation semantics - UPDATE_FLAG is the obvious candidate - must be set back to its ADD value here. Diff a real ADD against a real MODIFY to find them (done 2026-08-06: there is none). DATE_197 is NOT set here any more: it is DERIVED from the pickup date on every message - see record.derivedFields."
   },
 
   "fieldDefaultsModify": {
@@ -92,9 +98,39 @@
     "_odpNote": "Optional path to Oracle.ManagedDataAccess.dll. If blank or not found, the scripts run in offline mode: they emit a .sql file for you to run in SQL Developer and read the results back from an exported CSV. Offline mode needs no driver and is the expected path on a locked-down image."
   },
 
+  "loadDatabase": {
+    "_comment": "THE TMS LOAD DATABASE - a DIFFERENT Oracle instance from 'database' above. 'database' (ORAT, PCS_RO) is the PCS integration message log and has never held load data. This one (Blue Yonder / JDA TMS test, SQL Developer connection 'ABITEST') is where LD_LEG_ID (= SystemLoadID), CUR_OPTLSTAT_ID (operational status) and CARR_CD (carrier) live. Read-only use only: the SystemLoadID lookup before a status push, the CUR_OPTLSTAT_ID poll after each call, and the carrier read before a tender-accept. Read through java/DbQuery.java, which enforces SELECT-only on top of the account's own privileges.",
+    "type": "oracle",
+    "host": "64.26.227.46",
+    "port": 1521,
+    "sid": "ABIQATM",
+    "serviceName": "",
+    "_sidNote": "Addressed by SID, not service name - the two spell the JDBC thin URL differently (jdbc:oracle:thin:@host:port:SID versus @//host:port/service). Set exactly one of sid / serviceName. The connection details came from the owner's SQL Developer connection on 2026-09-03.",
+    "user": "SUPPORT",
+    "credentialTarget": "TMS_LOAD_DB",
+    "_credentialNote": "NO PASSWORD LIVES IN THIS FILE. Resolution order: 1) TMS_LOAD_DB_PASSWORD environment variable, 2) Windows Credential Manager generic credential named by credentialTarget (create it once with: cmdkey /generic:TMS_LOAD_DB /user:SUPPORT /pass), 3) interactive prompt, held in memory for the session only. Never written to disk, never logged. Deliberately a different name from TMS_DB so the two accounts cannot be confused.",
+    "oracleJdbcJar": "",
+    "javaExe": "",
+    "_jdbcNote": "Blank = reuse database.oracleJdbcJar and database.javaExe (same ojdbc11, same SQL Developer Java 17). Name them only if this instance needs a different driver.",
+    "shipmentKeyFormat": "S{SHIPMENT_ID}_1_1",
+    "_keyNote": "How SHPM_T.SHPM_NUM stores one of our 8-digit shipment numbers: S + the 8 digits + _1_1, with NO underscore after the S. CONFIRMED against a real row 2026-09-03 (shipment 45675641 is stored as S45675641_1_1). {SHIPMENT_ID} is replaced by the bare 8-digit number before it is bound. _1_1 is the first leg: multi-leg shipments carry _1_2, _1_3... as separate SHPM_T rows, so matching _1_1 exactly is deterministic. The harness still refuses to guess when a key resolves to more than one load.",
+    "loadObject": "",
+    "shipmentColumn": "",
+    "loadIdColumn": "LD_LEG_ID",
+    "statusColumn": "CUR_OPTLSTAT_ID",
+    "carrierColumn": "CARR_CD",
+    "_objectNote": "loadObject/shipmentColumn are the SINGLE-OBJECT shortcut (SELECT <col> FROM <obj> WHERE <shipcol> = ?). They are left blank here on purpose: the real join spans three tables, so the queries below are given in full instead. Either route is fine; the explicit queries win when present.",
+    "queries": {
+      "_comment": "Each query takes EXACTLY ONE '?' bind and must be a single SELECT (DbQuery refuses anything else). Join path from the owner's working query (2026-09-03): SHPM_T A -> LD_LEG_DETL_T B on SHPM_ID -> LD_LEG_T C on LD_LEG_ID; CARR_T joins on C.CARR_CD. DISTINCT because LD_LEG_DETL_T can hold several detail rows for one shipment on one load; if a shipment genuinely sits on more than one load the lookup returns several ids and the harness refuses to guess. ELMT_T is deliberately NOT joined - it multiplies rows and adds nothing needed here.",
+      "loadIdSql": "SELECT DISTINCT B.LD_LEG_ID FROM SHPM_T A JOIN LD_LEG_DETL_T B ON A.SHPM_ID = B.SHPM_ID WHERE A.SHPM_NUM = ?",
+      "statusSql": "SELECT DISTINCT C.CUR_OPTLSTAT_ID FROM SHPM_T A JOIN LD_LEG_DETL_T B ON A.SHPM_ID = B.SHPM_ID JOIN LD_LEG_T C ON B.LD_LEG_ID = C.LD_LEG_ID WHERE A.SHPM_NUM = ?",
+      "carrierSql": "SELECT C.CARR_CD FROM LD_LEG_T C WHERE C.LD_LEG_ID = ?"
+    }
+  },
+
   "statusApi": {
     "_comment": "Operational status transitions between a shipment's ADD and its MODIFY. baseUrl is ENVIRONMENT-SPECIFIC and belongs here, never in a script body - the value below is the TS1 TEST environment. The SOAP 1.2 envelope namespace deliberately travels with Content-Type application/xml rather than application/soap+xml: that combination is what the server accepts, do not 'correct' it. Transition map: PLANNED is where a shipment sits after its ADD and needs NO calls; OPEN takes one ProcessLoadReturnToOpen; TENDERED takes one processTender; TENDER_ACCEPTED takes processTender THEN processTenderAccept and is never reachable in a single call.",
-    "_statusNote": "ProcessLoadReturnToOpen (PLANNED -> OPEN) is still formally UNVERIFIED, but the earlier HTTP 500 (soapenv:Fault, Server.userException) is now most likely explained: that observed call sent SystemPlanID equal to SystemLoadID instead of the constant 9999. Probably-correct-now, but it stays UNVERIFIED until a real call actually succeeds. processTenderAccept is confirmed working (200 OK against TS1).",
+    "_statusNote": "ALL FOUR SETTABLE STATUSES ARE VERIFIED LIVE (2026-09-03): PLANNED (read at 305 after the ADD), TENDERED (processTender -> 310), TENDER_ACCEPTED (processTender then processTenderAccept -> 320) and OPEN (processLoadReturnToOpen -> 300), each confirmed by the CUR_OPTLSTAT_ID poll in the TMS load database, not by the HTTP response. The earlier OPEN failure was the operation name in the brief (see operations below), not the plan id.",
     "baseUrl": "https://abus-tms-mulews-ts1.jdadelivers.com/webservices/services/TransportationManager2",
     "environment": "TS1",
     "credentialTarget": "TMS_STATUS_API",
@@ -107,9 +143,17 @@
       "backoffMultiplier": 2
     },
     "verify": {
-      "_comment": "After each call the shipment's status is confirmed by POLLING THE DATABASE for CUR_OPTLSTAT_ID. The HTTP response is never taken as proof on its own, and a bare Start-Sleep is never the verification mechanism.",
+      "_comment": "After each call the shipment's status is confirmed by POLLING THE DATABASE for CUR_OPTLSTAT_ID. The HTTP response is never taken as proof on its own, and a bare Start-Sleep is never the verification mechanism. afterModifyObserveSeconds: after a case's LAST MODIFY has been sent, the status is watched for this long and recorded (status-after-modify.csv, 'Status After MODIFY' in the report). OBSERVATION ONLY - it stops early when the status moves off the pushed one. Added 2026-09-03 after live runs showed TENDERED falling back to PLANNED and TENDER_ACCEPTED to TENDERED once the MODIFY landed. 0 disables it.",
       "timeoutSeconds": 120,
-      "pollIntervalSeconds": 5
+      "pollIntervalSeconds": 5,
+      "afterModifyObserveSeconds": 120
+    },
+    "operations": {
+      "_comment": "processTender and processTenderAccept are confirmed (200 OK on TS1, status verified in the load database). The return-to-open name was WRONG in the brief: TS1 answered 'Operation name ProcessLoadReturnToOpen is not defined' (2026-09-03, com.i2.cis.api.operation.OperationException) - so the earlier 500 was the name, not the plan id. tools/Probe-StatusApiOperation.ps1 tested 12 candidates with a dummy load id the same day: only processLoadReturnToOpen (lower-case p) and processTenderCancel are defined. NOTE the probe got HTTP 200 with NO fault for load id 0 from both, so a 2xx from this service proves nothing - the CUR_OPTLSTAT_ID poll is the only verification, as designed. With the corrected name OPEN was VERIFIED live the same day: a real load reached 300.",
+      "returnToOpen": {
+        "element": "processLoadReturnToOpen",
+        "operationName": "processLoadReturnToOpen"
+      }
     },
     "systemPlanId": "9999",
     "_systemPlanIdNote": "SystemPlanID is the CONSTANT 9999 for every load. It is not derived and not looked up, which is why it lives here as a named constant rather than as a magic number inline. The earlier ProcessLoadReturnToOpen failure sent SystemPlanID equal to SystemLoadID; that is almost certainly what the 500 was about.",
@@ -138,8 +182,9 @@
   },
 
   "reporting": {
-    "_comment": "Publish-RunReport.ps1 output folder for the per-run .xlsx report, resolved against the harness root when relative. One timestamped workbook per invocation; the JSON-lines journal it is built from lives in out/<RunId>/report-journal.jsonl. Gitignored (reports/ and *.xlsx) - reports carry real shipment ids.",
-    "dir": "reports"
+    "_comment": "Publish-RunReport.ps1 output folder for the per-run .xlsx report, resolved against the harness root when relative. One timestamped workbook per invocation; the JSON-lines journal it is built from lives in out/<RunId>/report-journal.jsonl. Gitignored (reports/ and *.xlsx) - reports carry real shipment ids. regressionCsvDir: the owner's per-run CSV (one row per test case: TestCase, TestName, ShipmentId, LoadId, StatusAfterAdd, StatusChange, StatusAfterChange, StatusAfterModify, PassFail, Notes), named <yyyyMMdd-HHmmss>.csv from when the ADD phase started, written after the ADD phase and updated in place after the MODIFY phase. PassFail is filled by the owner and never overwritten. Gitignored too.",
+    "dir": "reports",
+    "regressionCsvDir": "results"
   },
 
   "logging": {
@@ -156,8 +201,10 @@
   },
 
   "timing": {
-    "_comment": "addToModifyDelaySeconds is the gap between a scenario's ADD and its MODIFY. scenarioGapSeconds is the pause before the next scenario starts. Both can be overridden per-scenario via the delay_seconds column.",
-    "addToModifyDelaySeconds": 30,
-    "scenarioGapSeconds": 5
+    "_comment": "THE SEND FLOW IS BATCHED (owner, 2026-09-03: 'needs to be fast'). Send-Payloads puts every ADD on the queue back to back, waits ONCE - addSettleSeconds after a single ADD, batchSettleSeconds after several - then pushes every case to its status; the MODIFY phase does the same (send all, one settle wait, one status read per case). addToModifyDelaySeconds and scenarioGapSeconds are still written into the manifest's DelayAfterSeconds for the record but Send-Payloads no longer waits on them; the delay_seconds scenario column is likewise recorded, not honoured.",
+    "addSettleSeconds": 60,
+    "batchSettleSeconds": 120,
+    "addToModifyDelaySeconds": 60,
+    "scenarioGapSeconds": 0
   }
 }

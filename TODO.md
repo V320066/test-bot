@@ -1,5 +1,315 @@
 # TODO
 
+## Status as of 2026-09-03 - ALL FOUR STATUSES VERIFIED LIVE via the UI; batched flow + regression CSV in place; next is payload edits and more test cases
+
+Owner decisions today, applied:
+
+- **No LA-vs-WM comparison.** The deliverable is the WM-side matrix. `BOTH`
+  stays in code, unused; the Comparison-reporter nice-to-have below is
+  withdrawn.
+- **Ignore DELETE for now.** Out of scope until asked for.
+- **The load data is in the TMS database, and the owner has its connection**:
+  `SUPPORT@64.26.227.46:1521`, **SID** `ABIQATM` (SQL Developer connection
+  `ABITEST`). The owner's own working query gave the join:
+  `SHPM_T -> LD_LEG_DETL_T (SHPM_ID) -> LD_LEG_T (LD_LEG_ID)`, with
+  `CUR_OPTLSTAT_ID` and `CARR_CD` on `LD_LEG_T`. `SHPM_NUM` stores our number
+  as `S<8 digits>_1_1`.
+
+What was built (all tested, 251 tests, only the 9 known `.sh`-stub failures):
+
+- `config.json loadDatabase` - the second connection, by SID, with the three
+  join queries (`loadIdSql`, `statusSql`, `carrierSql`) and
+  `shipmentKeyFormat = S{SHIPMENT_ID}_1_1`. Password via Credential Manager
+  `TMS_LOAD_DB` / `TMS_LOAD_DB_PASSWORD`, never in the file.
+- `java/DbQuery.java` - read-only value reader (DbCheck only did
+  FOUND/MISSING). SELECT-only guard + read-only connection; TAB protocol with
+  an `END` marker so torn output is refused. **Source-launched** under SQL
+  Developer's Java 17 because the AVD has no javac - measured working against
+  ORAT at ~3 s a call.
+- `lib/Harness.Common.ps1`: `Get-LoadDbSettings`, `Get-LoadDbPassword`,
+  `Invoke-DbQuery`, `ConvertFrom-DbQueryOutput`, `ConvertTo-LoadDbShipmentKey`.
+  `lib/StatusApi.Common.ps1`: `New-LoadDbReaders` builds the
+  LoadId/Status/Carrier readers; `Wait-ShipmentStatus` now turns a reader
+  exception into a failed verification instead of aborting the run.
+- `Set-ShipmentStatus.ps1` and `Send-Payloads.ps1` build the readers once, up
+  front (`-LoadDbPassword` for a one-off). Nothing needs passing by hand any
+  more; `-SystemLoadId` / `-CarrierCode` / `-SystemLoadIdCsv` remain as
+  overrides that win.
+- `tools/Probe-LoadDb.ps1` - the rehearsal: identity, table/column
+  visibility, sample `SHPM_NUM` values, resolve a given shipment exactly as
+  the harness would (with a LIKE fallback that shows the real stored form),
+  status distribution vs the map, PLANNED-with-carrier candidates.
+- `tests/15-LoadDb.Tests.ps1` (21 tests), `tests/09` lints the new source.
+
+Verified live today, in order:
+
+- TCP to `64.26.227.46:1521` succeeds; a bad-password connect returns
+  `ORA-01017`, so the SID resolves and the driver, JRE and URL form are right.
+- The owner stored the `SUPPORT` password (`TMS_LOAD_DB`) and
+  **`tools\Probe-LoadDb.ps1 -ShipmentNumber 45675641` ran clean**: connected
+  as `SUPPORT` to `ABIQATM`; `SHPM_T` (242 cols), `LD_LEG_DETL_T`, `LD_LEG_T`
+  (350 cols) and `CARR_T` all visible under owner `FMX_ABI_P1`, with every
+  column the queries use present and typed as expected (`LD_LEG_ID` and
+  `CUR_OPTLSTAT_ID` NUMBER, `SHPM_NUM` VARCHAR2(140), `CARR_CD` VARCHAR2(64)).
+- **The key format was wrong by one character and is fixed**: `SHPM_NUM` is
+  `S<8 digits>_1_1` with NO underscore after the S (`S45675641_1_1`). Multi-leg
+  shipments carry `_1_2`, `_1_3`, `_1_4` as separate rows, so matching `_1_1`
+  exactly is deterministic.
+- Shipment 45675641 resolves through the configured queries exactly as the
+  harness runs them: load `23357497`, status `305 PLANNED`, carrier `WENL`.
+- The live `CUR_OPTLSTAT_ID` distribution (1.18M loads) contains only ids in
+  the confirmed map - nothing UNMAPPED.
+- MQ `stlsg182:1414` reachable; PCS `ORAT` credential and DbCheck in place;
+  status API token present; TS1 endpoint answers HTTP 200.
+- **First UI attempt (run-20260903-152149, S03_ORIGIN_CHANGE@TENDERED,
+  shipment 10053119): the ADD landed - it is at 305 PLANNED in TMS - but the
+  push failed on a scoping bug** ("ConvertTo-LoadDbShipmentKey is not
+  recognized"): the readers were closures, invisible to a library dot-sourced
+  into a script scope, which is how the UI launches Send-Payloads. Fixed
+  (registry + unbound scriptblocks, see CONTEXT.md), reproduced by a new
+  isolated-runspace test, and re-verified against the live database in the
+  UI's launch shape. That shipment's MODIFY was correctly skipped; leave it.
+- Added since the probe: `Get-SystemLoadId` now POLLS for the load to appear
+  (up to `statusApi.verify.timeoutSeconds`) because the ADD reaches TMS
+  asynchronously; a single read right after the ADD would call slow ADDs
+  failures. Suite: 242 passed, the 9 known `.sh`-stub failures only.
+
+### Live results 2026-09-03 (afternoon) - three findings from the UI runs
+
+The owner ran single tests through the UI. Outcome per status:
+
+| Status | Push | MODIFY | Status AFTER the MODIFY |
+|---|---|---|---|
+| TENDERED | worked (310 verified in TMS) | sent | **fell back to PLANNED** |
+| TENDER_ACCEPTED | worked (320 verified) | sent | **fell back to TENDERED** |
+| OPEN | **failed**: `Operation name ProcessLoadReturnToOpen is not defined` | skipped | - |
+
+What changed as a result, all tested (249 tests, the 9 known stub failures):
+
+- **OPEN: the brief's operation name was wrong**, and that - not the plan
+  id - was the earlier 500. `tools/Probe-StatusApiOperation.ps1` tries
+  candidate names against TS1 with load id 0 (the service rejects a bad NAME
+  before it looks at the load, so nothing real is touched). Result: only
+  `processLoadReturnToOpen` (lower-case p) and `processTenderCancel` are
+  defined. The element and OperationName are now configurable
+  (`statusApi.operations.returnToOpen`) and set to the accepted spelling.
+  Both defined names answered **HTTP 200, no fault, for load id 0** - a 2xx
+  from this service proves nothing, which the DB-poll design already assumed.
+  **OPEN VERIFIED the same evening: a real load reached 300 through the UI.**
+- **The status moving after the MODIFY is now recorded per case.** After a
+  case's last message the runner watches `CUR_OPTLSTAT_ID` for up to
+  `statusApi.verify.afterModifyObserveSeconds` (120 s), stopping the moment it
+  leaves the pushed status, and writes `status-after-modify.csv`. The report
+  gains a **`Status After MODIFY`** column (green held / amber changed after
+  Ns / amber unverified) and a Summary count. It is an observation and never
+  changes PASS/FAIL. Note the MODIFY phase now takes up to 2 more minutes per
+  case.
+- ~~QUESTION FOR THE OWNER: is the fall-back expected?~~ **Owner's answer
+  (2026-09-03 evening): ignore it for now - probably a payload issue.** To be
+  revisited after the payloads are edited and the test cases expanded, both
+  later-stage work. The `Status After MODIFY` column stays informational. If a
+  required post-MODIFY status is ever wanted per case, it becomes a scenario
+  column and a verdict - not before.
+
+### Flow rebuilt for speed (owner spec, 2026-09-03 evening)
+
+- **Batched sends.** ADD phase: all ADDs back to back, ONE settle wait (60 s
+  after one ADD, 120 s after several - `timing.addSettleSeconds` /
+  `batchSettleSeconds`), then per case: status after ADD read, push, verify.
+  MODIFY phase: all MODIFYs back to back, one settle wait, one status read per
+  case. Per-message waits (`DelayAfterSeconds`, `delay_seconds`) are recorded
+  but no longer honoured. The 120 s per-case post-MODIFY watch is replaced by
+  the single batch read.
+- **Regression CSV** under `results/` named `<yyyyMMdd-HHmmss>.csv`: TestCase,
+  TestName, ShipmentId, LoadId, StatusAfterAdd, StatusChange,
+  StatusAfterChange, StatusAfterModify, **PassFail (owner's, never
+  overwritten)**, Notes. Created after the ADD phase, updated in place after
+  the MODIFY phase (`Update-RegressionCsv`, path remembered in
+  `out/<RunId>/regression-csv.path`). See CONTEXT.md.
+- Tests: `New-TestConfig` now blanks `loadDatabase.host` and zeroes the settle
+  waits, so no test can prompt for the SUPPORT password or sleep for minutes.
+
+### Two fixes from the first full 24-case run (2026-09-03, run-20260903-194405)
+
+The run itself was clean: 24 ADDs, 24 pushes verified (6 x PLANNED, OPEN,
+TENDERED, TENDER_ACCEPTED), 24 MODIFYs. Two harness faults showed in its
+artifacts:
+
+- **Load id blank on every PLANNED case.** PLANNED makes no API call, and
+  `Set-ShipmentStatus` only resolved the load id on the way to a call. It now
+  resolves it (with the same appear-poll) before verifying 305, so the
+  regression CSV carries it and a load that never appears fails the case as
+  "the ADD did not process". Test added.
+- **DB verification reported 18 of 24 cases FAIL although all 24 worked.**
+  `Verify-Ids -Mode PostRun` was asking the PCS log, and the PCS log does not
+  see WM-route messages at all: the 18 were MISSING, and the 6 FOUND were
+  `ITM -> SSM` replies written at the tender-accept (checked row by row).
+  PostRun now checks TMS (`SHPM_T`, every ADDed id must be present) and the
+  PCS rows are informational. Re-run on that run: all 24 present in TMS.
+- Observation for the owner, unchanged: after the MODIFY, `S03@TENDERED` went
+  back to PLANNED, `S03@TENDER_ACCEPTED` to PLANNED, `S04@TENDER_ACCEPTED` to
+  TENDERED; the other 21 held. Same two scenarios (origin change, destination
+  change) as before - so it is content-specific, not a date problem.
+
+### Shipment ids are now CHECKED before every ADD send, in both databases (owner asked, 2026-09-03)
+
+Answer to "are you checking the shipment id does not exist": until today,
+only if someone ran `Verify-Ids -Mode PreFlight` by hand - the UI's ADD phase
+never did, and only PCS was consulted. Now:
+
+- **PreFlight checks TMS too**: `SHPM_T.SHPM_NUM = S<id>_1_1` must be absent
+  for every id (one IN-list query per 900 ids, `Get-LoadDbShipmentPresence`).
+  A check that cannot run is a failure, not a pass.
+- **The UI runs PreFlight in its ADD phase** and stops before the queue if it
+  fails ("start a new run to get fresh ids").
+- **Guardrail 13: `Send-Payloads` refuses a real ADD send** without
+  `verify-preflight-results.csv` covering every ADD id with `Ok`.
+  `-SkipIdCheck` is the deliberate override; the UI never uses it.
+- Not done: `New-ShipmentIds` (the pool screen) still asks only PCS. Since
+  PreFlight now catches a TMS collision before the send, that is a
+  convenience gap, not a safety one.
+
+### The record's dates are YYYYMMDD after all - the Logic App settled it (2026-09-03, evening)
+
+`prompt.md` stated the stamps are year-DAY-month, and for one afternoon the
+harness wrote them that way. The first regression with it failed in the Logic
+App: `In function 'addHours', the value provided for date time string
+'2026-14-09T06:00:00' was not valid` (action `MaxDlvryTSP`) - it had read our
+`20261409` as month 14. So the system under test parses `YYYYMMDD`, every
+successful live run today used `YYYYMMDD`, and the one sample with a day above
+12 (`20260520`) is only valid as `YYYYMMDD`. The format is flipped back.
+**The ADDs sent that afternoon carried past dates (`20260309` = 9 March) -
+treat those shipments as junk.** If the legacy side is ever PROVEN to be
+day-month, the Logic App error is a defect to raise and
+`config.record.dateFormat` flips again - not before.
+
+What stays from that work, because it is right regardless of the ordering:
+
+- One format string, `config.json record.dateFormat` (now `yyyyMMdd`), read
+  into the library by `Import-HarnessConfig`; `ConvertTo-HarnessDate` /
+  `ConvertFrom-HarnessDate` are the only way dates are written or parsed;
+  `{{TODAY+n}}` does `[datetime]` arithmetic then formats. Quick-Test and
+  Show-Record carry the same literal. `tests/01` pins the format and proves
+  `25 Dec 2026 + 9` rolls the year to `20270103`.
+- **The two scenarios from prompt.md are rows** in `scenarios.csv`:
+  `S05_DATE_CHANGE` (scenario 1: ADD pickup today / delivery today+9 at the
+  record's times; MODIFY moves both pairs, dates AND times) and new
+  `S07_PULL_DATE_CHANGE` (scenario 2: MODIFY moves only the pickup pair, the
+  delivery stamps stay byte-identical). Every other row now picks up TODAY and
+  delivers TODAY+9 (owner). Time defaults to what is in the record; a row
+  sets `*_TIME_*` to change it. **6 scenarios x 4 statuses = 24 cases.**
+- `tools/Show-RecordDiff.ps1` prints every changed position of a run's
+  payloads against the baseline side by side (offset, before, after, field),
+  the "diff the changed positions" the owner asked for.
+- Sample `MULTI_Comm` (`20260520`) cannot be YYYYDDMM (month 20) - it was a
+  badly built payload; ignore it as a reference.
+
+### Payload dates, corrected and ruled (owner, 2026-09-03 evening)
+
+- **PAYLOAD DEFECT FOUND AND FIXED: the field map had the four date/time
+  stamps in the wrong order.** They run pickup-earliest, pickup-latest,
+  delivery-earliest, delivery-latest (offsets 49/63/77/91); the map had 63
+  and 77 the other way round, so every payload generated to date carried the
+  DELIVERY date in the pickup-latest slot and the PICKUP date in the
+  delivery-earliest slot. Confirmed against all 15 samples (49 and 63 share a
+  time, 77 and 91 share another). Fixed in `fieldmap.csv`; the scenario rows
+  did not need changing because they name the fields, not the offsets. This
+  is a strong candidate for the "payload issue" behind the post-MODIFY
+  fall-back - every earlier run sent a pickup window that ENDED two days
+  after it started and a delivery window that started before the pickup ended.
+- **The HHMMSS of each stamp is now its own field** (`PICKUP_TIME_1/2`,
+  `DELIVERY_TIME_1/2`), settable from a scenario row and validated as a time.
+- **`DATE_197` always equals the pickup date** (`record.derivedFields`),
+  on ADD and MODIFY, unless a row sets it explicitly. This replaces the
+  earlier `{{TODAY}}` ADD-only default: with pickup = today it gives today (and
+  tomorrow, tomorrow); the MODIFY matches its ADD unless the scenario moves
+  the pickup. NOTE: the shipped rows still pick up at TODAY+7, so until they
+  are changed DATE_197 reads TODAY+7 - the owner's new scenarios pick up today.
+- **Today is now an allowed date** (rule is "not in the past", was "in the
+  future") because the owner's scenarios pick up today.
+- **STILL NEEDED FROM THE OWNER: the two new scenario definitions.** The
+  message describing them was cut off after "SCENARIO 1 - Pickup/Delivery
+  date and time change: both pickup datetimes set to today...". Needed per
+  scenario: the four stamps for the ADD (date + HHMMSS each) and for the
+  MODIFY, and whether DATE_197 follows the pickup (default) or is set
+  explicitly. Each becomes one `scenarios.csv` row using the eight
+  date/time field names - no code.
+
+### Registry trimmed to 5 scenarios (owner, 2026-09-03 evening)
+
+`S01_BASELINE`, `S07_NEVER_ADDED` and `S08_DOUBLE_MODIFY` are deleted from
+`scenarios.csv`. Remaining: S02 non-alc flip, S03 origin, S04 destination,
+S05 dates, S06 units - **5 x 4 statuses = 20 test cases, 40 messages** a run.
+The never-added and double-MODIFY generator SHAPES are still supported and now
+proven from `tests/fixtures/scenarios-shapes.csv` instead of the live registry,
+so the registry can be edited without losing coverage. `tests/02` reads the
+scenario count from the file rather than hard-coding 8. The open question
+about `S07_NEVER_ADDED`'s `expected_status` is moot.
+
+### Where things stand at the end of 2026-09-03
+
+**Every status transition works end to end.** PLANNED, TENDERED,
+TENDER_ACCEPTED and OPEN have each been driven on a shipment the harness
+created, through the UI, and verified in the TMS load database. The batched
+flow and the regression CSV are in place. Nothing in the harness is blocked.
+
+Owner's direction for what comes next, in this order (all later-stage work,
+none of it started):
+
+1. **Edit the payloads** - the owner suspects the post-MODIFY status fall-back
+   is a payload issue and wants to change what the MODIFYs carry. Reminder for
+   whoever does it: a scenario is a `scenarios.csv` row (fields / add_fields /
+   modify_fields), the field map is `fieldmap.csv`, and `Test-Payload.ps1`
+   must still prove every byte outside the intended fields is untouched.
+2. **Increase the test cases** - more `scenarios.csv` rows; the matrix
+   (scenarios x statuses) grows with them. Remember 5 scenarios x 4 statuses
+   already means 20 shipments a run, 40 MQ puts and ~2 x 120 s settles.
+3. **Then** decide whether a particular post-MODIFY status should be REQUIRED
+   per case (verdict), or stay an observation.
+
+### Done today, for the record
+
+0. ~~Run one case at OPEN~~ **DONE** - verified at 300 with
+   `processLoadReturnToOpen`.
+1. ~~Send the staged first real run~~ **DONE via the UI** (S03 and S04 cases,
+   TENDERED and TENDER_ACCEPTED both verified). `run-live-01` is still
+   there unsent (30 s gap baked in) - delete or ignore it. It was: `S01_BASELINE@TENDERED`, shipment
+   `10085485`, ADD + MODIFY, dry run clean. It has NOT been sent - the send
+   was held back for explicit authorisation because it changes real shipment
+   state on TS1. To send it:
+
+   ```
+   .\Send-Payloads.ps1 -RunId run-live-01
+   .\Verify-Ids.ps1 -Mode PostRun -RunId run-live-01
+   .\Publish-RunReport.ps1 -RunId run-live-01
+   .\tools\Probe-LoadDb.ps1 -ShipmentNumber 10085485     # should now show 310 TENDERED
+   ```
+
+   Expected sequence: ADD to `PCS.WM.I2.PAYLOAD`, the ADD-to-MODIFY gap,
+   load-id poll until `S10085485_1_1` appears in `SHPM_T`, `processTender`,
+   poll until `310`, then the MODIFY. `status-results.csv` records the
+   outcome verbatim. NOTE: `run-live-01` was generated with the old 30 s gap
+   baked into its manifest; the owner asked for **2 minutes** (2026-09-03),
+   so `timing.addToModifyDelaySeconds` is now 120 and any NEW run picks that
+   up. Regenerate rather than reuse `run-live-01` if the gap matters.
+
+   **Or use the UI** (`ui\Start-Harness.cmd`): Single test, tick
+   `S01_BASELINE`, status `TENDERED`, Send ADD. The status push happens in
+   the ADD phase (after the gap), the log streams it, and Send MODIFY unlocks
+   after the "I have verified" tick. Fixed today so the two-phase flow is
+   safe: the MODIFY phase re-reads `status-results.csv` and SKIPS any case
+   whose push failed in the ADD phase (previously it only knew about pushes
+   made in its own process, so the UI would have sent those MODIFYs).
+2. ~~A second case at `OPEN`~~ **DONE** - see above.
+3. ~~The UI end to end~~ **DONE** - every live run today went through the UI.
+   The full 32-case matrix has not been run as one batch yet; the owner wants
+   the payloads edited and the cases expanded first.
+
+Still open from before, unchanged: `expected_status` semantics and
+`S07_NEVER_ADDED`'s expectation; whether every scenario is meaningful at all
+four statuses; `STATUS_TEXT_226`; `SECOND_NUM` / `DATE_197` / non-139 PDCN
+slots; the id watermark near the top of its band.
+
 ## Status as of 2026-08-28 (later) - schema answers applied, matrix model
 
 Confirmed facts landed and are no longer treated as hints:
@@ -127,9 +437,12 @@ contain the TMS load tables, and no grant on it will ever produce them.**
    is a different system from PCS. Without it there is no load-id lookup, no
    carrier lookup and **no status verification of any kind** - every status
    push will report UNVERIFIED even when the API call succeeds.
-2. **The status API Basic auth token.** `Test-StatusApiTokenAvailable`
-   returns false - no `TMS_STATUS_API` credential and no
-   `TMS_STATUS_API_TOKEN`. Needed before any real TS1 call at all.
+2. ~~**The status API Basic auth token.**~~ **RESOLVED 2026-08-31.** The
+   owner supplied the token (from the working Postman call); it is stored as
+   the Credential Manager generic credential `TMS_STATUS_API` and
+   `Test-StatusApiTokenAvailable` returns true. Real TS1 calls are now
+   possible - but verification still reports UNVERIFIED until (1) is solved,
+   and a status push changes real shipment state, so a human still says go.
 
 ### A possible way round the database - worth asking about
 
@@ -550,8 +863,7 @@ Oracle config now points at `COMM_DTL`, and the envelope now carries the
 
 ## Nice-to-haves (not started)
 
-- [ ] Comparison reporter: join the LA and WM sides of a run (same scenario,
-      different shipment ids) against Oracle `compareColumns` and produce the
-      scenario-by-scenario diff that is the actual deliverable.
+- ~~Comparison reporter (LA vs WM)~~ **WITHDRAWN 2026-09-03** - the owner does
+  not want the LA-vs-WM comparison.
 - [ ] Datadog correlation helper: join `runlog.csv` to a Datadog CSV export on
       `LegacyShipNum` + UTC time window.

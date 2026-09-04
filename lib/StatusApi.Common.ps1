@@ -9,21 +9,23 @@
 #
 # ------------------------------------------------------------------ WARNINGS
 #
-# 1. The SystemLoadID lookup is NOT proven. The join path from the harness's
-#    8-digit shipment number to LD_LEG_ID runs through SHPM_T / LD_LEG_T /
-#    LD_LEG_DETL_T - and those tables DO NOT EXIST for the PCS_RO account
-#    (checked against the live database 2026-08-06, see CONTEXT.md). So
-#    Get-SystemLoadId cannot work through the current grant. It is written to
-#    fail LOUDLY and to say why, and -SystemLoadId overrides it for a
-#    shipment whose load id is known by hand. sql/explore-loadid.sql holds the
-#    read-only queries that would settle the join path; run them in SQL
-#    Developer under an account that can see the TMS tables.
+# 1. The SystemLoadID lookup, the status poll and the carrier read all go to
+#    the TMS LOAD database (config.loadDatabase - host 64.26.227.46, SID
+#    ABIQATM, user SUPPORT), which is a different Oracle instance from the
+#    PCS one in config.database. New-LoadDbReaders builds the three reader
+#    scriptblocks from that config; with no loadDatabase configured every
+#    reader is $null and the functions below fail LOUDLY / report UNVERIFIED
+#    rather than guess. -SystemLoadId / -CarrierCode remain the manual
+#    override. The readable object and the shipment column are discovered by
+#    tools/Probe-LoadDb.ps1 and written into config; until they are,
+#    SchemaKnown is false and New-LoadDbReaders says so.
 #
-# 2. PLANNED -> OPEN (ProcessLoadReturnToOpen) is UNVERIFIED. The only
-#    observed run returned HTTP 500 with a soapenv:Fault
-#    (Server.userException), with SystemPlanID set equal to SystemLoadID.
-#    Whether SystemPlanID is a separate identifier is an open question.
-#    processTenderAccept is confirmed working (200 OK against TS1).
+# 2. All four settable statuses are VERIFIED LIVE (2026-09-03), each by the
+#    CUR_OPTLSTAT_ID poll. The return-to-open operation is
+#    processLoadReturnToOpen (lower-case p, from config.statusApi.operations);
+#    the brief's ProcessLoadReturnToOpen is "not defined" on TS1, which is
+#    what the earlier 500 was. A 2xx from this service proves nothing - the
+#    probe got 200/no fault for load id 0 - so the poll stays the only proof.
 #
 # 3. Nothing here EVER logs the Authorization header, and no error text is
 #    ever shortened - a SOAP fault body is the entire diagnostic.
@@ -79,6 +81,7 @@ function Get-StatusApiSettings {
     $retry  = Get-Prop $s 'retry'  $null
     $verify = Get-Prop $s 'verify' $null
     $defs   = Get-Prop $s 'defaults' $null
+    $ops    = Get-Prop $s 'operations' $null
     return [pscustomobject]@{
         BaseUrl             = $baseUrl
         Environment         = [string](Get-Prop $s 'environment' 'UNKNOWN')
@@ -89,6 +92,15 @@ function Get-StatusApiSettings {
         BackoffMultiplier   = [double]$(if ($retry) { Get-Prop $retry 'backoffMultiplier' 2 }  else { 2 })
         VerifyTimeoutSeconds= [int]$(if ($verify) { Get-Prop $verify 'timeoutSeconds' 120 }   else { 120 })
         PollIntervalSeconds = [int]$(if ($verify) { Get-Prop $verify 'pollIntervalSeconds' 5 } else { 5 })
+        # How long to watch the status AFTER a case's last MODIFY (observation
+        # only - see Wait-StatusChangeAfterModify). 0 disables the watch.
+        AfterModifyObserveSeconds = [int]$(if ($verify) { Get-Prop $verify 'afterModifyObserveSeconds' 120 } else { 120 })
+        # The return-to-open operation's element and OperationName are
+        # configurable because TS1 rejected the brief's 'ProcessLoadReturnToOpen'
+        # as "not defined" (2026-09-03). tools/Probe-StatusApiOperation.ps1
+        # finds the right one without touching a real load.
+        ReturnToOpenElement       = [string]$(if ($ops -and $ops.PSObject.Properties['returnToOpen']) { Get-Prop $ops.returnToOpen 'element' 'ProcessLoadReturnToOpen' } else { 'ProcessLoadReturnToOpen' })
+        ReturnToOpenOperationName = [string]$(if ($ops -and $ops.PSObject.Properties['returnToOpen']) { Get-Prop $ops.returnToOpen 'operationName' 'ProcessLoadReturnToOpen' } else { 'ProcessLoadReturnToOpen' })
         # No CarrierCode here on purpose - see Resolve-CarrierCode.
         TenderAcceptedBy    = [string]$(if ($defs) { Get-Prop $defs 'tenderAcceptedBy' 'Test' } else { 'Test' })
         # SystemPlanID is the constant 9999 for every load: not derived, not
@@ -155,7 +167,13 @@ function New-StatusApiEnvelope {
         [Parameter(Mandatory = $true)][string] $SystemLoadId,
         [string] $SystemPlanId = '',
         [string] $CarrierCode = '',
-        [string] $TenderAcceptedBy = 'Test'
+        [string] $TenderAcceptedBy = 'Test',
+        # The return-to-open names, from config.statusApi.operations.returnToOpen.
+        # 'ProcessLoadReturnToOpen' (the brief's spelling) is what TS1 rejected
+        # as "Operation name ... is not defined" on 2026-09-03, so the real
+        # name has to come from outside this file.
+        [string] $ReturnToOpenElement = 'ProcessLoadReturnToOpen',
+        [string] $ReturnToOpenOperationName = 'ProcessLoadReturnToOpen'
     )
     $nl = "`r`n"
     # No carrier default, ever. See Resolve-CarrierCode for why: accepting
@@ -209,19 +227,23 @@ function New-StatusApiEnvelope {
         }
         'ProcessLoadReturnToOpen' {
             $plan = $SystemPlanId
+            $el = $ReturnToOpenElement
+            if (-not $el) { $el = 'ProcessLoadReturnToOpen' }
+            $opName = $ReturnToOpenOperationName
+            if (-not $opName) { $opName = $el }
             return (@(
                 '<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope">',
                 '  <soap:Header />',
                 '  <soap:Body>',
-                '    <ns0:ProcessLoadReturnToOpen xmlns:ns0="http://www.i2.com/cis">',
+                ('    <ns0:{0} xmlns:ns0="http://www.i2.com/cis">' -f $el),
                 '      <ns0:ApiHeader>',
-                '        <ns0:OperationName>ProcessLoadReturnToOpen</ns0:OperationName>',
+                ('        <ns0:OperationName>{0}</ns0:OperationName>' -f $opName),
                 '      </ns0:ApiHeader>',
                 '      <ns0:LoadPlan>',
                 ('        <ns0:SystemLoadID>{0}</ns0:SystemLoadID>' -f $SystemLoadId),
                 ('        <ns0:SystemPlanID>{0}</ns0:SystemPlanID>' -f $plan),
                 '      </ns0:LoadPlan>',
-                '    </ns0:ProcessLoadReturnToOpen>',
+                ('    </ns0:{0}>' -f $el),
                 '  </soap:Body>',
                 '</soap:Envelope>') -join $nl)
         }
@@ -393,8 +415,12 @@ function Invoke-StatusApiOperation {
     $plan = $SystemPlanId
     if (-not $plan) { $plan = [string]$Settings.SystemPlanId }
 
+    $rtoEl = ''; $rtoOp = ''
+    if ($Settings.PSObject.Properties['ReturnToOpenElement']) { $rtoEl = [string]$Settings.ReturnToOpenElement }
+    if ($Settings.PSObject.Properties['ReturnToOpenOperationName']) { $rtoOp = [string]$Settings.ReturnToOpenOperationName }
     $body = New-StatusApiEnvelope -Operation $Operation -SystemLoadId $SystemLoadId `
-                -SystemPlanId $plan -CarrierCode $carrier -TenderAcceptedBy $by
+                -SystemPlanId $plan -CarrierCode $carrier -TenderAcceptedBy $by `
+                -ReturnToOpenElement $rtoEl -ReturnToOpenOperationName $rtoOp
 
     # Resolve the token once, and only when a real call is about to happen.
     $tok = $Token
@@ -493,34 +519,51 @@ function Get-SystemLoadId {
         The APIs key on SystemLoadID, not on the 8-digit shipment number the
         harness generates, so every transition needs a DB lookup first.
 
-        THIS CANNOT WORK THROUGH THE CURRENT GRANT. The join path runs through
-        SHPM_T / LD_LEG_T / LD_LEG_DETL_T, and none of those are visible to
-        PCS_RO (verified against the live database 2026-08-06 - see
-        CONTEXT.md). Rather than guess a query that would fail with ORA-00942
-        mid-run, this fails immediately and says so.
-
-        -LoadIdReader injects the lookup once someone has an account that can
-        see the TMS tables: a scriptblock taking the shipment number and
-        returning the load id, '' for not found, or throwing.
+        The lookup lives in the TMS LOAD database, not the PCS one: PCS_RO on
+        ORAT cannot see any load data (settled 2026-08-28). -LoadIdReader is
+        the scriptblock New-LoadDbReaders builds from config.loadDatabase; it
+        takes the shipment number and returns the load id(s), nothing for not
+        found, or throws. With no reader this fails immediately and says so
+        rather than emitting a query that would die mid-run.
 
         A missing load id means THE ADD DID NOT PROCESS. That is reported as
-        such, never as an API failure.
+        such, never as an API failure. The ADD is asynchronous (MQ -> PCS ->
+        Logic App -> TMS), so when -Settings is given the lookup POLLS for the
+        load to appear, up to the verify timeout, before concluding that.
+        Without -Settings it is a single read.
     #>
     param(
         [Parameter(Mandatory = $true)][string] $ShipmentNumber,
         [scriptblock] $LoadIdReader,
-        $Config
+        $Config,
+        $Settings,
+        [scriptblock] $Sleeper
     )
     if (-not $LoadIdReader) {
-        throw ("cannot resolve SystemLoadID for shipment ${ShipmentNumber}: the join path needs LD_LEG_T / " +
-               "LD_LEG_DETL_T, which the PCS_RO account cannot see (verified 2026-08-06, see CONTEXT.md). " +
-               "Run sql/explore-loadid.sql under an account with TMS visibility to settle the join, then pass " +
-               "-LoadIdReader, or supply -SystemLoadId for this shipment.")
+        throw ("cannot resolve SystemLoadID for shipment ${ShipmentNumber}: no load database reader is configured. " +
+               "The load id lives in the TMS database (config.json loadDatabase), not in PCS. Fill in " +
+               "loadDatabase.loadObject / shipmentColumn (tools\Probe-LoadDb.ps1 finds them) so New-LoadDbReaders " +
+               "can build the lookup, or supply -SystemLoadId for this shipment.")
     }
-    $ids = @(& $LoadIdReader $ShipmentNumber | Where-Object { "$_" -ne '' })
-    if ($ids.Count -eq 0) {
-        throw ("no load id found for shipment ${ShipmentNumber} - the ADD did not process. " +
-               "This is an ADD failure, not a status API failure.")
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $deadlineMs = 0
+    $intervalS = 5
+    if ($Settings) {
+        $deadlineMs = [double]$Settings.VerifyTimeoutSeconds * 1000
+        $intervalS = [int]$Settings.PollIntervalSeconds
+    }
+    $polls = 0
+    while ($true) {
+        $polls++
+        $ids = @(& $LoadIdReader $ShipmentNumber | Where-Object { "$_" -ne '' })
+        if ($ids.Count -gt 0) { break }
+        if ($sw.Elapsed.TotalMilliseconds -ge $deadlineMs) {
+            $waited = ''
+            if ($deadlineMs -gt 0) { $waited = " after $polls poll(s) over $([int]($sw.Elapsed.TotalSeconds))s" }
+            throw ("no load id found for shipment ${ShipmentNumber}${waited} - the ADD did not process (or has not " +
+                   "reached TMS yet). This is an ADD failure, not a status API failure.")
+        }
+        if ($Sleeper) { & $Sleeper $intervalS } else { Start-Sleep -Seconds $intervalS }
     }
     if ($ids.Count -gt 1) {
         throw ("shipment ${ShipmentNumber} resolved to $($ids.Count) load ids ($($ids -join ', ')) - " +
@@ -555,10 +598,10 @@ function Resolve-CarrierCode {
     )
     if ($CarrierCode) { return $CarrierCode.Trim() }
     if (-not $CarrierReader) {
-        throw ("cannot resolve the carrier for shipment ${ShipmentNumber} (load id ${SystemLoadId}): reading the " +
-               "carrier column needs the load-leg object, which the PCS_RO account cannot see. There is no default " +
+        throw ("cannot resolve the carrier for shipment ${ShipmentNumber} (load id ${SystemLoadId}): no load database " +
+               "carrier reader is configured (config.json loadDatabase.carrierColumn). There is no default " +
                "carrier by design - sending a hardcoded one could accept against the wrong carrier. Supply " +
-               "-CarrierCode explicitly, or settle the readable object with sql/explore-loadid.sql.")
+               "-CarrierCode explicitly, or identify the carrier column with tools\Probe-LoadDb.ps1.")
     }
     $c = ''
     try { $c = [string](& $CarrierReader $SystemLoadId) } catch {
@@ -570,6 +613,139 @@ function Resolve-CarrierCode {
                "A load with no carrier cannot be tender-accepted, and this harness will not invent one.")
     }
     return $c
+}
+
+# ------------------------------------------------------------------ load db readers
+function New-LoadDbReaders {
+    <#
+        The three reader scriptblocks Set-ShipmentStatus needs, built from
+        config.loadDatabase and closed over one resolved password:
+
+          LoadIdReader  (shipment number) -> load id(s)      loadIdSql
+          StatusReader  (shipment number) -> CUR_OPTLSTAT_ID statusSql
+          CarrierReader (load id)         -> carrier code    carrierSql
+
+        Returns $null when no load database is configured at all - the
+        caller then runs reader-less and everything reports UNVERIFIED, as
+        before. Throws when it IS configured but the object / shipment column
+        are still blank, because a half-configured database is a mistake to
+        surface, not a state to silently degrade from.
+
+        The shipment number is turned into the stored key through
+        shipmentKeyFormat (S<8 digits>_1_1 per the owner) before it is bound.
+        Every query runs through Invoke-DbQuery with exactly one bind; nothing
+        is interpolated into SQL text at call time.
+
+        -QueryInvoker is the test seam (see Invoke-DbQuery); with it no
+        password is resolved and no JVM starts.
+    #>
+    param(
+        [Parameter(Mandatory = $true)] $Config,
+        [string] $HarnessRoot = '',
+        [string] $Password = '',
+        [scriptblock] $QueryInvoker
+    )
+    $s = Get-LoadDbSettings -Config $Config
+    if (-not $s) { return $null }
+    if (-not $s.SchemaKnown) {
+        throw ("config.json loadDatabase points at $($s.User)@$($s.JdbcUrl) but neither loadObject / shipmentColumn " +
+               "nor queries.loadIdSql / queries.statusSql are filled in, so no lookup can be built. Run " +
+               "tools\Probe-LoadDb.ps1 to confirm the join, then fill them in.")
+    }
+    # Resolve the password ONCE, up front - so a prompt happens before the
+    # first ADD goes out rather than in the middle of a run.
+    $pw = $Password
+    if (-not $QueryInvoker) { $pw = Get-LoadDbPassword -Settings $s -Password $Password }
+
+    # NO CLOSURES HERE. A .GetNewClosure() scriptblock is bound to a dynamic
+    # module whose scope chain is module -> global, so a library function
+    # dot-sourced into a SCRIPT's scope (which is what `& .\Send-Payloads.ps1`
+    # and the UI's runspace do) is invisible from inside it: the first live
+    # run failed with "ConvertTo-LoadDbShipmentKey is not recognized". It
+    # passed the tests only because `powershell -File` puts the libraries in
+    # the global scope. So the reader state is parked in a registry in this
+    # library's own scope and each reader is an UNBOUND scriptblock that just
+    # calls Invoke-LoadDbReader by name - resolved in the caller's scope
+    # chain, where the library lives, in every launch mode.
+    $id = [guid]::NewGuid().ToString('N')
+    $script:HarnessLoadDbReaderSets[$id] = @{
+        Settings = $s; Password = $pw; Config = $Config; HarnessRoot = $HarnessRoot; QueryInvoker = $QueryInvoker
+    }
+    $loadIdReader = [scriptblock]::Create("param([string]`$ShipmentNumber) Invoke-LoadDbReader -Id '$id' -Kind LoadId -Arg `$ShipmentNumber")
+    $statusReader = [scriptblock]::Create("param([string]`$ShipmentNumber) Invoke-LoadDbReader -Id '$id' -Kind Status -Arg `$ShipmentNumber")
+    $carrierReader = $null
+    if ($s.CarrierSql) {
+        $carrierReader = [scriptblock]::Create("param([string]`$SystemLoadId) Invoke-LoadDbReader -Id '$id' -Kind Carrier -Arg `$SystemLoadId")
+    }
+
+    $what = $s.LoadObject
+    if (-not $what) { $what = 'explicit queries' }
+    return [pscustomobject]@{
+        Settings      = $s
+        LoadIdReader  = $loadIdReader
+        StatusReader  = $statusReader
+        CarrierReader = $carrierReader
+        Description   = "$($s.User)@$($s.JdbcUrl) via $what, key $($s.ShipmentKeyFormat)"
+        Id            = $id
+    }
+}
+
+# Reader state, keyed by the id baked into each reader scriptblock. Lives in
+# the library's scope so it is reachable wherever the library is.
+if (-not (Test-Path 'variable:script:HarnessLoadDbReaderSets')) { $script:HarnessLoadDbReaderSets = @{} }
+
+function Invoke-LoadDbReader {
+    <#
+        The body of every load-database reader. -Kind LoadId and Status take
+        the 8-digit shipment number and bind the templated key; Carrier takes
+        the load id. One bind, one query, first column back.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string] $Id,
+        [Parameter(Mandatory = $true)][ValidateSet('LoadId', 'Status', 'Carrier')][string] $Kind,
+        [Parameter(Mandatory = $true)][string] $Arg
+    )
+    $st = $script:HarnessLoadDbReaderSets[$Id]
+    if (-not $st) { throw "load database reader '$Id' is not registered in this session - New-LoadDbReaders must run in the same process" }
+    $s = $st.Settings
+
+    function Get-FirstValue { param($Row)
+        $p = @($Row.PSObject.Properties)
+        if ($p.Count -eq 0) { return '' }
+        $v = $p[0].Value
+        if ($null -eq $v) { return '' }
+        return ([string]$v).Trim()
+    }
+
+    switch ($Kind) {
+        'LoadId' {
+            $key = ConvertTo-LoadDbShipmentKey -Settings $s -ShipmentNumber $Arg
+            $res = Invoke-DbQuery -Settings $s -Sql $s.LoadIdSql -Binds @($key) -Password $st.Password `
+                        -Config $st.Config -HarnessRoot $st.HarnessRoot -Invoker $st.QueryInvoker
+            return @($res.Rows | ForEach-Object { Get-FirstValue $_ } | Where-Object { $_ -ne '' })
+        }
+        'Status' {
+            $key = ConvertTo-LoadDbShipmentKey -Settings $s -ShipmentNumber $Arg
+            $res = Invoke-DbQuery -Settings $s -Sql $s.StatusSql -Binds @($key) -Password $st.Password `
+                        -Config $st.Config -HarnessRoot $st.HarnessRoot -Invoker $st.QueryInvoker
+            if ($res.RowCount -eq 0) { return '' }
+            if ($res.RowCount -gt 1) {
+                throw ("shipment ${Arg} (key '$key') matches $($res.RowCount) rows - ambiguous, refusing to pick one " +
+                       "to read the status from")
+            }
+            return (Get-FirstValue $res.Rows[0])
+        }
+        'Carrier' {
+            if (-not $s.CarrierSql) { throw 'no carrier query is configured (config.json loadDatabase.carrierColumn / queries.carrierSql)' }
+            $res = Invoke-DbQuery -Settings $s -Sql $s.CarrierSql -Binds @($Arg) -Password $st.Password `
+                        -Config $st.Config -HarnessRoot $st.HarnessRoot -Invoker $st.QueryInvoker
+            if ($res.RowCount -eq 0) { return '' }
+            if ($res.RowCount -gt 1) {
+                throw ("load ${Arg} matches $($res.RowCount) rows - ambiguous, refusing to pick a carrier")
+            }
+            return (Get-FirstValue $res.Rows[0])
+        }
+    }
 }
 
 # ------------------------------------------------------------------ verify
@@ -599,8 +775,9 @@ function Wait-ShipmentStatus {
     if (-not $StatusReader) {
         return [pscustomobject]@{
             Reached = 'UNVERIFIED'; Ok = $false; ElapsedMs = 0; Polls = 0
-            Error = ("cannot verify status for shipment ${ShipmentNumber}: reading CUR_OPTLSTAT_ID needs the " +
-                     "load-leg object, which PCS_RO cannot see. The HTTP response alone is not proof of success.")
+            Error = ("cannot verify status for shipment ${ShipmentNumber}: no load database status reader is " +
+                     "configured (config.json loadDatabase), so CUR_OPTLSTAT_ID cannot be read. " +
+                     "The HTTP response alone is not proof of success.")
         }
     }
     $waiting = @()
@@ -612,7 +789,18 @@ function Wait-ShipmentStatus {
     $seen = ''
     while ($true) {
         $polls++
-        $raw = [string](& $StatusReader $ShipmentNumber)
+        # A reader that THROWS (ORA- error, JVM failure, ambiguous rows) is a
+        # failed verification with the error verbatim - not an exception out
+        # of the runner, which would abort every other scenario in the run.
+        $raw = ''
+        try { $raw = [string](& $StatusReader $ShipmentNumber) }
+        catch {
+            $sw.Stop()
+            return [pscustomobject]@{
+                Reached = 'UNVERIFIED'; Ok = $false; ElapsedMs = [int]$sw.ElapsedMilliseconds; Polls = $polls
+                Error = ("status read failed for shipment ${ShipmentNumber} (poll $polls): $($_.Exception.Message)")
+            }
+        }
         # The reader may hand back a raw CUR_OPTLSTAT_ID or an already-decoded
         # name; a bare number is decoded through the confirmed map.
         if ($raw -match '^\s*\d+\s*$') { $seen = ConvertFrom-StatusId -Settings $Settings -StatusId $raw }
@@ -651,6 +839,63 @@ function Wait-ShipmentStatus {
         }
         if ($Sleeper) { & $Sleeper $Settings.PollIntervalSeconds }
         else { Start-Sleep -Seconds $Settings.PollIntervalSeconds }
+    }
+}
+
+function Wait-StatusChangeAfterModify {
+    <#
+        OBSERVE, do not judge: after a case's last MODIFY has gone out, watch
+        CUR_OPTLSTAT_ID for up to $Settings.AfterModifyObserveSeconds and
+        report where the load ended up. Stops early the moment the status is
+        no longer $RequiredStatus (the interesting event), otherwise reports
+        it held for the whole window.
+
+        This exists because the first live runs (2026-09-03) showed the
+        status REGRESSING after the MODIFY - TENDERED went back to PLANNED,
+        TENDER_ACCEPTED back to TENDERED. Whether that is expected TMS
+        behaviour is the owner's call; the harness's job is to record it per
+        case, verbatim, next to the status it had pushed to.
+
+        Returns { Observed; Changed; Ok; ElapsedMs; Polls; Error }. Ok is
+        "the read worked", not "the status held" - Changed carries that.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string] $ShipmentNumber,
+        [Parameter(Mandatory = $true)][string] $RequiredStatus,
+        [Parameter(Mandatory = $true)] $Settings,
+        [scriptblock] $StatusReader,
+        [scriptblock] $Sleeper
+    )
+    $required = $RequiredStatus.Trim().ToUpper()
+    if (-not $StatusReader) {
+        return [pscustomobject]@{ Observed = 'UNVERIFIED'; Changed = $false; Ok = $false; ElapsedMs = 0; Polls = 0
+                                  Error = "no load database status reader - the status after the MODIFY cannot be read" }
+    }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $windowMs = [double]$Settings.AfterModifyObserveSeconds * 1000
+    $polls = 0
+    $seen = ''
+    while ($true) {
+        $polls++
+        try { $raw = [string](& $StatusReader $ShipmentNumber) }
+        catch {
+            $sw.Stop()
+            return [pscustomobject]@{ Observed = 'UNVERIFIED'; Changed = $false; Ok = $false; ElapsedMs = [int]$sw.ElapsedMilliseconds
+                                      Polls = $polls; Error = "status read failed after the MODIFY (poll $polls): $($_.Exception.Message)" }
+        }
+        if ($raw -match '^\s*\d+\s*$') { $seen = ConvertFrom-StatusId -Settings $Settings -StatusId $raw }
+        elseif ($raw.Trim() -eq '') { $seen = 'NOT FOUND' }
+        else { $seen = $raw.Trim().ToUpper() }
+
+        if ($seen -ne $required) {
+            $sw.Stop()
+            return [pscustomobject]@{ Observed = $seen; Changed = $true; Ok = $true; ElapsedMs = [int]$sw.ElapsedMilliseconds; Polls = $polls; Error = '' }
+        }
+        if ($sw.Elapsed.TotalMilliseconds -ge $windowMs) {
+            $sw.Stop()
+            return [pscustomobject]@{ Observed = $seen; Changed = $false; Ok = $true; ElapsedMs = [int]$sw.ElapsedMilliseconds; Polls = $polls; Error = '' }
+        }
+        if ($Sleeper) { & $Sleeper $Settings.PollIntervalSeconds } else { Start-Sleep -Seconds $Settings.PollIntervalSeconds }
     }
 }
 
@@ -794,9 +1039,21 @@ function Set-ShipmentStatus {
     # PLANNED: no API call at all - a shipment lands there after its ADD. It
     # is still VERIFIED though: "no call needed" is not the same as "assume it
     # worked", and a shipment that is not at 305 after its ADD is exactly the
-    # kind of thing this run exists to catch.
+    # kind of thing this run exists to catch. The load id is resolved here
+    # too (2026-09-03: the owner saw it blank for every PLANNED case) - it is
+    # the proof the ADD created a load, and the regression CSV needs it.
     if ($plan.Count -eq 0) {
         if ($StatusReader) {
+            if (-not $result.SystemLoadId -and $LoadIdReader) {
+                try { $result.SystemLoadId = Get-SystemLoadId -ShipmentNumber $ShipmentNumber -LoadIdReader $LoadIdReader `
+                                                -Config $Config -Settings $Settings -Sleeper $Sleeper }
+                catch {
+                    $sw.Stop()
+                    $result.Error = "$($_.Exception.Message)"
+                    $result.ElapsedMs = [int]$sw.ElapsedMilliseconds
+                    return $result
+                }
+            }
             $v = Wait-ShipmentStatus -ShipmentNumber $ShipmentNumber -TargetStatus $target `
                     -Settings $Settings -StatusReader $StatusReader -Sleeper $Sleeper
             $sw.Stop()
@@ -812,14 +1069,15 @@ function Set-ShipmentStatus {
         $result.StatusReached = 'UNVERIFIED'
         $result.Ok = $false
         $result.Error = ("shipment ${ShipmentNumber} should already be $target after its ADD, but the status " +
-                         "cannot be read (the load-leg object is not visible to PCS_RO). Reporting UNVERIFIED " +
-                         "rather than assuming it landed.")
+                         "cannot be read (no load database status reader - config.json loadDatabase). Reporting " +
+                         "UNVERIFIED rather than assuming it landed.")
         $result.ElapsedMs = [int]$sw.ElapsedMilliseconds
         return $result
     }
 
     if (-not $result.SystemLoadId) {
-        try { $result.SystemLoadId = Get-SystemLoadId -ShipmentNumber $ShipmentNumber -LoadIdReader $LoadIdReader -Config $Config }
+        try { $result.SystemLoadId = Get-SystemLoadId -ShipmentNumber $ShipmentNumber -LoadIdReader $LoadIdReader `
+                                        -Config $Config -Settings $Settings -Sleeper $Sleeper }
         catch {
             $sw.Stop()
             $result.Error = "$($_.Exception.Message)"

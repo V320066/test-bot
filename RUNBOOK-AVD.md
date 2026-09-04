@@ -82,6 +82,24 @@ Get-ChildItem 'C:\...\sqldeveloper' -Recurse -Filter 'ojdbc*.jar'
   emit a `.sql` file to run in SQL Developer; export the result grid as CSV
   and feed it back with `-ResultsCsv`. Quick-Test prints its query.
 
+### c2. Wire the TMS load database (needed for any status push)
+
+`config.json loadDatabase` already points at the TMS test instance
+(`SUPPORT@64.26.227.46:1521`, SID `ABIQATM`) and reuses the driver and JRE
+from step c. The only thing to add is the password, once:
+
+```powershell
+cmdkey /generic:TMS_LOAD_DB /user:SUPPORT /pass      # prompts; stored in Credential Manager
+.\tools\Probe-LoadDb.ps1 -ShipmentNumber <an 8-digit shipment that exists in TMS>
+```
+
+The probe is read-only. It must show the four tables visible, the
+`SHPM_NUM` format matching `S<8 digits>_1_1`, and the shipment resolving to
+**exactly one** load id with a status the map can name. If the key format it
+prints differs, change `loadDatabase.shipmentKeyFormat` to match. Nothing
+else needs configuring: `Set-ShipmentStatus.ps1` and `Send-Payloads.ps1` pick
+the readers up from config.
+
 ### d. Smoke test, in order
 
 ```powershell
@@ -109,12 +127,19 @@ Get-ChildItem 'C:\...\sqldeveloper' -Recurse -Filter 'ojdbc*.jar'
 .\New-ShipmentIds.ps1 -Count 40                      # verified-absent id pool
 .\Generate-Payloads.ps1                              # scenarios.csv -> out\<RunId>\
 .\Test-Payload.ps1  -RunId <RunId>                   # REQUIRED - proves the payloads
-.\Verify-Ids.ps1    -Mode PreFlight -RunId <RunId>   # ids must not exist yet
+.\Verify-Ids.ps1    -Mode PreFlight -RunId <RunId>   # REQUIRED - ids absent in PCS AND TMS; Send-Payloads refuses ADDs without it
 .\Send-Payloads.ps1 -RunId <RunId> -DryRun           # walk it first
-.\Send-Payloads.ps1 -RunId <RunId>
-.\Verify-Ids.ps1    -Mode PostRun  -RunId <RunId>    # ADDed ids must exist now
+.\Send-Payloads.ps1 -RunId <RunId> -MsgTypes ADD     # all ADDs, settle, push every case; writes results\<date-time>.csv
+#   ...check the CSV (shipment id, load id, status after ADD, status reached), then:
+.\Send-Payloads.ps1 -RunId <RunId> -MsgTypes MODIFY,MODIFY2 -Resume   # all MODIFYs, settle, status after MODIFY into the same CSV
+.\Verify-Ids.ps1    -Mode PostRun  -RunId <RunId>    # ADDed ids must now be shipments in TMS (the PCS log does not see the WM route)
+.\Publish-RunReport.ps1 -RunId <RunId>               # the .xlsx
 .\Report-ShipmentIds.ps1 -CheckDb                    # what was used, for what
 ```
+
+Or the same through `ui\Start-Harness.cmd`, Regression mode: Send ADD, read
+the CSV, tick, Send MODIFY. The `PassFail` column in the CSV is yours; the
+harness never writes it and keeps whatever you type when it updates the file.
 
 ### Never reusing a shipment id
 

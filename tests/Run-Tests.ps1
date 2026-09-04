@@ -76,6 +76,12 @@ function New-TestConfig {
     $cfg.database.javaExe = ''
     $cfg.timing.addToModifyDelaySeconds = 0
     $cfg.timing.scenarioGapSeconds = 0
+    # No settle waits in tests, and NO load database: a configured one would
+    # make Send-Payloads resolve the SUPPORT password (and prompt for it on a
+    # box without the credential). tests/15 opts back in from config.json.
+    if ($cfg.timing.PSObject.Properties['addSettleSeconds'])   { $cfg.timing.addSettleSeconds = 0 }
+    if ($cfg.timing.PSObject.Properties['batchSettleSeconds']) { $cfg.timing.batchSettleSeconds = 0 }
+    if ($cfg.PSObject.Properties['loadDatabase']) { $cfg.loadDatabase.host = '' }
     $cfg.idAllocation.start = 90000001
     if ($Mutate) { & $Mutate $cfg }
     $path = Join-Path $script:TestTmp $Name

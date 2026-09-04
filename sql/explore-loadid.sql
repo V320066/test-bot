@@ -1,14 +1,25 @@
 -- explore-loadid.sql
 --
+-- ANSWERED 2026-09-03 - kept as the record of how. The load data is in the
+-- TMS database (SUPPORT@64.26.227.46:1521, SID ABIQATM), not in ORAT, and
+-- the owner's own query gave the join:
+--
+--   SHPM_T A JOIN LD_LEG_DETL_T B ON A.SHPM_ID = B.SHPM_ID
+--            JOIN LD_LEG_T      C ON B.LD_LEG_ID = C.LD_LEG_ID
+--   A.SHPM_NUM = 'S_<8 digits>_1_1'   C.CUR_OPTLSTAT_ID   C.CARR_CD
+--
+-- The live equivalents of Q1-Q5 now run automatically through
+-- tools/Probe-LoadDb.ps1, and the harness queries are in config.json
+-- loadDatabase.queries. Use this file only if you prefer SQL Developer.
+--
 -- FIVE READ-ONLY QUERIES. Nothing here writes, locks or commits.
 -- Run them in order - each one's output tells you what to substitute into the
--- next. Paste the results back and the harness can be wired up.
+-- next.
 --
--- Run these under an account that can SEE THE TMS LOAD TABLES. PCS_RO cannot:
--- verified against the live database on 2026-08-28, not one of LD_LEG_ID,
--- CUR_OPTLSTAT_ID, CARR_CD, SHPM_ID, SCAC, CARRIER_CODE (or 19 other
--- variants) is visible to it. Only MSG_ID matched, which is the COMM_DTL
--- column already in use. That is why these have to be run by hand.
+-- Run these against the TMS database, not ORAT. PCS_RO on ORAT cannot see
+-- any of it: verified 2026-08-28, not one of LD_LEG_ID, CUR_OPTLSTAT_ID,
+-- CARR_CD, SHPM_ID, SCAC, CARRIER_CODE (or 19 other variants) is visible
+-- there. Only MSG_ID matched, which is the COMM_DTL column already in use.
 --
 -- ===========================================================================
 -- ALREADY CONFIRMED - do not spend time re-deriving these

@@ -340,6 +340,25 @@ $workScript = {
 
             if ($Sync['Cancelled']) { Send-Line 'Cancelled before sending.'; return }
 
+            # Guardrail 13: none of the run's shipment numbers may already
+            # exist - in PCS (COMM_DTL) or as a shipment in TMS (SHPM_T). A
+            # failure here stops the phase before anything reaches the queue;
+            # Send-Payloads would refuse without a passing PreFlight anyway.
+            $Sync['Phase'] = 'Checking shipment ids'
+            Send-Line ''
+            Send-Line '=== Verify-Ids (PreFlight - every id must be absent in PCS and TMS) ==='
+            try {
+                & (Join-Path $RepoRoot 'Verify-Ids.ps1') -ConfigPath $Opts.ConfigPath `
+                    -OutRoot $Opts.OutRoot -Mode PreFlight -RunId $Opts.RunId 6>&1 |
+                    ForEach-Object { Send-Line ([string]$_) }
+            } catch {
+                Send-Line "PreFlight FAILED - nothing sent: $($_.Exception.Message)"
+                Send-Line 'Start a new run to get fresh shipment ids.'
+                return
+            }
+
+            if ($Sync['Cancelled']) { Send-Line 'Cancelled before sending.'; return }
+
             $Sync['Phase'] = 'Sending ADDs'
             Send-Line ''
             Send-Line '=== Send-Payloads (ADD only) ==='
@@ -501,7 +520,9 @@ $timer.Add_Tick({
         if ($sync['AddDone'] -and -not $sync['Cancelled']) {
             $chkVerified.Enabled = $true
             Write-UiLog ''
-            Write-UiLog 'ADD phase complete. The interim report above lists every shipment id against its test name.'
+            Write-UiLog 'ADD phase complete. The interim report above lists every shipment id against its test name,'
+            Write-UiLog 'and the regression CSV (path in the log above, under results\) has the load id, the status after'
+            Write-UiLog 'ADD and the status reached per case. Check them, then tick the box to enable Send MODIFY.'
             Write-UiLog 'Check them, then tick the box at the bottom to unlock Send MODIFY.'
         }
         Update-ModifyGate
@@ -697,10 +718,32 @@ $form.Add_Shown({
             Write-UiLog 'Status API token : not needed - every scenario is PLANNED-only.'
         }
         Write-UiLog "Status API       : $($st.Environment)  plan id $($st.SystemPlanId)"
-        Write-UiLog 'NOTE: OPEN is still formally unverified, and TENDER_ACCEPTED needs a carrier read'
-        Write-UiLog '      from the load - both are blocked on a DB grant. See TODO.md.'
+        Write-UiLog "Operations       : processTender / processTenderAccept / $($st.ReturnToOpenOperationName) - all four statuses verified live 2026-09-03."
+        Write-UiLog 'NOTE: the status after each MODIFY is read and reported (Status After MODIFY column, and the regression'
+        Write-UiLog '      CSV) - informational only; a move off the pushed status is recorded, not failed.'
     } catch {
         Write-UiLog "Status API: $($_.Exception.Message)"
+    }
+
+    # The TMS load database: where the load id, the status poll and the
+    # carrier come from. Without it every push reports UNVERIFIED and its
+    # MODIFY is skipped, so say so up front rather than after the ADDs.
+    try {
+        $ld = Get-LoadDbSettings -Config $cfg
+        if (-not $ld) {
+            Write-UiLog 'Load database    : NOT configured (config.json loadDatabase) - status pushes will be UNVERIFIED'
+        } else {
+            Write-UiLog "Load database    : $($ld.User)@$($ld.JdbcUrl)"
+            if (Test-LoadDbPasswordAvailable -Settings $ld) {
+                Write-UiLog "Load DB credential: resolved (env or Credential Manager '$($ld.CredentialTarget)')."
+            } else {
+                Write-UiLog 'Load DB credential: NOT resolvable - the ADD phase will prompt, or set it with:'
+                Write-UiLog "  cmdkey /generic:$($ld.CredentialTarget) /user:$($ld.User) /pass"
+            }
+            if (-not $ld.SchemaKnown) { Write-UiLog 'Load database    : queries not configured - run tools\Probe-LoadDb.ps1. See TODO.md.' }
+        }
+    } catch {
+        Write-UiLog "Load database: $($_.Exception.Message)"
     }
     Write-UiLog ''
     Write-UiLog 'Ready. Tick the scenarios to run, then Run ADD + Push Status.'

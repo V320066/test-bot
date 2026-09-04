@@ -266,6 +266,11 @@ It 'Results rolls messages up per test case and Errors keeps fault text verbatim
     Set-Content -Encoding ASCII -Path (Join-Path $script:RunF 'status-results.csv') -Value @(
         'ScenarioId,TestCaseId,Status,QueueLabel,LegacyShipNum,SystemLoadId,RequiredStatus,StatusReached,Ok,ElapsedMs,Error',
         'S1,S1@TENDERED,TENDERED,WM,10000001,23354896,TENDERED,TENDERED,True,1200,')
+    # After S1's MODIFY the load fell back to PLANNED - the observation the
+    # live runs of 2026-09-03 produced. Reported, never a verdict.
+    Set-Content -Encoding ASCII -Path (Join-Path $script:RunF 'status-after-modify.csv') -Value @(
+        'TimestampUtc,RunId,ScenarioId,TestCaseId,Status,QueueLabel,LegacyShipNum,LastMsgType,RequiredStatus,StatusAfterModify,Changed,Ok,ObservedMs,Polls,Error',
+        '2026-09-03T16:20:00Z,run-F,S1,S1@TENDERED,TENDERED,WM,10000001,MODIFY,TENDERED,PLANNED,True,True,47000,10,')
 
     & $pub -ConfigPath $TestConfig -OutRoot $script:OutRootA -RunId 'run-F' -ReportDir $repDir 6>$null
     $book = @(Get-ChildItem -Path $repDir -Filter 'report-run-F-*.xlsx')[0]
@@ -279,6 +284,9 @@ It 'Results rolls messages up per test case and Errors keeps fault text verbatim
     Assert-True ($rTexts -contains 'PASS') 'the clean case reads PASS'
     Assert-True ($rTexts -contains 'FAIL') 'the broken case reads FAIL'
     Assert-True ($rTexts -contains 'TENDERED') 'the status it reached is reported'
+    Assert-True ($rTexts -contains 'Status After MODIFY') 'the post-MODIFY observation has its own column'
+    Assert-True ($rTexts -contains 'PLANNED (changed after 47s)') 'where the load ended up, and when it moved'
+    Assert-True ($rTexts -contains 'PASS') 'a changed status after the MODIFY is an observation, not a failure'
     # A test case is scenario@status, so both halves must be on the row.
     Assert-True ($rTexts -contains 'S1@TENDERED') 'the case id names scenario and status'
     Assert-True ($rTexts -contains 'S2@OPEN') 'the other case too'
@@ -295,7 +303,7 @@ It 'Results rolls messages up per test case and Errors keeps fault text verbatim
 
     # Summary (sheet1): environment and pass/fail counts.
     $sTexts = @(Get-SheetCellTexts -Path $book.FullName -EntryName 'xl/worksheets/sheet1.xml')
-    foreach ($want in @('Queue manager', 'Channel', 'Test cases passed', 'Test cases failed', 'Result')) {
+    foreach ($want in @('Queue manager', 'Channel', 'Test cases passed', 'Test cases failed', 'Result', 'Status changed after MODIFY')) {
         Assert-True ($sTexts -contains $want) "Summary reports '$want'"
     }
     Assert-True ($sTexts -contains 'FAIL') 'a run with a failed case is not summarised as a pass'

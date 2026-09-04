@@ -239,11 +239,12 @@ It 'more than one load id is ambiguous and refuses to guess' {
     Assert-Throws { Get-SystemLoadId -ShipmentNumber '10000001' -LoadIdReader $two } 'ambiguous'
 }
 
-It 'with no reader at all the failure names the missing grant, not a bad query' {
-    # The join runs through LD_LEG_T, which PCS_RO cannot see. Failing with a
-    # clear cause beats emitting a query that dies with ORA-00942 mid-run.
-    Assert-Throws { Get-SystemLoadId -ShipmentNumber '10000001' } 'PCS_RO account cannot see'
-    Assert-Throws { Get-SystemLoadId -ShipmentNumber '10000001' } 'explore-loadid.sql'
+It 'with no reader at all the failure names the missing load database, not a bad query' {
+    # The lookup lives in the TMS load database (config.loadDatabase). With
+    # no reader built from it, failing with a clear cause beats emitting a
+    # query that dies with ORA-00942 mid-run.
+    Assert-Throws { Get-SystemLoadId -ShipmentNumber '10000001' } 'no load database reader is configured'
+    Assert-Throws { Get-SystemLoadId -ShipmentNumber '10000001' } 'Probe-LoadDb'
 }
 
 It 'one load id resolves cleanly' {
@@ -392,6 +393,27 @@ It 'PLANNED makes no API call but is still verified at 305' {
     Assert-Equal 0 $r.State.Calls.Count 'a freshly-added shipment is already PLANNED - no call'
     Assert-True $res.Ok $res.Error
     Assert-Equal 'PLANNED' $res.StatusReached
+}
+
+It 'PLANNED resolves the load id when a reader is available - the proof the ADD created a load' {
+    # 2026-09-03: the owner saw the load id blank on every PLANNED case. No
+    # API call is made, but the id is still looked up and reported.
+    $r = New-Responder @(@{ Code = 200; Body = $script:OkBody })
+    $atPlanned = { param($Ship) return '305' }
+    $reader = { param($Ship) return @('23354896') }
+    $res = Set-ShipmentStatus -ShipmentNumber '10000001' -TargetStatus 'PLANNED' -Settings $script:Set `
+                -HttpInvoker $r.Invoker -StatusReader $atPlanned -LoadIdReader $reader -Sleeper $script:NoSleep
+    Assert-True $res.Ok
+    Assert-Equal '23354896' $res.SystemLoadId 'load id resolved for PLANNED too'
+    Assert-Equal 0 $r.State.Calls.Count 'still no API call'
+    # And a load that never appears is an ADD failure, even at PLANNED.
+    $fast = Get-StatusApiSettings -Config $script:Cfg
+    $fast.VerifyTimeoutSeconds = 0
+    $none = { param($Ship) return @() }
+    $res2 = Set-ShipmentStatus -ShipmentNumber '10000001' -TargetStatus 'PLANNED' -Settings $fast `
+                -HttpInvoker $r.Invoker -StatusReader $atPlanned -LoadIdReader $none -Sleeper $script:NoSleep
+    Assert-True (-not $res2.Ok)
+    Assert-Match $res2.Error 'the ADD did not process'
 }
 
 It 'a shipment that is NOT at PLANNED after its ADD fails the case' {

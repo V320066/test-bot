@@ -7,8 +7,12 @@ It 'fieldmap has every documented offset exactly where the handoff says' {
     $expect = @{
         SHIP_NUM_A = @(2, 8);   SECOND_NUM = @(10, 8);  SHIP_NUM_B = @(18, 8)
         ORIGIN_1 = @(27, 4);    ORIGIN_2 = @(31, 4);    DESTINATION = @(40, 5)
-        PICKUP_DATE_1 = @(49, 8); DELIVERY_DATE_1 = @(63, 8)
-        PICKUP_DATE_2 = @(77, 8); DELIVERY_DATE_2 = @(91, 8)
+        # Four 14-char stamps, pickup-pickup-delivery-delivery (corrected
+        # 2026-09-03 from the samples: 49 and 63 share a time, 77 and 91 another).
+        PICKUP_DATE_1 = @(49, 8); PICKUP_DATE_2 = @(63, 8)
+        DELIVERY_DATE_1 = @(77, 8); DELIVERY_DATE_2 = @(91, 8)
+        PICKUP_TIME_1 = @(57, 6); PICKUP_TIME_2 = @(71, 6)
+        DELIVERY_TIME_1 = @(85, 6); DELIVERY_TIME_2 = @(99, 6)
         NON_ALC_FLAG = @(126, 1); DATE_197 = @(197, 8)
     }
     foreach ($k in $expect.Keys) {

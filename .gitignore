@@ -64,6 +64,10 @@ logs/
 # Per-run .xlsx reports (Publish-RunReport.ps1). Belt to *.xlsx's braces -
 # the folder also catches .tmp leftovers from an interrupted write.
 reports/
+
+# The owner's per-run regression CSVs (Send-Payloads, reporting.regressionCsvDir):
+# real shipment and load ids, plus the owner's own pass/fail verdicts.
+results/
 __pycache__/
 
 .DS_Store

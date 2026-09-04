@@ -66,10 +66,10 @@ It 'the UI contains no business logic - it only calls the harness scripts' {
 # ---- generator: -Only and -RequiredStatusOverride --------------------------
 It '-Only restricts the run and burns no ids for unselected scenarios' {
     & $gen -ConfigPath $TestConfig -OutRoot $outRoot14 -StateDir $state14 `
-        -RunId 'run-only' -Only @('S01_BASELINE') -Statuses TENDERED 6>$null
+        -RunId 'run-only' -Only @('S02_NONALC_FLIP') -Statuses TENDERED 6>$null
     $m = @(Get-RunManifest (Join-Path $outRoot14 'run-only'))
     $ids = @($m | ForEach-Object { [string]$_.ScenarioId } | Sort-Object -Unique)
-    Assert-Equal 'S01_BASELINE' ($ids -join ',') 'only the selected scenario is generated'
+    Assert-Equal 'S02_NONALC_FLIP' ($ids -join ',') 'only the selected scenario is generated'
 
     # One scenario, one status, WM only = one test case, so exactly ONE id was
     # burned rather than one per scenario in the file.
@@ -81,7 +81,7 @@ It '-Only restricts the run and burns no ids for unselected scenarios' {
 It '-Statuses narrows the matrix, and the full run covers every settable status' {
     # The matrix is the point: 8 scenarios x 4 statuses, narrowed on demand.
     & $gen -ConfigPath $TestConfig -OutRoot $outRoot14 -StateDir $state14 `
-        -RunId 'run-two-statuses' -Only @('S01_BASELINE') -Statuses @('PLANNED', 'TENDERED') 6>$null
+        -RunId 'run-two-statuses' -Only @('S02_NONALC_FLIP') -Statuses @('PLANNED', 'TENDERED') 6>$null
     $m = @(Get-RunManifest (Join-Path $outRoot14 'run-two-statuses'))
     $sts = @($m | ForEach-Object { Get-RowValue $_ 'Status' } | Sort-Object -Unique)
     Assert-Equal 'PLANNED,TENDERED' ($sts -join ',') 'exactly the two asked for'
@@ -98,24 +98,24 @@ It '-Only naming a scenario that is not in the file fails rather than running an
 
 It 'a single-status run is how single-test mode pins one scenario at one status' {
     & $gen -ConfigPath $TestConfig -OutRoot $outRoot14 -StateDir $state14 `
-        -RunId 'run-override' -Only @('S01_BASELINE') -Statuses 'tender_accepted' 6>$null
+        -RunId 'run-override' -Only @('S02_NONALC_FLIP') -Statuses 'tender_accepted' 6>$null
     $m = @(Get-RunManifest (Join-Path $outRoot14 'run-override'))
     foreach ($row in $m) {
         Assert-Equal 'TENDER_ACCEPTED' (Get-RowValue $row 'Status') 'reached the manifest, upper-cased'
-        Assert-Equal 'S01_BASELINE@TENDER_ACCEPTED' (Get-RowValue $row 'TestCaseId')
+        Assert-Equal 'S02_NONALC_FLIP@TENDER_ACCEPTED' (Get-RowValue $row 'TestCaseId')
     }
 }
 
 It '-Statuses rejects a status that is not settable' {
     Assert-Throws {
         & $gen -ConfigPath $TestConfig -OutRoot $outRoot14 -StateDir $state14 `
-            -RunId 'run-override-bad' -Only @('S01_BASELINE') -Statuses 'SHIPPED' 6>$null
+            -RunId 'run-override-bad' -Only @('S02_NONALC_FLIP') -Statuses 'SHIPPED' 6>$null
     } 'Statuses must name settable statuses'
     # A decode-only status is not settable either, even though it is a real
     # value the harness understands.
     Assert-Throws {
         & $gen -ConfigPath $TestConfig -OutRoot $outRoot14 -StateDir $state14 `
-            -RunId 'run-override-bad2' -Only @('S01_BASELINE') -Statuses 'IN_TRANSIT' 6>$null
+            -RunId 'run-override-bad2' -Only @('S02_NONALC_FLIP') -Statuses 'IN_TRANSIT' 6>$null
     } 'Statuses must name settable statuses'
 }
 

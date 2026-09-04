@@ -2,6 +2,7 @@
 
 $mqSrc = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'java/MqPut.java'))
 $dbSrc = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'java/DbCheck.java'))
+$dqSrc = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'java/DbQuery.java'))
 
 # Lint the CODE, not the comments (they deliberately name the forbidden
 # constructs). For the constructs check, string literals are stripped too -
@@ -17,9 +18,10 @@ function Remove-JavaStrings {
 }
 $mqCode = Remove-JavaComments $mqSrc
 $dbCode = Remove-JavaComments $dbSrc
+$dqCode = Remove-JavaComments $dqSrc
 
 It 'sources contain nothing Java 6 cannot express' {
-    foreach ($pair in @(@('MqPut', (Remove-JavaStrings $mqCode)), @('DbCheck', (Remove-JavaStrings $dbCode)))) {
+    foreach ($pair in @(@('MqPut', (Remove-JavaStrings $mqCode)), @('DbCheck', (Remove-JavaStrings $dbCode)), @('DbQuery', (Remove-JavaStrings $dqCode)))) {
         $name = $pair[0]; $src = $pair[1]
         Assert-True ($src -notmatch 'java\.nio') "$name uses java.nio"
         Assert-True ($src -notmatch '->') "$name uses a lambda arrow"
@@ -41,6 +43,18 @@ It 'DbCheck uses only java.sql and chunks IN lists at 900' {
     Assert-True ($dbCode -notmatch 'import\s+oracle\.') 'no compile-time oracle imports'
     Assert-Match $dbCode 'CHUNK\s*=\s*900' 'chunk size'
     Assert-Match $dbCode 'readLine' 'password from stdin'
+}
+
+It 'DbQuery uses only java.sql, reads the password from stdin and refuses anything but a SELECT' {
+    # It reads the TMS load database, which the harness must never write to.
+    # The read-only guard is in the tool itself, on top of the account grant.
+    Assert-True ($dqCode -notmatch 'import\s+oracle\.') 'no compile-time oracle imports'
+    Assert-Match $dqCode 'readLine' 'password from stdin'
+    Assert-Match $dqCode 'isReadOnlySql' 'SELECT-only guard present'
+    Assert-Match $dqCode 'setReadOnly\(true\)' 'connection put in read-only mode'
+    Assert-Match $dqCode 'System\.exit\(3\)' 'refusal has its own exit code'
+    Assert-Match $dqCode '"END\\t"' 'END marker so torn output is detectable'
+    Assert-True ($dqCode -notmatch 'executeUpdate') 'never an update'
 }
 
 It 'Bootstrap-AVD installs an embedded MqPut.class with CAFEBABE major version 50' {
@@ -79,9 +93,9 @@ It 'sources compile clean at -source/-target 1.6 (needs HARNESS_TEST_JAVAC, else
     New-Item -ItemType Directory -Force -Path $outDir | Out-Null
     $r = Invoke-NativeCommand -Exe $env:HARNESS_TEST_JAVAC -Arguments @(
             '-source', '1.6', '-target', '1.6', '-d', $outDir,
-            (Join-Path $RepoRoot 'java/MqPut.java'), (Join-Path $RepoRoot 'java/DbCheck.java'))
+            (Join-Path $RepoRoot 'java/MqPut.java'), (Join-Path $RepoRoot 'java/DbCheck.java'), (Join-Path $RepoRoot 'java/DbQuery.java'))
     Assert-Equal 0 $r.ExitCode "javac: $($r.Output -join ' ')"
-    foreach ($c in @('MqPut.class', 'DbCheck.class')) {
+    foreach ($c in @('MqPut.class', 'DbCheck.class', 'DbQuery.class')) {
         $b = [System.IO.File]::ReadAllBytes((Join-Path $outDir $c))
         Assert-Equal 50 (($b[6] * 256) + $b[7]) "$c major version"
     }

@@ -134,6 +134,28 @@ It 'Get-MqClasspath matches jar PATHS (connector.jar in the directory-form plugi
     Assert-True ($cp.IndexOf([string][System.IO.Path]::PathSeparator) -ge 0) 'platform separator'
 }
 
+It 'record dates are YEAR-MONTH-DAY: 25 December renders as 20261225 - the Logic App proved it' {
+    # 2026-09-03: prompt.md said year-DAY-month and the harness briefly wrote
+    # it; the Logic App answered "In function 'addHours', the value provided
+    # for date time string '2026-14-09T06:00:00' was not valid" - it had read
+    # our '20261409' as month 14. The system under test parses yyyyMMdd, so
+    # that is what the record is. One shared format, one shared code path.
+    Assert-Equal 'yyyyMMdd' (Get-HarnessDateFormat)
+    $xmas = [datetime]::new(2026, 12, 25)
+    Assert-Equal '20261225' (ConvertTo-HarnessDate -Date $xmas) 'year, month, day'
+    Assert-True ((ConvertTo-HarnessDate -Date $xmas) -ne '20262512') 'never year-day-month'
+    Assert-Equal $xmas (ConvertFrom-HarnessDate -Value '20261225') 'parses back'
+    # Day arithmetic is on a real date, with rollover, then formatted:
+    # 25 Dec 2026 + 9 days = 3 Jan 2027.
+    Assert-Equal '20270103' (ConvertTo-HarnessDate -Date $xmas.AddDays(9)) 'month AND year rollover'
+    Assert-Equal '20260301' (ConvertTo-HarnessDate -Date ([datetime]::new(2026, 3, 1))) '1 March, zero-padded'
+    # Month 14 is exactly what the Logic App choked on - the harness refuses it too.
+    Assert-Throws { ConvertFrom-HarnessDate -Value '20261409' } 'not a valid YYYYMMDD'
+    Assert-Throws { ConvertFrom-HarnessDate -Value '2026-12-25' } 'YYYYMMDD'
+    # The token resolver uses the same path.
+    Assert-Equal (ConvertTo-HarnessDate -Date (Get-Date).Date.AddDays(9)) (Resolve-HarnessTokens -Text '{{TODAY+9}}' -TokenMap @{})
+}
+
 It 'date rule: past dates and delivery-before-pickup are reported, valid pairs are silent' {
     $bad = Test-HarnessDateRule -Fields @{ PICKUP_DATE_1 = '20200101'; DELIVERY_DATE_1 = '20190101' }
     Assert-True ($bad.Count -ge 3) "expected >=3 issues, got $($bad.Count)"

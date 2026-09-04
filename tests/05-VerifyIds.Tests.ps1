@@ -30,8 +30,11 @@ It 'PostRun with a read-back CSV passes when every ADDed id is present' {
     $res = @(Import-Csv -Path (Join-Path $script:RunA 'verify-postrun-results.csv'))
     $allIds = @($m | ForEach-Object { $_.LegacyShipNum } | Sort-Object -Unique)
     Assert-Equal $allIds.Count $res.Count 'all ids evaluated'
-    # S07_NEVER_ADDED contributes one modify-only id per test case it runs in.
-    $s07 = @($m | Where-Object { $_.ScenarioId -eq 'S07_NEVER_ADDED' -and $_.MsgType -eq 'ADD' }).Count
+    # A never-added scenario (modify_ship_id=NEW) contributes one modify-only
+    # id per test case. None ships in the registry today (removed 2026-09-03),
+    # so this is 0 = 0 - but it stays derived from the manifest, so putting one
+    # back keeps the test honest.
+    $s07 = @($m | Where-Object { (Get-RowValue $_ 'ActionSequence') -notmatch 'ADD' -and $_.MsgType -eq 'MODIFY' }).Count
     Assert-Equal $s07 (@($res | Where-Object { $_.Role -eq 'MODIFY_ONLY' })).Count 'never-added ids reported separately'
 }
 

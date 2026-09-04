@@ -188,6 +188,71 @@ foreach ($id in $modifyOnlyIds) {
     }
 }
 
+# ---------------------------------------------------------------- TMS side
+# The PCS check above is NOT evidence on the WM route. Proven 2026-09-03: a
+# 24-case run showed 18 ADDs MISSING in COMM_DTL while every one had a load id
+# and its status in TMS; the 6 "FOUND" were ITM -> SSM replies logged at the
+# tender-accept, not our messages. ADDs put on PCS.WM.I2.PAYLOAD go to the
+# Logic App and never appear in COMM_DTL. So the TMS load database is the
+# authority on whether a shipment exists:
+#   PreFlight  none of the ids may already be a shipment in SHPM_T (an ADD for
+#              a number TMS already has would quietly behave like a MODIFY)
+#   PostRun    every ADDed id MUST be a shipment in SHPM_T; a modify-only id
+#              is informational (FOUND would mean a bare MODIFY created one)
+# When the TMS check runs, the PCS rows above are downgraded to informational
+# so an aged-out COMM_DTL row cannot fail a case that TMS proves succeeded.
+$ld = Get-LoadDbSettings -Config $cfg
+if ($ld -and (Test-DbQueryAvailable -Config $cfg -HarnessRoot $PSScriptRoot -Settings $ld)) {
+    Write-Host ''
+    if ($Mode -eq 'PreFlight') { Write-Host "  TMS side ($($ld.User)@$($ld.JdbcUrl)): none of these may already be a shipment in SHPM_T" -ForegroundColor DarkGray }
+    else                       { Write-Host "  TMS side ($($ld.User)@$($ld.JdbcUrl)): every ADDed id must now be a shipment in SHPM_T" -ForegroundColor DarkGray }
+    try {
+        $present = Get-LoadDbShipmentPresence -Settings $ld -ShipmentNumbers $allIds -Config $cfg -HarnessRoot $PSScriptRoot
+        $tmsRan = $true
+        foreach ($id in $allIds) {
+            $isThere = [bool]$present[$id]
+            $state = 'MISSING'
+            if ($isThere) { $state = 'FOUND' }
+            $isAdd = ($addIds -contains $id)
+            $key = ConvertTo-LoadDbShipmentKey -Settings $ld -ShipmentNumber $id
+            if ($Mode -eq 'PreFlight') {
+                $ok = -not $isThere
+                $results += [pscustomobject]@{ Id = $id; Role = 'TMS'; State = $state; Expected = 'absent'; Ok = $ok }
+                if (-not $ok) { $failures += "$id already exists as a shipment in TMS (SHPM_T.SHPM_NUM = '$key') - an ADD would not create a new shipment" }
+                $colour = 'Green'; if (-not $ok) { $colour = 'Red' }
+                Write-Host ("  {0}  {1,-7} (TMS SHPM_T, expected absent)" -f $id, $state) -ForegroundColor $colour
+            } elseif ($isAdd) {
+                $ok = $isThere
+                $results += [pscustomobject]@{ Id = $id; Role = 'TMS'; State = $state; Expected = 'present'; Ok = $ok }
+                if (-not $ok) { $failures += "$id was ADDed but is not a shipment in TMS (no SHPM_T.SHPM_NUM = '$key') - the ADD did not create a shipment" }
+                $colour = 'Green'; if (-not $ok) { $colour = 'Red' }
+                Write-Host ("  {0}  {1,-7} (TMS SHPM_T, expected present)" -f $id, $state) -ForegroundColor $colour
+            } else {
+                $results += [pscustomobject]@{ Id = $id; Role = 'TMS'; State = $state; Expected = 'informational'; Ok = $true }
+                $note = 'never added; absent in TMS as expected'; $colour = 'Gray'
+                if ($isThere) { $note = 'NOTE: TMS created a shipment from a bare MODIFY?'; $colour = 'Yellow' }
+                Write-Host ("  {0}  {1,-7} (TMS SHPM_T, {2})" -f $id, $state, $note) -ForegroundColor $colour
+            }
+        }
+        # PCS rows become informational: TMS has answered the real question.
+        foreach ($r in $results) {
+            if ($r.Role -ne 'TMS' -and -not $r.Ok) {
+                $r.Expected = 'informational (WM-route messages are not logged in PCS; TMS is authoritative)'
+                $r.Ok = $true
+            }
+        }
+        $failures = @($failures | Where-Object { $_ -notmatch 'expected (present|absent) but is' })
+    } catch {
+        # A check that could not run is a failure, not a pass: the whole
+        # point is a positive answer, before or after the send.
+        $failures += "TMS-side check could not run: $($_.Exception.Message)"
+        Write-Host "  TMS-side check FAILED to run: $($_.Exception.Message)" -ForegroundColor Red
+    }
+} else {
+    Write-Host ''
+    Write-Host '  TMS side: NOT checked - config.json loadDatabase is not configured (or DbQuery is unavailable). Only the PCS log was checked, which does not see WM-route messages.' -ForegroundColor Yellow
+}
+
 if ($dir) {
     $resPath = Join-Path $dir ("verify-{0}-results.csv" -f $Mode.ToLower())
     $results | Export-Csv -Path $resPath -NoTypeInformation -Encoding ASCII

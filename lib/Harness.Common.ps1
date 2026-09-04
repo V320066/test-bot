@@ -116,10 +116,54 @@ function Invoke-NativeCommand {
 }
 
 # ---------------------------------------------------------------- config / map
+# ---------------------------------------------------------------- record dates
+# THE RECORD'S DATES ARE YYYYMMDD - year, month, day. Settled by the system
+# under test on 2026-09-03: prompt.md said year-day-month, the harness briefly
+# wrote it, and the Logic App failed with "In function 'addHours', the value
+# provided for date time string '2026-14-09T06:00:00' was not valid" - it had
+# read our '20261409' as month 14. Every date the harness writes or parses
+# goes through these two functions and this one format string (overridable
+# from config.record.dateFormat, but only on evidence like that). Arithmetic
+# is done on [datetime] objects (AddDays) and formatted back - never on the
+# digits.
+$script:HarnessDateFormat = 'yyyyMMdd'
+
+function Get-HarnessDateFormat { return $script:HarnessDateFormat }
+
+function ConvertTo-HarnessDate {
+    # [datetime] -> the record's 8-char date. InvariantCulture so a non-
+    # Gregorian default calendar cannot write wrong-year bytes.
+    param([Parameter(Mandatory = $true)][datetime]$Date)
+    return $Date.ToString($script:HarnessDateFormat, [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+function ConvertFrom-HarnessDate {
+    # The record's 8-char date -> [datetime]. Throws on anything that is not
+    # a real date in the record's ordering (so '20261225' - month 25 - throws).
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Value, [string]$Label = 'date')
+    if ($Value -notmatch '^\d{8}$') { throw "$Label must be $($script:HarnessDateFormat.ToUpper()) (year, day, month), got '$Value'." }
+    try {
+        return [datetime]::ParseExact($Value, $script:HarnessDateFormat, [System.Globalization.CultureInfo]::InvariantCulture)
+    } catch {
+        throw "$Label '$Value' is not a valid $($script:HarnessDateFormat.ToUpper()) date (year, day, month)."
+    }
+}
+
 function Import-HarnessConfig {
     param([string]$Path)
     if (-not (Test-Path $Path)) { throw "config not found: $Path" }
-    return (Get-Content -Path $Path -Raw | ConvertFrom-Json)
+    $cfg = (Get-Content -Path $Path -Raw | ConvertFrom-Json)
+    # record.dateFormat lets the ordering be stated in config next to the
+    # other record facts. It must still be an 8-char year/day/month pattern.
+    $rp = $cfg.PSObject.Properties['record']
+    if ($rp -and $rp.Value -and $rp.Value.PSObject.Properties['dateFormat'] -and $rp.Value.dateFormat) {
+        $f = [string]$rp.Value.dateFormat
+        if ($f.Length -ne 8 -or $f -notmatch 'yyyy' -or $f -notmatch 'dd' -or $f -notmatch 'MM') {
+            throw "config.record.dateFormat '$f' must be an 8-character pattern made of yyyy, dd and MM"
+        }
+        $script:HarnessDateFormat = $f
+    }
+    return $cfg
 }
 
 function Resolve-HarnessPath {
@@ -204,9 +248,9 @@ function Resolve-HarnessTokens {
         param($m)
         $days = 0
         if ($m.Groups[1].Success) { $days = [int]$m.Groups[1].Value }
-        # InvariantCulture: a non-Gregorian default calendar (ar-SA, th-TH)
-        # would otherwise silently write wrong-year bytes into the record.
-        (Get-Date).Date.AddDays($days).ToString('yyyyMMdd', [System.Globalization.CultureInfo]::InvariantCulture)
+        # Real date arithmetic (month/year rollover), then the record's
+        # configured ordering. Never string math on the digits.
+        ConvertTo-HarnessDate -Date ((Get-Date).Date.AddDays($days))
     })
     $leftover = [regex]::Matches($result, '\{\{[^{}]*\}\}')
     if ($leftover.Count -gt 0) {
@@ -617,22 +661,29 @@ function Compare-RecordToBaseline {
 }
 
 # ---------------------------------------------------------------- date rule
-# Business rule: every pickup/delivery date in the future, delivery later than
-# pickup. Only the YYYYMMDD portion of the 14-char timestamp is ever written.
-# Malformed dates always THROW; rule violations come back as issue strings so
-# the caller can throw or warn (-AllowInvalidDates / allow_invalid_dates=Y).
+# Business rule: no pickup/delivery date in the past (today is allowed - the
+# owner's scenarios pick up TODAY, 2026-09-03), delivery later than pickup.
+# The YYYYMMDD and the HHMMSS of each 14-char stamp are separate fields; a
+# time field must be a valid HHMMSS. Malformed values always THROW; rule
+# violations come back as issue strings so the caller can throw or warn
+# (-AllowInvalidDates / allow_invalid_dates=Y).
 function Test-HarnessDateRule {
     param([hashtable]$Fields)   # resolved fieldName -> value
     $issues = @()
     $dateNames = @('PICKUP_DATE_1','PICKUP_DATE_2','DELIVERY_DATE_1','DELIVERY_DATE_2')
+    $timeNames = @('PICKUP_TIME_1','PICKUP_TIME_2','DELIVERY_TIME_1','DELIVERY_TIME_2')
     $parsed = @{}
     foreach ($n in $dateNames) {
         if (-not $Fields.ContainsKey($n)) { continue }
         $v = [string]$Fields[$n]
-        if ($v -notmatch '^\d{8}$') { throw "$n must be YYYYMMDD, got '$v'." }
-        $d = [datetime]::ParseExact($v, 'yyyyMMdd', [System.Globalization.CultureInfo]::InvariantCulture)
+        $d = ConvertFrom-HarnessDate -Value $v -Label $n      # YYYYMMDD; throws on a malformed value
         $parsed[$n] = $d
-        if ($d -le (Get-Date).Date) { $issues += "$n ($v) is not in the future." }
+        if ($d -lt (Get-Date).Date) { $issues += "$n ($v) is in the past." }
+    }
+    foreach ($n in $timeNames) {
+        if (-not $Fields.ContainsKey($n)) { continue }
+        $v = [string]$Fields[$n]
+        if ($v -notmatch '^([01]\d|2[0-3])[0-5]\d[0-5]\d$') { throw "$n must be a valid HHMMSS, got '$v'." }
     }
     foreach ($pair in @(@('PICKUP_DATE_1','DELIVERY_DATE_1'), @('PICKUP_DATE_2','DELIVERY_DATE_2'))) {
         $p = $pair[0]; $dl = $pair[1]
@@ -986,6 +1037,169 @@ $HarnessStatusResultColumns = @('TimestampUtc', 'RunId', 'ScenarioId', 'TestCase
                                 'LegacyShipNum', 'SystemLoadId', 'RequiredStatus', 'StatusReached', 'Ok',
                                 'ElapsedMs', 'Error')
 
+# status-after-modify.csv, written per test case by Send-Payloads once the
+# case's LAST MODIFY has gone out, read by Publish-RunReport. An OBSERVATION:
+# StatusAfterModify is where the load ended up, Changed says whether that
+# differs from the status the case had been pushed to. Ok means the read
+# worked, not that the status held. Kept separate from status-results.csv so
+# the push outcomes (which gate the MODIFY) stay exactly what they were.
+$HarnessAfterModifyColumns = @('TimestampUtc', 'RunId', 'ScenarioId', 'TestCaseId', 'Status', 'QueueLabel',
+                               'LegacyShipNum', 'LastMsgType', 'RequiredStatus', 'StatusAfterModify', 'Changed',
+                               'Ok', 'ObservedMs', 'Polls', 'Error')
+
+# The REGRESSION CSV the owner reviews (owner spec 2026-09-03): one file per
+# run under reporting.regressionCsvDir, named by the date and time the ADD
+# phase started, one row per test case. Written after the ADD phase (status
+# after ADD, the status pushed, the status reached), then UPDATED IN PLACE
+# after the MODIFY phase (status after MODIFY). PassFail is the owner's
+# column - the harness never writes it and preserves whatever is typed there.
+$HarnessRegressionCsvColumns = @('TestCase', 'TestName', 'ShipmentId', 'LoadId', 'StatusAfterAdd', 'StatusChange',
+                                 'StatusAfterChange', 'StatusAfterModify', 'PassFail', 'Notes')
+
+function Write-CsvFile {
+    # Rewrites a whole CSV (header + rows) in one go, UTF-8 no BOM, same
+    # quoting as Add-CsvRow. Rows are hashtables or objects; missing columns
+    # write blank. Builds to .tmp then moves, so a crash leaves the old file.
+    param([string]$Path, [string[]]$Columns, [object[]]$Rows)
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add(($Columns -join ','))
+    foreach ($r in @($Rows)) {
+        if ($null -eq $r) { continue }
+        $vals = @()
+        foreach ($c in $Columns) {
+            $v = ''
+            if ($r -is [hashtable]) { if ($r.ContainsKey($c)) { $v = [string]$r[$c] } }
+            else { $v = Get-RowValue $r $c }
+            $vals += (ConvertTo-CsvField -Value $v)
+        }
+        $lines.Add(($vals -join ','))
+    }
+    $tmp = $Path + '.tmp'
+    [System.IO.File]::WriteAllText($tmp, (($lines -join [Environment]::NewLine) + [Environment]::NewLine), $utf8)
+    if (Test-Path $Path) { Remove-Item -Path $Path -Force }
+    Move-Item -Path $tmp -Destination $Path -Force
+}
+
+function Update-RegressionCsv {
+    <#
+        Merge $Rows (hashtables keyed by TestCase) into the regression CSV at
+        $Path. An existing row keeps every column the harness is not updating
+        - PassFail above all, since the owner types it in between the two
+        phases - and only the non-blank values in the incoming row are
+        applied. A TestCase not yet in the file is appended. Creates the file
+        (and its folder) when absent.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][object[]]$Rows)
+    $cols = $HarnessRegressionCsvColumns
+    $folder = Split-Path $Path -Parent
+    if ($folder -and -not (Test-Path $folder)) { New-Item -ItemType Directory -Force -Path $folder | Out-Null }
+
+    $existing = New-Object System.Collections.Generic.List[hashtable]
+    $index = @{}
+    if (Test-Path $Path) {
+        foreach ($r in @(Import-Csv -Path $Path)) {
+            $h = @{}
+            foreach ($c in $cols) { $h[$c] = (Get-RowValue $r $c) }
+            # Keep any column the owner added by hand too.
+            foreach ($p in $r.PSObject.Properties) { if (-not $h.ContainsKey($p.Name)) { $h[$p.Name] = [string]$p.Value } }
+            $existing.Add($h)
+            $index[[string]$h['TestCase']] = $existing.Count - 1
+        }
+    }
+    $allCols = @($cols)
+    if ($existing.Count -gt 0) {
+        foreach ($k in $existing[0].Keys) { if ($allCols -notcontains $k) { $allCols += $k } }
+    }
+    foreach ($incoming in @($Rows)) {
+        if ($null -eq $incoming) { continue }
+        $tc = [string]$incoming['TestCase']
+        if (-not $tc) { continue }
+        if ($index.ContainsKey($tc)) {
+            $h = $existing[$index[$tc]]
+            foreach ($k in $incoming.Keys) {
+                if ($k -eq 'PassFail') { continue }                       # never overwrite the owner's verdict
+                if ("$($incoming[$k])" -ne '') { $h[$k] = [string]$incoming[$k] }
+            }
+        } else {
+            $h = @{}
+            foreach ($c in $allCols) { $h[$c] = '' }
+            foreach ($k in $incoming.Keys) { $h[$k] = [string]$incoming[$k] }
+            $existing.Add($h)
+            $index[$tc] = $existing.Count - 1
+        }
+    }
+    Write-CsvFile -Path $Path -Columns $allCols -Rows @($existing.ToArray())
+    return $Path
+}
+
+function Get-LoadDbShipmentPresence {
+    <#
+        Which of these 8-digit shipment numbers already exist on the TMS side?
+        One read-only query per 900 ids against SHPM_T, binding the templated
+        key (S<8 digits>_1_1) for each. Returns a hashtable id -> $true/$false.
+        Used by Verify-Ids PreFlight: an id the harness is about to ADD must
+        not already be a shipment in TMS, or the ADD would be a silent MODIFY.
+    #>
+    param(
+        [Parameter(Mandatory = $true)] $Settings,
+        [Parameter(Mandatory = $true)][string[]] $ShipmentNumbers,
+        [string] $Password = '',
+        $Config,
+        [string] $HarnessRoot = '',
+        [scriptblock] $Invoker
+    )
+    $present = @{}
+    $ids = @($ShipmentNumbers | ForEach-Object { "$_".Trim() } | Where-Object { $_ -ne '' } | Sort-Object -Unique)
+    foreach ($id in $ids) { $present[$id] = $false }
+    if ($ids.Count -eq 0) { return $present }
+    $keyToId = @{}
+    for ($i = 0; $i -lt $ids.Count; $i += 900) {
+        $end = [Math]::Min($i + 900, $ids.Count) - 1
+        $chunk = @($ids[$i..$end])
+        $keys = @()
+        foreach ($id in $chunk) { $k = ConvertTo-LoadDbShipmentKey -Settings $Settings -ShipmentNumber $id; $keys += $k; $keyToId[$k] = $id }
+        $marks = @($keys | ForEach-Object { '?' }) -join ', '
+        $sql = "SELECT SHPM_NUM FROM SHPM_T WHERE SHPM_NUM IN ($marks)"
+        $res = Invoke-DbQuery -Settings $Settings -Sql $sql -Binds $keys -Password $Password -Config $Config -HarnessRoot $HarnessRoot -Invoker $Invoker
+        foreach ($row in $res.Rows) {
+            $k = [string](Get-RowValue $row 'SHPM_NUM')
+            if ($keyToId.ContainsKey($k)) { $present[$keyToId[$k]] = $true }
+        }
+    }
+    return $present
+}
+
+function Get-RegressionCsvPath {
+    <#
+        The regression CSV for a run: the path recorded in the run directory
+        if a phase already created one, else a new dated name under
+        reporting.regressionCsvDir (default 'results'), recorded for the next
+        phase. Local time on purpose - the owner reads the folder.
+    #>
+    param($Config, [string]$HarnessRoot, [string]$RunDir, [switch]$CreateIfMissing)
+    $pointer = Join-Path $RunDir 'regression-csv.path'
+    if (Test-Path $pointer) {
+        $p = "$([System.IO.File]::ReadAllText($pointer))".Trim()
+        if ($p) { return $p }
+    }
+    if (-not $CreateIfMissing) { return '' }
+    $dirName = 'results'
+    $rep = $Config.PSObject.Properties['reporting']
+    if ($rep -and $rep.Value -and $rep.Value.PSObject.Properties['regressionCsvDir'] -and $rep.Value.regressionCsvDir) {
+        $dirName = [string]$rep.Value.regressionCsvDir
+    }
+    $folder = Resolve-HarnessPath -HarnessRoot $HarnessRoot -Path $dirName
+    if (-not (Test-Path $folder)) { New-Item -ItemType Directory -Force -Path $folder | Out-Null }
+    $name = [datetime]::Now.ToString('yyyyMMdd-HHmmss') + '.csv'
+    $path = Join-Path $folder $name
+    $n = 1
+    while (Test-Path $path) { $n++; $path = Join-Path $folder ([datetime]::Now.ToString('yyyyMMdd-HHmmss') + "-$n.csv") }
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($pointer, $path, $utf8)
+    return $path
+}
+
 # ---------------------------------------------------------------- CSV helpers
 function Get-RowValue {
     # Optional-column access that survives Set-StrictMode: a scenarios.csv
@@ -1090,4 +1304,318 @@ function Get-DbPassword {
         $script:HarnessDbPassword = Get-DbPasswordInteractive -User ([string]$Config.database.user)
     }
     return $script:HarnessDbPassword
+}
+
+# ---------------------------------------------------------------- load database (TMS)
+# config.database is the PCS integration database (ORAT): the COMM_* message
+# log, reached as PCS_RO. It has never held the load data. config.loadDatabase
+# is the TMS database - a DIFFERENT Oracle instance - where LD_LEG_ID
+# (SystemLoadID), CUR_OPTLSTAT_ID (operational status) and the carrier live.
+# Everything below is about that second connection. It is read through
+# java/DbQuery.java, which returns VALUES (DbCheck only answers FOUND/MISSING).
+
+function Get-LoadDbSettings {
+    <#
+        Reads and validates config.<Section> (default 'loadDatabase'). Returns
+        $null when the section is absent or its host is blank - "not
+        configured" is a legitimate state that callers turn into UNVERIFIED,
+        never an error. A section that IS filled in but inconsistent throws.
+
+        SID versus service name: the TMS instance is addressed by SID
+        (ABIQATM), and JDBC thin spells that differently from a service name:
+            SID          jdbc:oracle:thin:@host:port:SID
+            service      jdbc:oracle:thin:@//host:port/service
+        Exactly one of the two must be set.
+
+        The driver jar and JRE default to the PCS database's - same ojdbc,
+        same SQL Developer Java - so they need naming only when they differ.
+
+        Object and column names end up in SQL TEXT (a bind cannot name a
+        column), so they are checked to look like plain Oracle identifiers.
+        The three queries are built from them, or overridden verbatim through
+        config.<Section>.queries when the join turns out to need more than one
+        object. Each takes exactly one '?' bind.
+    #>
+    param($Config, [string]$Section = 'loadDatabase')
+    if (-not $Config) { return $null }
+    $p = $Config.PSObject.Properties[$Section]
+    if (-not $p -or -not $p.Value) { return $null }
+    $s = $p.Value
+
+    function Get-LdProp { param($Obj, [string]$Name, $Default)
+        if (-not $Obj) { return $Default }
+        $pp = $Obj.PSObject.Properties[$Name]
+        if ($pp -and $null -ne $pp.Value -and "$($pp.Value)" -ne '') { return $pp.Value }
+        return $Default
+    }
+
+    $hostName = [string](Get-LdProp $s 'host' '')
+    if (-not $hostName) { return $null }
+    $port = [int](Get-LdProp $s 'port' 1521)
+    $sid  = [string](Get-LdProp $s 'sid' '')
+    $svc  = [string](Get-LdProp $s 'serviceName' '')
+    if ($sid -and $svc) { throw "config.${Section}: set EITHER sid OR serviceName, not both (sid='$sid', serviceName='$svc')" }
+    if (-not $sid -and -not $svc) { throw "config.${Section}: needs a sid or a serviceName for $hostName" }
+    $user = [string](Get-LdProp $s 'user' '')
+    if (-not $user) { throw "config.$Section.user is empty" }
+    if ($sid) { $url = "jdbc:oracle:thin:@${hostName}:${port}:${sid}" }
+    else      { $url = "jdbc:oracle:thin:@//${hostName}:${port}/${svc}" }
+
+    $jar     = [string](Get-LdProp $s 'oracleJdbcJar' '')
+    $javaExe = [string](Get-LdProp $s 'javaExe' '')
+    $pcs = $Config.PSObject.Properties['database']
+    if ($pcs -and $pcs.Value) {
+        if (-not $jar)     { $jar     = [string](Get-LdProp $pcs.Value 'oracleJdbcJar' '') }
+        if (-not $javaExe) { $javaExe = [string](Get-LdProp $pcs.Value 'javaExe' '') }
+    }
+    $tp = $Config.PSObject.Properties['transportPaths']
+    if (-not $javaExe -and $tp -and $tp.Value) { $javaExe = [string](Get-LdProp $tp.Value 'javaExe' '') }
+
+    $obj     = [string](Get-LdProp $s 'loadObject' '')
+    $shipCol = [string](Get-LdProp $s 'shipmentColumn' '')
+    $fmt     = [string](Get-LdProp $s 'shipmentKeyFormat' '{SHIPMENT_ID}')
+    if ($fmt -notmatch '\{SHIPMENT_ID\}') { throw "config.$Section.shipmentKeyFormat must contain {SHIPMENT_ID} - got '$fmt'" }
+    $loadCol = [string](Get-LdProp $s 'loadIdColumn' 'LD_LEG_ID')
+    $statCol = [string](Get-LdProp $s 'statusColumn' 'CUR_OPTLSTAT_ID')
+    $carrCol = [string](Get-LdProp $s 'carrierColumn' '')
+
+    $ident = '^[A-Za-z][A-Za-z0-9_$#]*$'
+    $objIdent = '^[A-Za-z][A-Za-z0-9_$#]*(\.[A-Za-z][A-Za-z0-9_$#]*)?$'
+    if ($obj -and $obj -notmatch $objIdent) { throw "config.$Section.loadObject '$obj' is not a plain OWNER.TABLE identifier" }
+    foreach ($pair in @(@('shipmentColumn', $shipCol), @('loadIdColumn', $loadCol), @('statusColumn', $statCol), @('carrierColumn', $carrCol))) {
+        if ($pair[1] -and $pair[1] -notmatch $ident) { throw "config.$Section.$($pair[0]) '$($pair[1])' is not a plain Oracle column identifier" }
+    }
+
+    $q = Get-LdProp $s 'queries' $null
+    $loadIdSql  = [string](Get-LdProp $q 'loadIdSql' '')
+    $statusSql  = [string](Get-LdProp $q 'statusSql' '')
+    $carrierSql = [string](Get-LdProp $q 'carrierSql' '')
+    if (-not $loadIdSql  -and $obj -and $shipCol) { $loadIdSql  = "SELECT $loadCol FROM $obj WHERE $shipCol = ?" }
+    if (-not $statusSql  -and $obj -and $shipCol) { $statusSql  = "SELECT $statCol FROM $obj WHERE $shipCol = ?" }
+    if (-not $carrierSql -and $obj -and $carrCol) { $carrierSql = "SELECT $carrCol FROM $obj WHERE $loadCol = ?" }
+    foreach ($pair in @(@('loadIdSql', $loadIdSql), @('statusSql', $statusSql), @('carrierSql', $carrierSql))) {
+        if ($pair[1] -and (([regex]::Matches($pair[1], '\?')).Count -ne 1)) {
+            throw "config.$Section.queries.$($pair[0]) must contain exactly one '?' bind - got: $($pair[1])"
+        }
+    }
+
+    return [pscustomobject]@{
+        Section           = $Section
+        Host              = $hostName
+        Port              = $port
+        Sid               = $sid
+        ServiceName       = $svc
+        User              = $user
+        JdbcUrl           = $url
+        CredentialTarget  = [string](Get-LdProp $s 'credentialTarget' 'TMS_LOAD_DB')
+        EnvVar            = 'TMS_LOAD_DB_PASSWORD'
+        OracleJdbcJar     = $jar
+        JavaExe           = $javaExe
+        LoadObject        = $obj
+        ShipmentColumn    = $shipCol
+        ShipmentKeyFormat = $fmt
+        LoadIdColumn      = $loadCol
+        StatusColumn      = $statCol
+        CarrierColumn     = $carrCol
+        LoadIdSql         = $loadIdSql
+        StatusSql         = $statusSql
+        CarrierSql        = $carrierSql
+        # Enough is known to build the two queries every status push needs.
+        SchemaKnown       = [bool]($loadIdSql -and $statusSql)
+    }
+}
+
+function ConvertTo-LoadDbShipmentKey {
+    # The value the TMS side stores for one of our 8-digit shipment numbers.
+    # It is NOT the bare number: the owner reports the form S<8 digits>_1_1
+    # (2026-09-03), so the join key is a template with the number inside it.
+    param([Parameter(Mandatory = $true)] $Settings, [Parameter(Mandatory = $true)][string] $ShipmentNumber)
+    return ([string]$Settings.ShipmentKeyFormat).Replace('{SHIPMENT_ID}', $ShipmentNumber.Trim())
+}
+
+function Get-LoadDbPassword {
+    # Same chain as the PCS password, with its own names so the two accounts
+    # can never be confused for each other:
+    #   1. TMS_LOAD_DB_PASSWORD environment variable
+    #   2. Windows Credential Manager generic credential named by
+    #      loadDatabase.credentialTarget (default TMS_LOAD_DB):
+    #        cmdkey /generic:TMS_LOAD_DB /user:SUPPORT /pass
+    #   3. Interactive prompt, cached in memory for this process only
+    # Never written to disk, never logged.
+    param([Parameter(Mandatory = $true)] $Settings, [string] $Password = '')
+    if ($Password) { return $Password }
+    $envPw = [Environment]::GetEnvironmentVariable([string]$Settings.EnvVar)
+    if ($envPw) { return $envPw }
+    $credPw = Get-CredManPassword -Target ([string]$Settings.CredentialTarget)
+    if ($credPw) { return $credPw }
+    if ($null -eq $script:HarnessLoadDbPassword) {
+        $script:HarnessLoadDbPassword = Get-DbPasswordInteractive -User ("$($Settings.User) on the TMS load database $($Settings.JdbcUrl)")
+    }
+    return $script:HarnessLoadDbPassword
+}
+
+function Test-LoadDbPasswordAvailable {
+    # Resolvable WITHOUT prompting? The UI and the probe ask this.
+    param([Parameter(Mandatory = $true)] $Settings)
+    if ([Environment]::GetEnvironmentVariable([string]$Settings.EnvVar)) { return $true }
+    if ($script:HarnessLoadDbPassword) { return $true }
+    return [bool](Get-CredManPassword -Target ([string]$Settings.CredentialTarget))
+}
+
+function Resolve-DbQueryProgram {
+    <#
+        How to launch DbQuery on this machine. A compiled java/classes/
+        DbQuery.class (installed by Install-DbQuery.ps1 after a JDK 8 build)
+        is preferred; failing that the SOURCE file is launched directly, which
+        works on any Java 11+ runtime that carries jdk.compiler - SQL
+        Developer's bundled Java 17 does, and it is already the JRE the ojdbc11
+        driver needs. That is what lets the AVD, which has no javac, run it.
+    #>
+    param($Config, [string]$HarnessRoot, [string]$OracleJdbcJar)
+    $classDir = Resolve-HarnessPath -HarnessRoot $HarnessRoot -Path ([string]$Config.transportPaths.javaClassDir)
+    $cls = Join-Path $classDir 'DbQuery.class'
+    if (Test-Path $cls) {
+        return [pscustomobject]@{
+            Classpath = (@($OracleJdbcJar, $classDir) -join [System.IO.Path]::PathSeparator)
+            Target    = 'DbQuery'
+            Mode      = 'class'
+        }
+    }
+    $src = Join-Path $HarnessRoot 'java/DbQuery.java'
+    if (Test-Path $src) {
+        return [pscustomobject]@{ Classpath = $OracleJdbcJar; Target = $src; Mode = 'source' }
+    }
+    return $null
+}
+
+function Test-DbQueryAvailable {
+    # Driver jar + JRE + (class or source): everything a live query needs
+    # except the password.
+    param($Config, [string]$HarnessRoot, [Parameter(Mandatory = $true)] $Settings)
+    if (-not $Settings.OracleJdbcJar -or -not (Test-Path $Settings.OracleJdbcJar)) { return $false }
+    if (-not $Settings.JavaExe -or -not (Test-Path $Settings.JavaExe)) { return $false }
+    return [bool](Resolve-DbQueryProgram -Config $Config -HarnessRoot $HarnessRoot -OracleJdbcJar $Settings.OracleJdbcJar)
+}
+
+function ConvertFrom-DbQueryEscaped {
+    # Inverse of DbQuery.escape(): \\ \t \r \n; \N is SQL NULL -> $null.
+    param([AllowEmptyString()][string]$Value)
+    if ($Value -eq '\N') { return $null }
+    if ($Value.IndexOf('\') -lt 0) { return $Value }
+    # Plain if/elseif on purpose: inside a PowerShell `switch`, `continue`
+    # leaves the SWITCH, not the enclosing loop, which silently corrupts
+    # every escape - found by the round-trip test.
+    $sb = New-Object System.Text.StringBuilder
+    $i = 0
+    while ($i -lt $Value.Length) {
+        $ch = [string]$Value[$i]
+        if ($ch -eq '\' -and ($i + 1) -lt $Value.Length) {
+            $nx = [string]$Value[$i + 1]
+            $decoded = $null
+            if     ($nx -eq '\') { $decoded = '\' }
+            elseif ($nx -eq 't') { $decoded = "`t" }
+            elseif ($nx -eq 'r') { $decoded = "`r" }
+            elseif ($nx -eq 'n') { $decoded = "`n" }
+            if ($null -ne $decoded) {
+                [void]$sb.Append($decoded)
+                $i += 2
+                continue
+            }
+        }
+        [void]$sb.Append($ch)
+        $i++
+    }
+    return $sb.ToString()
+}
+
+function ConvertFrom-DbQueryOutput {
+    <#
+        Parses DbQuery's line protocol into { Columns; Rows; RowCount;
+        Truncated }. Rows are objects with one property per column label.
+        A missing END line means the output was torn (the JVM died, the pipe
+        broke) and is refused rather than half-trusted - a status poll that
+        silently saw zero rows would read as "not there yet" and wait out the
+        whole timeout for nothing.
+    #>
+    param([string[]]$Lines)
+    $cols = $null
+    $rows = @()
+    $count = -1
+    $truncated = $false
+    foreach ($raw in @($Lines)) {
+        $line = [string]$raw
+        if ($line.StartsWith("COLS`t") -or $line -eq 'COLS') {
+            $cols = @()
+            $parts = $line.Split("`t")
+            for ($i = 1; $i -lt $parts.Count; $i++) { $cols += (ConvertFrom-DbQueryEscaped -Value $parts[$i]) }
+            continue
+        }
+        if ($line.StartsWith("ROW`t") -or $line -eq 'ROW') {
+            if ($null -eq $cols) { throw 'DbQuery output has a ROW before COLS - not trusting it' }
+            $parts = $line.Split("`t")
+            $o = New-Object PSObject
+            for ($i = 0; $i -lt $cols.Count; $i++) {
+                $v = $null
+                if (($i + 1) -lt $parts.Count) { $v = ConvertFrom-DbQueryEscaped -Value $parts[$i + 1] }
+                Add-Member -InputObject $o -MemberType NoteProperty -Name $cols[$i] -Value $v -Force
+            }
+            $rows += $o
+            continue
+        }
+        if ($line.StartsWith("TRUNCATED`t")) { $truncated = $true; continue }
+        if ($line.StartsWith("END`t")) { $count = [int]($line.Split("`t")[1]); continue }
+        # Anything else (a JVM warning, say) is ignored here; the caller has
+        # the raw output for its log.
+    }
+    if ($null -eq $cols) { throw "DbQuery output has no COLS line - it did not run a query. Raw output: $(($Lines -join ' | '))" }
+    if ($count -lt 0) { throw "DbQuery output has no END line - it was cut off and cannot be trusted. Raw output: $(($Lines -join ' | '))" }
+    if ($count -ne $rows.Count) { throw "DbQuery END says $count row(s) but $($rows.Count) were read - output is inconsistent" }
+    return [pscustomobject]@{ Columns = @($cols); Rows = @($rows); RowCount = $count; Truncated = $truncated }
+}
+
+function Invoke-DbQuery {
+    <#
+        ONE read-only statement against the load database, returning the
+        parsed rows. The password travels via stdin, never the command line,
+        and is absent from every log line. -Invoker injects a fake transport
+        for the tests: a scriptblock taking (url, user, sql, binds) and
+        returning the raw protocol lines.
+
+        Throws on a non-zero exit with DbQuery's stderr verbatim (an ORA-
+        message is the whole diagnostic), and on torn output.
+    #>
+    param(
+        [Parameter(Mandatory = $true)] $Settings,
+        [Parameter(Mandatory = $true)][string] $Sql,
+        [string[]] $Binds = @(),
+        [string] $Password = '',
+        $Config,
+        [string] $HarnessRoot = '',
+        [scriptblock] $Invoker
+    )
+    $binds = @($Binds | ForEach-Object { [string]$_ })
+    $lines = $null
+    if ($Invoker) {
+        $lines = @(& $Invoker $Settings.JdbcUrl $Settings.User $Sql $binds)
+    } else {
+        if (-not $Settings.OracleJdbcJar -or -not (Test-Path $Settings.OracleJdbcJar)) { throw "load database: oracleJdbcJar not found: '$($Settings.OracleJdbcJar)'" }
+        if (-not $Settings.JavaExe -or -not (Test-Path $Settings.JavaExe)) { throw "load database: javaExe not found: '$($Settings.JavaExe)'" }
+        $prog = Resolve-DbQueryProgram -Config $Config -HarnessRoot $HarnessRoot -OracleJdbcJar $Settings.OracleJdbcJar
+        if (-not $prog) { throw "neither java/classes/DbQuery.class nor java/DbQuery.java found under $HarnessRoot" }
+        $pw = Get-LoadDbPassword -Settings $Settings -Password $Password
+        if ($Config) {
+            Write-HarnessLog -Config $Config -Message ("LOADDB QUERY url=$($Settings.JdbcUrl) user=$($Settings.User) mode=$($prog.Mode) binds=$($binds.Count) sql=" + (Get-LogTruncated -Config $Config -Text $Sql))
+        }
+        $r = Invoke-NativeCommand -Exe $Settings.JavaExe -StdIn $pw `
+                -Arguments (@('-cp', $prog.Classpath, $prog.Target, $Settings.JdbcUrl, $Settings.User, $Sql) + $binds)
+        if ($r.ExitCode -ne 0) {
+            $detail = ($r.Output -join ' ')
+            if ($Config) { Write-HarnessLog -Config $Config -Message ("LOADDB QUERY FAIL exit=$($r.ExitCode) detail=" + (Get-LogTruncated -Config $Config -Text $detail)) }
+            throw "DbQuery failed (exit $($r.ExitCode)) against $($Settings.User)@$($Settings.JdbcUrl): $detail"
+        }
+        $lines = @($r.Output)
+    }
+    $parsed = ConvertFrom-DbQueryOutput -Lines $lines
+    if ($Config -and -not $Invoker) { Write-HarnessLog -Config $Config -Message ("LOADDB QUERY OK rows=$($parsed.RowCount) truncated=$($parsed.Truncated)") }
+    return $parsed
 }

@@ -8,26 +8,34 @@
 
     Transition map (a shipment sits in PLANNED right after its ADD):
       PLANNED         no calls at all
-      OPEN            ProcessLoadReturnToOpen            [UNVERIFIED]
+      OPEN            processLoadReturnToOpen
       TENDERED        processTender
       TENDER_ACCEPTED processTender THEN processTenderAccept
 
     TENDER_ACCEPTED is never reachable in a single call.
 
-    TWO THINGS TO KNOW BEFORE RELYING ON THIS
+    WHERE THE LOOKUPS GO
 
-    1. The SystemLoadID lookup does not work through the PCS_RO grant: the
-       join runs through LD_LEG_T / LD_LEG_DETL_T, which that account cannot
-       see (verified 2026-08-06). Pass -SystemLoadId explicitly, or settle the
-       join with sql/explore-loadid.sql first.
-    2. PLANNED -> OPEN is UNVERIFIED - the only observed run returned HTTP 500
-       with a Server.userException. processTenderAccept is confirmed working.
+    The load id, the status poll and the carrier are read from the TMS LOAD
+    database (config.json loadDatabase - SUPPORT@ABIQATM), through the
+    read-only java/DbQuery.java. With that section configured nothing needs
+    passing by hand; -SystemLoadId / -CarrierCode remain as explicit
+    overrides. Without it the status is reported UNVERIFIED, never assumed.
+    The load-database password comes from TMS_LOAD_DB_PASSWORD, then Windows
+    Credential Manager (loadDatabase.credentialTarget, TMS_LOAD_DB), then a
+    prompt; -LoadDbPassword bypasses all three for a one-off.
+
+    All four settable statuses are verified live (2026-09-03). The brief's
+    operation name ProcessLoadReturnToOpen is "not defined" on TS1; the
+    accepted name is processLoadReturnToOpen and comes from
+    config.statusApi.operations, and a real load has reached 300 with it.
 
     The Basic auth token comes from TMS_STATUS_API_TOKEN, then Windows
     Credential Manager (statusApi.credentialTarget), then a prompt. It is
     never written to disk and never logged.
 
     Examples
+      .\Set-ShipmentStatus.ps1 -ShipmentNumber 10450003 -TargetStatus TENDERED
       .\Set-ShipmentStatus.ps1 -ShipmentNumber 10450003 -TargetStatus TENDERED -SystemLoadId 23354896
       .\Set-ShipmentStatus.ps1 -ShipmentNumber 10450003 -TargetStatus TENDER_ACCEPTED -SystemLoadId 23354896 -WhatIfEnvelope
 #>
@@ -41,6 +49,7 @@ param(
     [string] $SystemPlanId = '',
     [string] $CarrierCode  = '',
     [string] $Token        = '',
+    [string] $LoadDbPassword = '',
     # Print the exact request bodies and send nothing. The offline path, and
     # the way to eyeball an envelope before it goes anywhere near TS1.
     [switch] $WhatIfEnvelope
@@ -63,18 +72,31 @@ $plan = @(Get-StatusTransitionPlan -TargetStatus $TargetStatus)
 Write-Host ''
 Write-Host "Set-ShipmentStatus  $ShipmentNumber -> $TargetStatus" -ForegroundColor White
 Write-Host "  environment: $($settings.Environment)  $($settings.BaseUrl)" -ForegroundColor DarkGray
-if ($plan.Count -eq 0) {
-    Write-Host '  PLANNED needs no API calls - a shipment is already there after its ADD.' -ForegroundColor Green
+
+# The load database readers. Not configured is a legitimate state (everything
+# reports UNVERIFIED); configured-but-incomplete is reported and the run goes
+# on reader-less so the manual -SystemLoadId / -CarrierCode path still works.
+$readers = $null
+if (-not $WhatIfEnvelope) {
+    try { $readers = New-LoadDbReaders -Config $cfg -HarnessRoot $PSScriptRoot -Password $LoadDbPassword }
+    catch { Write-Host "  load db    : NOT USABLE - $($_.Exception.Message)" -ForegroundColor Yellow }
+}
+if ($readers) { Write-Host "  load db    : $($readers.Description)" -ForegroundColor DarkGray }
+elseif (-not $WhatIfEnvelope) { Write-Host '  load db    : none configured - status will be reported UNVERIFIED' -ForegroundColor Yellow }
+
+if ($plan.Count -eq 0 -and -not $readers) {
+    Write-Host '  PLANNED needs no API calls - a shipment is already there after its ADD - and with no load' -ForegroundColor Yellow
+    Write-Host '  database to read it from, there is nothing to verify either. Nothing done.' -ForegroundColor Yellow
     Write-Host ''
     return
 }
-Write-Host "  calls      : $($plan -join ' then ')" -ForegroundColor DarkGray
+if ($plan.Count -gt 0) { Write-Host "  calls      : $($plan -join ' then ')" -ForegroundColor DarkGray }
+else { Write-Host '  calls      : none - PLANNED is verified by reading CUR_OPTLSTAT_ID, not by calling anything' -ForegroundColor DarkGray }
 if ($TargetStatus -eq 'OPEN') {
-    Write-Host '  NOTE: PLANNED -> OPEN is still formally UNVERIFIED. The earlier HTTP 500 (Server.userException)' -ForegroundColor Yellow
-    Write-Host "        most likely came from sending SystemPlanID = SystemLoadID; it is now the constant $($settings.SystemPlanId)." -ForegroundColor Yellow
+    Write-Host "  operation  : $($settings.ReturnToOpenOperationName)  plan id $($settings.SystemPlanId)  (verified live 2026-09-03; the DB poll is the proof, never the HTTP code)" -ForegroundColor DarkGray
 }
-if ($TargetStatus -eq 'TENDER_ACCEPTED' -and -not $CarrierCode) {
-    Write-Host '  NOTE: processTenderAccept reads the carrier from the load. With no readable load object yet,' -ForegroundColor Yellow
+if ($TargetStatus -eq 'TENDER_ACCEPTED' -and -not $CarrierCode -and -not ($readers -and $readers.CarrierReader)) {
+    Write-Host '  NOTE: processTenderAccept reads the carrier from the load. With no carrier reader configured,' -ForegroundColor Yellow
     Write-Host '        pass -CarrierCode explicitly or this will fail rather than guess one.' -ForegroundColor Yellow
 }
 
@@ -91,8 +113,11 @@ if ($WhatIfEnvelope) {
         # inventing a value that might then get sent for real.
         $carrier = $CarrierCode
         if (-not $carrier) { $carrier = '{CARRIER_FROM_LOAD}' }
+        # Same names the real send uses, so the preview IS what would go out.
         Write-Host (New-StatusApiEnvelope -Operation $op -SystemLoadId $loadId -SystemPlanId $planId `
-                        -CarrierCode $carrier -TenderAcceptedBy $settings.TenderAcceptedBy)
+                        -CarrierCode $carrier -TenderAcceptedBy $settings.TenderAcceptedBy `
+                        -ReturnToOpenElement $settings.ReturnToOpenElement `
+                        -ReturnToOpenOperationName $settings.ReturnToOpenOperationName)
     }
     Write-Host ''
     Write-Host 'Nothing sent (-WhatIfEnvelope).' -ForegroundColor Yellow
@@ -100,9 +125,16 @@ if ($WhatIfEnvelope) {
     return
 }
 
+$loadIdReader = $null; $statusReader = $null; $carrierReader = $null
+if ($readers) {
+    $loadIdReader  = $readers.LoadIdReader
+    $statusReader  = $readers.StatusReader
+    $carrierReader = $readers.CarrierReader
+}
 $res = Set-ShipmentStatus -ShipmentNumber $ShipmentNumber -TargetStatus $TargetStatus `
             -Settings $settings -SystemLoadId $SystemLoadId -SystemPlanId $SystemPlanId `
-            -CarrierCode $CarrierCode -Token $Token -Config $cfg
+            -CarrierCode $CarrierCode -Token $Token -Config $cfg `
+            -LoadIdReader $loadIdReader -StatusReader $statusReader -CarrierReader $carrierReader
 
 Write-Host ''
 foreach ($c in $res.Calls) {

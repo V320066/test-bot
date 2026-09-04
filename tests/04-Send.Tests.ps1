@@ -10,18 +10,18 @@ $runlogA = Join-Path $script:RunA 'runlog.csv'
 
 It 'refuses a real send without the Test-Payload proof (guardrail 7)' {
     & $gen -ConfigPath $TestConfig -OutRoot $script:OutRootA -StateDir (Join-Path $TestTmp 'state-gen') -RunId 'run-B' 6>$null
-    Assert-Throws { & $send -ConfigPath $TestConfig -RunDir (Join-Path $script:OutRootA 'run-B') 6>$null } 'verify-payloads'
+    Assert-Throws { & $send -SkipIdCheck -ConfigPath $TestConfig -RunDir (Join-Path $script:OutRootA 'run-B') 6>$null } 'verify-payloads'
 }
 
 It '-DryRun walks the whole manifest, connects to nothing, logs nothing (guardrail 8)' {
-    & $send -ConfigPath $TestConfig -RunDir (Join-Path $script:OutRootA 'run-B') -DryRun 6>$null
+    & $send -SkipIdCheck -ConfigPath $TestConfig -RunDir (Join-Path $script:OutRootA 'run-B') -DryRun 6>$null
     Assert-True (-not (Test-Path (Join-Path $script:OutRootA 'run-B/runlog.csv'))) 'no runlog from dry run'
 }
 
 It 'sends a verified run in manifest order and logs every message OK' {
     $env:MQPUT_LOG = Join-Path $TestTmp 'mqput-A.log'
     try {
-        & $send -ConfigPath $TestConfig -RunDir $script:RunA 6>$null
+        & $send -SkipIdCheck -ConfigPath $TestConfig -RunDir $script:RunA 6>$null
     } finally { Remove-Item Env:MQPUT_LOG -ErrorAction SilentlyContinue }
     $rows = @(Import-Csv -Path $runlogA)
     Assert-Equal 34 $rows.Count 'one row per message'
@@ -38,12 +38,12 @@ It 'sends a verified run in manifest order and logs every message OK' {
 }
 
 It '-Resume skips everything already OK (guardrail 9)' {
-    & $send -ConfigPath $TestConfig -RunDir $script:RunA -Resume 6>$null
+    & $send -SkipIdCheck -ConfigPath $TestConfig -RunDir $script:RunA -Resume 6>$null
     Assert-Equal 34 (@(Import-Csv -Path $runlogA)).Count 'no new rows'
 }
 
 It '-Only re-runs just the named scenario (guardrail 10)' {
-    & $send -ConfigPath $TestConfig -RunDir $script:RunA -Only 'S02_NONALC_FLIP' 6>$null
+    & $send -SkipIdCheck -ConfigPath $TestConfig -RunDir $script:RunA -Only 'S02_NONALC_FLIP' 6>$null
     $rows = @(Import-Csv -Path $runlogA)
     Assert-Equal 38 $rows.Count '4 more rows (2 sides x 2 msgs)'
     Assert-Equal 4 (@($rows[34..37] | Where-Object { $_.ScenarioId -eq 'S02_NONALC_FLIP' })).Count
@@ -58,7 +58,7 @@ It 'a failed ADD stops the entire run after logging it (guardrail 6)' {
     & $gen -ConfigPath $TestConfig -ScenarioCsv $csv -OutRoot $script:OutRootA -StateDir (Join-Path $TestTmp 'state-gen') -RunId 'run-F' 6>$null
     $dirF = Join-Path $script:OutRootA 'run-F'
     & $tp -ConfigPath $TestConfig -RunDir $dirF 6>$null
-    Assert-Throws { & $send -ConfigPath $TestConfig -RunDir $dirF 6>$null } 'stopping the run'
+    Assert-Throws { & $send -SkipIdCheck -ConfigPath $TestConfig -RunDir $dirF 6>$null } 'stopping the run'
     $rows = @(Import-Csv -Path (Join-Path $dirF 'runlog.csv'))
     Assert-Equal 1 $rows.Count 'exactly the failed ADD was logged'
     Assert-Equal 'FAIL' $rows[0].Status
@@ -80,7 +80,7 @@ It 'a payload changed after verification is caught by the hash gate and nothing 
     $text = [System.IO.File]::ReadAllText($p)
     $text = $text.Replace((Get-Date).Date.AddDays(3).ToString('yyyyMMdd'), (Get-Date).Date.AddDays(4).ToString('yyyyMMdd'))
     [System.IO.File]::WriteAllText($p, $text, (New-Object System.Text.UTF8Encoding($false)))
-    Assert-Throws { & $send -ConfigPath $TestConfig -RunDir $dirH 6>$null } 'CHANGED since Test-Payload'
+    Assert-Throws { & $send -SkipIdCheck -ConfigPath $TestConfig -RunDir $dirH 6>$null } 'CHANGED since Test-Payload'
     Assert-True (-not (Test-Path (Join-Path $dirH 'runlog.csv'))) 'nothing was sent or logged'
 }
 
@@ -89,5 +89,5 @@ It 'refuses to run against a queue manager that looks like Production' {
 }
 
 It '-Only warns about (and rejects) a scenario id that is not in the manifest' {
-    Assert-Throws { & $send -ConfigPath $TestConfig -RunDir $script:RunA -Only 'NOT_THERE' 6>$null } 'matched nothing'
+    Assert-Throws { & $send -SkipIdCheck -ConfigPath $TestConfig -RunDir $script:RunA -Only 'NOT_THERE' 6>$null } 'matched nothing'
 }

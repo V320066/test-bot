@@ -8,6 +8,16 @@ Hard rules that are easy to trip over:
 - **Everything must stay PowerShell 5.1 compatible** (the AVD target): no
   ternary, no `??`, no `-AsHashtable`, no 3-arg `Join-Path`. UTF-8-no-BOM
   writes go through `UTF8Encoding($false)`, never `-Encoding UTF8`.
+- **Record dates are `yyyyMMdd` (year-month-day) - proven by the system under
+  test, not assumed.** A brief switch to year-day-month (from a mistaken
+  brief) made the Logic App fail on `2026-14-09T06:00:00`; do not repeat it
+  without evidence of that kind. The four 14-char stamps at 49/63/77/91
+  (pickup earliest, pickup latest, delivery earliest, delivery latest) and
+  `DATE_197` all use it. Format and parse ONLY through `ConvertTo-HarnessDate`
+  / `ConvertFrom-HarnessDate` and `config.record.dateFormat` (Quick-Test,
+  being self-contained, carries the same literal). Do date arithmetic on
+  `[datetime]` and format the result; never on the digits. `DATE_197` (the
+  pull date) is derived from `PICKUP_DATE_1` by `record.derivedFields`.
 - **The whitespace inside the record is data.** Never trim, collapse, or
   reflow anything between `<Data>...</Data>`. Records are extracted with a
   regex, never an XML parser. Payload files: UTF-8, no BOM, no trailing
@@ -25,7 +35,26 @@ Hard rules that are easy to trip over:
   values from the baseline itself.
 - The `.java` files must stay Java 6 (no generics/diamond/try-with-resources/
   multi-catch/lambda/nio); they compile at class file major version 50 via
-  `java/Build-Embed.ps1` with a JDK 8-11.
+  `java/Build-Embed.ps1` with a JDK 8-11. `java/DbQuery.java` is additionally
+  **source-launched** at run time under SQL Developer's Java 17 (the AVD has
+  no javac, but that JRE carries `jdk.compiler`) - keep it a single file with
+  no dependencies beyond `java.sql`, and keep it SELECT-only.
+- **Two databases, never confuse them.** `config.database` is PCS (ORAT,
+  `PCS_RO`, the `COMM_*` message log). `config.loadDatabase` is the TMS load
+  database (SID `ABIQATM`, `SUPPORT`) where `LD_LEG_ID`, `CUR_OPTLSTAT_ID`
+  and `CARR_CD` live. Credentials are `TMS_DB` and `TMS_LOAD_DB` respectively.
+  Every load-side read goes through `Invoke-DbQuery` with a bind; never
+  interpolate a value into SQL text.
+- **Owner decisions 2026-09-03:** no LA-vs-WM comparison (WM matrix is the
+  deliverable), and DELETE is out of scope. Don't reopen either.
+- **No `.GetNewClosure()` in `lib/` code that calls other lib functions.** A
+  closure's scope chain is module -> global, so it cannot see functions
+  dot-sourced into a script's scope, which is how `& .\Script.ps1` and the
+  UI's runspace load the libraries. `powershell -File` hides the bug by
+  putting the libraries in the global scope, so the test suite alone will
+  not catch it. Park state in a `$script:` registry and hand out unbound
+  scriptblocks instead (see `New-LoadDbReaders`); `tests/15` has an
+  isolated-runspace test that reproduces the real launch shape.
 - Never weaken `Test-Payload.ps1` or the guardrails listed in CONTEXT.md.
 - Adding a scenario must remain a `scenarios.csv` row - never a code change.
 - **A run is the MATRIX of scenarios x settable statuses.** One scenario at

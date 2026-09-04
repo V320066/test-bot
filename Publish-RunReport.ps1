@@ -166,6 +166,30 @@ if (-not $FromJournal) {
         }
     }
 
+    # Status observed AFTER each case's last MODIFY (observation, not a
+    # verdict). Absent when no case pushed a status or the watch is disabled.
+    $afterPath = Join-Path $dir 'status-after-modify.csv'
+    if (Test-Path $afterPath) {
+        foreach ($row in @(Import-Csv -Path $afterPath)) {
+            $am = [pscustomobject]@{
+                Type              = 'afterModify'
+                ScenarioId        = [string]$row.ScenarioId
+                TestCaseId        = (Get-RowValue $row 'TestCaseId')
+                Status            = (Get-RowValue $row 'Status')
+                QueueLabel        = (Get-RowValue $row 'QueueLabel')
+                LegacyShipNum     = [string]$row.LegacyShipNum
+                LastMsgType       = (Get-RowValue $row 'LastMsgType')
+                RequiredStatus    = (Get-RowValue $row 'RequiredStatus')
+                StatusAfterModify = (Get-RowValue $row 'StatusAfterModify')
+                Changed           = (Get-RowValue $row 'Changed')
+                Ok                = (Get-RowValue $row 'Ok')
+                ObservedMs        = (Get-RowValue $row 'ObservedMs')
+                Error             = (Get-RowValue $row 'Error')
+            }
+            [System.IO.File]::AppendAllText($journalPath, (ConvertTo-Json -InputObject $am -Compress -Depth 5) + "`n", $utf8)
+        }
+    }
+
     foreach ($mode in @('preflight', 'postrun')) {
         $vp = Join-Path $dir ("verify-{0}-results.csv" -f $mode)
         if (-not (Test-Path $vp)) { continue }
@@ -191,6 +215,7 @@ $metaObj = $null
 $cases = @()
 $verifies = @()
 $statuses = @()
+$afterMods = @()
 $skipped = 0
 foreach ($line in [System.IO.File]::ReadAllLines($journalPath)) {
     if ([string]::IsNullOrWhiteSpace($line)) { continue }
@@ -201,6 +226,7 @@ foreach ($line in [System.IO.File]::ReadAllLines($journalPath)) {
     elseif ($t -eq 'case') { $cases += $obj }
     elseif ($t -eq 'verify') { $verifies += $obj }
     elseif ($t -eq 'status') { $statuses += $obj }
+    elseif ($t -eq 'afterModify') { $afterMods += $obj }
     else { $skipped++ }
 }
 if ($skipped -gt 0) { Write-Host "  warning: $skipped unreadable journal line(s) skipped (torn write?)" -ForegroundColor Yellow }
@@ -267,10 +293,19 @@ function Get-StatusFor { param([string]$ScenarioId, [string]$QueueLabel, [string
     if ($m.Count -gt 0) { return $m[0] }
     return $null
 }
+function Get-AfterModifyFor { param([string]$ScenarioId, [string]$QueueLabel, [string]$Status)
+    $m = @($afterMods | Where-Object {
+        $_.ScenarioId -eq $ScenarioId -and
+        (-not $QueueLabel -or $_.QueueLabel -eq $QueueLabel) -and
+        (-not $Status -or ([string](Get-RowValue $_ 'Status')) -eq $Status) })
+    if ($m.Count -gt 0) { return $m[$m.Count - 1] }     # the latest observation
+    return $null
+}
 
 # A test case passes when every message it sent is OK and nothing it was
 # checked against failed. Cases with nothing sent yet are "not run", not passes.
 $casePass = 0; $caseFail = 0; $caseNotRun = 0
+$changedAfterModify = 0
 $statusTally = @{}
 $resultRows = @()
 foreach ($g in $caseGroups) {
@@ -297,6 +332,27 @@ foreach ($g in $caseGroups) {
         else { $reachedCell = New-XlsxCell -Value ([string]$st.StatusReached) -Style 'fail'; $statusBad = $true }
     } elseif ($required) {
         $reachedCell = New-XlsxCell -Value 'NOT REACHED' -Style 'warn'
+    }
+
+    # What the status did AFTER the case's last MODIFY. An observation, so it
+    # never changes the verdict: green when it held, amber when it moved (the
+    # owner decides whether that is expected), amber too when it could not be
+    # read. Blank when the case pushed no status or the watch was disabled.
+    $am = Get-AfterModifyFor ([string]$first.ScenarioId) ([string]$first.QueueLabel) $caseStatus
+    $afterCell = New-XlsxCell -Value '-' -Style 'default'
+    if ($am) {
+        $secs = 0
+        if ((Get-RowValue $am 'ObservedMs') -match '^\d+$') { $secs = [int]([int](Get-RowValue $am 'ObservedMs') / 1000) }
+        if ((Get-RowValue $am 'Ok') -ne 'True') {
+            $afterCell = New-XlsxCell -Value ('UNVERIFIED - ' + [string](Get-RowValue $am 'Error')) -Style 'warn'
+        } elseif ((Get-RowValue $am 'Changed') -eq 'True') {
+            $afterCell = New-XlsxCell -Value ('{0} (changed after {1}s)' -f (Get-RowValue $am 'StatusAfterModify'), $secs) -Style 'warn'
+            $changedAfterModify++
+        } else {
+            $afterCell = New-XlsxCell -Value ('{0} (held {1}s)' -f (Get-RowValue $am 'StatusAfterModify'), $secs) -Style 'pass'
+        }
+    } elseif ($required -and $st -and $st.Ok -eq 'True') {
+        $afterCell = New-XlsxCell -Value 'not observed' -Style 'default'
     }
 
     # Build the list by appending, never by adding two calls together: a
@@ -352,6 +408,7 @@ foreach ($g in $caseGroups) {
         $modShip,
         (@($g | ForEach-Object { [string]$_.MsgType }) -join ';'),
         $reachedCell,
+        $afterCell,
         (Get-StepCell $add),
         (Get-StepCell $mod),
         (Get-StepCell $mod2),
@@ -363,7 +420,7 @@ foreach ($g in $caseGroups) {
     )
 }
 $resultHeader = @('Test Case', 'Scenario', 'Status', 'Test Name', 'Queue', 'Result',
-                  'Shipment Id', 'Modify Shipment Id', 'Actions Sent', 'Status Reached',
+                  'Shipment Id', 'Modify Shipment Id', 'Actions Sent', 'Status Reached', 'Status After MODIFY',
                   'ADD Result', 'MODIFY Result', 'MODIFY2 Result', 'DB Verification',
                   'First Sent (UTC)', 'Last Sent (UTC)', 'Error')
 
@@ -427,6 +484,7 @@ $runRows = @(
     , @('Test cases passed', (New-XlsxCell -Value $casePass -Style $(if ($casePass -gt 0) { 'pass' } else { 'default' })))
     , @('Test cases failed', (New-XlsxCell -Value $caseFail -Style $(if ($caseFail -gt 0) { 'fail' } else { 'default' })))
     , @('Test cases not run', (New-XlsxCell -Value $caseNotRun -Style $(if ($caseNotRun -gt 0) { 'warn' } else { 'default' })))
+    , @('Status changed after MODIFY', (New-XlsxCell -Value $changedAfterModify -Style $(if ($changedAfterModify -gt 0) { 'warn' } else { 'default' })))
 )
 
 # Per-status breakdown. A run is a matrix of scenarios x statuses, so a single

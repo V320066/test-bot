@@ -229,7 +229,11 @@ It 'a status the scenario is not applicable to produces no case for it' {
 
 It 'the shipped scenarios.csv loads clean against the real fieldmap' {
     $rows = @(Import-HarnessScenarios -Path (Join-Path $RepoRoot 'scenarios.csv') -FieldMap $fmReal -Config $cfgReal -IncludeDisabled)
-    Assert-True ($rows.Count -ge 8) 'every shipped scenario survives validation'
+    # The count tracks the file, not a magic number: the owner trims and grows
+    # the registry (5 rows since 2026-09-03). Every row must survive.
+    $raw = @(Import-Csv -Path (Join-Path $RepoRoot 'scenarios.csv')).Count
+    Assert-Equal $raw $rows.Count 'every shipped scenario survives validation'
+    Assert-True ($rows.Count -ge 1) 'the registry is not empty'
     foreach ($r in $rows) {
         Assert-True ($r.ActionSequence.Count -ge 1) "$($r.ScenarioId) has an action sequence"
         Assert-True ($r.Name -ne '') "$($r.ScenarioId) carries a name"

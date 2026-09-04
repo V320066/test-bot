@@ -7,7 +7,9 @@
     Temurin/Zulu 8 alongside and pass -Javac.
 
     What it does:
-      1. javac -source 1.6 -target 1.6 MqPut.java DbCheck.java -> build/
+      1. javac -source 1.6 -target 1.6 MqPut.java DbCheck.java DbQuery.java -> build/
+         (DbQuery is built to prove it is Java 6 but is NOT embedded anywhere:
+         the harness source-launches java/DbQuery.java at run time)
       2. verifies both class files are CAFEBABE major version 50
       3. base64-encodes them between the ===EMBEDDED-CLASS=== markers of
          java\Bootstrap-AVD.ps1 and ..\Install-DbCheck.ps1
@@ -90,7 +92,8 @@ if (-not $FromClasses) {
     if (-not (Test-Path $BuildDir)) { New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null }
     $r = Invoke-NativeHere -Exe $Javac -Arguments @(
             '-source', '1.6', '-target', '1.6', '-d', $BuildDir,
-            (Join-Path $PSScriptRoot 'MqPut.java'), (Join-Path $PSScriptRoot 'DbCheck.java'))
+            (Join-Path $PSScriptRoot 'MqPut.java'), (Join-Path $PSScriptRoot 'DbCheck.java'),
+            (Join-Path $PSScriptRoot 'DbQuery.java'))
     if ($r.ExitCode -ne 0) {
         $msg = $r.Output -join "`n"
         if ($msg -match 'no longer supported') {
@@ -102,7 +105,17 @@ if (-not $FromClasses) {
 
 $mqPut   = Assert-Java6Class -Path (Join-Path $BuildDir 'MqPut.class')
 $dbCheck = Assert-Java6Class -Path (Join-Path $BuildDir 'DbCheck.class')
-Write-Host 'both classes are CAFEBABE major version 50 (Java 6)' -ForegroundColor Gray
+# DbQuery is compiled and checked here too, but has NO installer: at run time
+# the harness source-launches java/DbQuery.java under SQL Developer's Java 17
+# (which carries jdk.compiler), and only uses java/classes/DbQuery.class if
+# someone has copied one there. Building it here keeps the Java 6 promise
+# honest - a construct the source lint misses would fail right here.
+if (Test-Path (Join-Path $BuildDir 'DbQuery.class')) {
+    [void](Assert-Java6Class -Path (Join-Path $BuildDir 'DbQuery.class'))
+    Write-Host 'all three classes are CAFEBABE major version 50 (Java 6)' -ForegroundColor Gray
+} else {
+    Write-Host 'both classes are CAFEBABE major version 50 (Java 6)' -ForegroundColor Gray
+}
 
 Set-EmbeddedClass -ScriptPath (Join-Path $PSScriptRoot 'Bootstrap-AVD.ps1') -ClassBytes $mqPut
 Set-EmbeddedClass -ScriptPath (Join-Path (Split-Path $PSScriptRoot -Parent) 'Install-DbCheck.ps1') -ClassBytes $dbCheck
