@@ -9,16 +9,22 @@ Sends an ADD payload followed by a MODIFY payload to two IBM MQ queues for a
 growing set of test scenarios - each with its own 8-digit shipment number - then
 checks Oracle to confirm the shipment landed.
 
-The two queues feed two implementations of the same integration:
+The queues feed the implementations of the same integration:
 
-| Queue | Feeds |
-|---|---|
-| `PCS.LA.I2.PAYLOAD` | legacy **WebMethods** |
-| `PCS.WM.I2.PAYLOAD` | **Azure** Logic Apps |
+| Queue | Label | Feeds |
+|---|---|---|
+| `PCS.LA.I2.PAYLOAD` | `LA` | legacy **WebMethods** |
+| `PCS.WM.I2.PAYLOAD` | `WM` | **Azure** Logic Apps |
+| `PCS.WM.I2.PAYLOAD_ASB` | `ASB` | **Azure Service Bus** route (added 2026-09-13) |
 
-(The naming reads backwards but is confirmed.) A `BOTH` scenario goes to both
-sides with identical field values and a separate shipment number each, so the two
-implementations *could* be diffed scenario by scenario.
+(The naming reads backwards but is confirmed.) A `BOTH` scenario goes to the
+LA and WM sides with identical field values and a separate shipment number
+each, so the two implementations *could* be diffed scenario by scenario.
+`ASB` is not part of `BOTH`; it is reached by its label (queue column,
+`Generate-Payloads -Queue ASB`, or the UI's Queue box). The label list lives
+in config `routing.queueLabels` - **adding a queue is a config line, never a
+code change**: the resolver, the UI's Queue box, the banner, the manifest's
+`QueueLabel` column and the report all read that list.
 
 **The deliverable, as of the owner's decisions on 2026-08-28 and 2026-09-03,
 is the WM-side regression matrix**: every scenario at every settable
@@ -199,21 +205,44 @@ See `fieldmap.csv` for the full map. Key facts:
   each stamp is its own field now (`PICKUP_TIME_1/2`, `DELIVERY_TIME_1/2`),
   untouched unless a scenario sets it and validated as a real time.
   **Business rule: no date in the past (today is allowed - the owner's
-  scenarios pick up today), delivery later than pickup.** Enforced by default;
+  scenarios pick up today), delivery not before pickup.** Same-day delivery
+  is allowed since 2026-09-06: 11 of the 75 raw export records and nine of
+  the 27 owner-sheet payloads pick up and deliver on one date, so "later
+  than" was the harness's assumption, not the system's. Enforced by default;
   `-AllowInvalidDates` / `allow_invalid_dates=Y` downgrades to a warning for
-  deliberate bad-date scenarios. Historical samples that violate it are noise.
-- **`DATE_197` (the standalone 8-char pull date at 197) ALWAYS equals the
-  pickup date** - owner rule 2026-09-03, implemented as
-  `config.json record.derivedFields` in the generator: after a message's
-  fields are applied, `DATE_197` is written with the record's `PICKUP_DATE_1`
-  (ADD and MODIFY alike) unless the scenario set it explicitly. So an ADD
-  picking up today carries today, tomorrow's run carries tomorrow, and a
-  MODIFY matches its ADD unless the scenario moves the pickup, in which case
-  it moves with it. Derived writes appear in `AppliedFields`, so the payload
-  proof still accounts for every byte.
+  deliberate bad-date scenarios. The registry itself never needs it: the
+  owner's date policy (2026-09-06, applied by `tools/Import-ScenarioSheet.ps1`)
+  gives every ADD pickup TODAY / delivery TODAY+7, pull-date rows the two
+  pickup dates at TODAY+2 (times untouched), date-and-time rows both pairs +2 (12:00 / 06:00-06:01),
+  and no date move anywhere else - except that the **DESTINATIONS rows keep
+  the sheet's day offsets per message** (2026-09-22): the second stop of a
+  two-stop shipment delivers one day after the first (TODAY+8 against
+  TODAY+7), as the owner's exports and real traffic both have it, and the
+  pull / date-and-time policy lands where the sheet moves the pickup pair.
+  Flattening every stop to one delivery date was the harness's doing, and
+  the second stop then never attached to a tendered load
+  (`tools/Import-ScenarioSheet.ps1 -SheetDateOffsets`, SCENARIOS.md).
+- **`DATE_197` (the standalone 8-char pull date at 197) equals the pickup
+  date on every message EXCEPT a pull-date MODIFY** - owner rule 2026-09-03,
+  implemented as `config.json record.derivedFields` in the generator: after
+  a message's fields are applied, `DATE_197` is written with the record's
+  `PICKUP_DATE_1` (ADD and MODIFY alike) unless the scenario set it
+  explicitly. So an ADD picking up today carries today, tomorrow's run
+  carries tomorrow, and a date-and-time MODIFY moves it with the pickup.
+  Derived writes appear in `AppliedFields`, so the payload proof still
+  accounts for every byte. **The exception (2026-09-14):** every real
+  pull-date MODIFY in `payloads/raw` (`PULL_DATE_03/04`, `Pulldate_02`,
+  `PULL_DATE_multi_02`) and every pull-date pair in the owner's sheet moves
+  the pickup pair and leaves 197 exactly where the ADD put it - only the
+  harness was moving it, and the owner reported "pull date not happening"
+  on every pull-date case of the first full matrix. So the import tool pins
+  `DATE_197={{TODAY}}` on a pull-date row's MODIFY (an explicit value wins
+  over the derivation), which reproduces the real traffic byte for byte.
 - `NON_ALC_FLAG` (126,1): the `Y` in `PTNNYNNN`. **Y = non-alcoholic,
   N = alcoholic.**
-- PDCN legs start at 242, stride 31, 99 slots. A populated 139-layout slot is
+- PDCN legs start at 242, stride 31, 99 slots; the field map covers slots
+  1-5 (slot 5 at 366 added 2026-09-07 when the owner's DESTINATIONS rows
+  carried a fifth leg). A populated 139-layout slot is
   `139` + 4-char code + 5-char seq + 6-digit units + 10-char decimal + `141`.
   **Units are stored x10** (2400 -> `024000`); **pieces** are the 3-digit
   integer part of the decimal (20 -> `020`). Verified across all 29 samples.
@@ -421,6 +450,38 @@ SHPM_T A  --SHPM_ID-->  LD_LEG_DETL_T B  --LD_LEG_ID-->  LD_LEG_T C  --CARR_CD--
   nothing needed. `DISTINCT` on the load id because `LD_LEG_DETL_T` can hold
   several detail rows per shipment per load; a shipment on more than one load
   yields several ids and `Get-SystemLoadId` refuses to guess.
+- **A second destination is a second `SHPM_T` row** (2026-09-22):
+  `S<8 digits>_2_1` beside the first stop's `S<8 digits>_1_1` (the `_1_2`
+  rows noted above are a different multi-leg shape; a second DESTINATION
+  added by our MODIFY is `_2_1` on every DD case of `run-20260922-130256`,
+  and `S39`'s third stop is `_3_1`). `LD_LEG_T.NUM_STOP` goes 2 -> 3 with
+  it. So "was the second leg created" is a count of those rows:
+  `loadDatabase.queries.legsSql` + `legsKeyFormat` (`S{SHIPMENT_ID}_%`,
+  bound to a LIKE, rows filtered to `S<digits>_<n>_<m>`), read by
+  `Read-LoadFacts` after the push and after the MODIFYs.
+- **`LD_LEG_T.SRVC_CD` is the "service id"** the owner reads in TMS
+  (`T-DRY`, `T-REEFER`, `T-DRYDRAFT`, `P-DRY`, `P-REEFER`, `DCAB-DRY`,
+  `T-SSM`), rated by TMS with the carrier (`CARR_CD`: `WENL`, `NAFL`,
+  `HJCS`, `SCDS`, `SSM_DONOTUSE`); `LAST_RATD_CARR_CD` / `LAST_RATD_SRVC_CD`
+  keep the previous rating. Read through `queries.loadFactsSql` (carrier,
+  service, `NUM_STOP` - the first three columns, by position). **Correction
+  2026-09-24: the record DOES name the service.** Record bytes 216-220 are
+  the equipment type - `1FCDT`, `1BVDP`, `1BVRP`, `1LADT` - and TMS stores
+  them verbatim in `LD_LEG_T.EQMT_TYP`; bytes 221-230 are the service code
+  (`T-DRY`, `P-DRY`, `P-REEFER`, `R-DRY`), so the fieldmap's `CODE_217` /
+  `COMMODITY_CODE` / `SHIP_MODE_2` / `COMMODITY_TEXT` are slices of those two
+  tokens (`1BV`+`D`+`P` / `P-DRY`; `DRYDRAFT` at 223 is the tail of
+  `T-DRYDRAFT`). Our P-mode payloads carry `1BVDPP-DRY` exactly as the
+  owner's exports do. What the harness never names is the CARRIER. Whether
+  TMS honours the named service is the Logic App / TMS side: on
+  `BLDV -> 21200` every `1BVDP`/`P-DRY` ADD from 2026-08-04 to 08-21 (37
+  loads, the owner's) was created with `SCDS P-DRY` COMMITTED
+  (`CARR_CMTD_YN = SRVC_CMTD_YN = T`, mostly never rated), every
+  `1BVRP`/`P-REEFER` ADD got `SSM_DONOTUSE T-SSM` (tariff 33363 `FLAT
+  $9999999`, the no-rate fallback), and since 2026-09-06 EVERY P-mode ADD
+  on the lane (all ours - nobody else has sent one) gets the fallback;
+  `SCDS P-DRY` (tariff 34546) appears only when a MODIFY makes TMS re-rate.
+  Read-only evidence in TODO 2026-09-24.
 
 The three queries live in `config.json loadDatabase.queries`, each with
 exactly one `?` bind, and are what `New-LoadDbReaders` turns into the
@@ -489,12 +550,14 @@ at zero cost.
 | `enabled` | blank or `Y` = run it; `N` skips the row without deleting it. Blank means enabled, so files written before the column existed keep working |
 | `name` | optional short human label, carried to the manifest's `Name` column |
 | `description` | free text |
-| `queue` | blank = config default, `LA`, `WM`, `BOTH`, or a full queue name |
+| `queue` | blank = config default, a label from `routing.queueLabels` (`LA`, `WM`, `ASB`), `BOTH` (= LA + WM), or a full queue name |
 | `applicable_statuses` | `;` list of settable statuses this scenario runs against. **Blank means all four** - see "The matrix" below. A scenario unique to one status lists only that one. Replaces the old single-valued `required_status`, which encoded the wrong model; an older CSV using `required_status` still loads, read as a one-element list |
-| `action_sequence` | blank derives the historical plan - `ADD;MODIFY`, plus `MODIFY2` when `modify2_fields` is populated. An explicit `;` list of `ADD`/`MODIFY`/`MODIFY2` overrides it, which is what lets an ADD-only or MODIFY-only case ship as a row rather than a code change. Setting `modify2_fields` while omitting `MODIFY2` fails the run rather than silently dropping the second MODIFY |
-| `fields` | `FIELD=VALUE;FIELD=VALUE` applied to ADD **and** MODIFY |
+| `action_sequence` | blank derives the historical plan - `ADD;MODIFY`, plus `MODIFY2`..`MODIFY5` for each populated `modifyN_fields`. An explicit `;` list of `ADD`/`MODIFY`/`MODIFY2`..`MODIFY5` overrides it, which is what lets an ADD-only or MODIFY-only case ship as a row rather than a code change. Setting a `modifyN_fields` while omitting its `MODIFYn` fails the run rather than silently dropping that MODIFY |
+| `setup_actions` | (2026-09-14) `;` list of MODIFY kinds that finish CREATING the shipment rather than test it - the second destination of a two-stop row. They go out in the **ADD phase**, **before the status push**, as their own round **after the ADD settle wait** (since 2026-09-22; before that right behind the ADD, which dropped the load to OPEN) (manifest `Phase=SETUP`; `-MsgTypes ADD` carries them, a MODIFY-only phase never does). Must be the leading MODIFY kinds of `action_sequence`; since 2026-09-24 they may be ALL of them (the case then has no MODIFY phase - the push is its test). Sent in rounds by kind (every setup `MODIFY`, `timing.setupGapSeconds`, every setup `MODIFY2` ...). A setup message that fails to send fails its case: no push, MODIFYs withheld, `SETUP FAILED` in `status-results.csv`. **`MODIFY` on every `DESTINATIONS` row (S28-S38) and `MODIFY;MODIFY2` on the load-sequence rows S27 / S39 since 2026-09-24** (owner: second stop before the push - a stop sent after the push to TENDERED / TENDER_ACCEPTED never attached, TODO.md 2026-09-22; and for the load-sequence rows "send all modify before operational status changes"); the registry is generated with `-SetupWithAdd` (`-SetupAllOn '*LOAD*SEQUENCE*'` by default) and `tests/16` derives it the same way. Blank on the other `FILL IN HERE` rows. Was blank 2026-09-15 .. 2026-09-23 (owner: "go back to normal" after the 2026-09-14 Action-ADD-behind-the-ADD shape dropped the loads to OPEN) |
+| `stop_add_actions` | (2026-09-14) `;` list of MODIFY kinds sent with envelope **Action ADD** instead of MODIFY - the message that introduces a new stop (`LOAD_SEQ_130`). Real traffic adds a destination that way (`payloads/raw add_2_destination_02_ADD_45674561`). The message keeps its MODIFY kind everywhere else; the manifest's `EnvelopeAction` column says which Action it carries and `Test-Payload` checks it. **Blank on every shipped row since 2026-09-15**; the import tool only fills it with `-StopAddAction ADD` |
+| `fields` | `FIELD=VALUE;FIELD=VALUE` applied to ADD **and** every MODIFY |
 | `add_fields` / `modify_fields` | per-message overrides, same syntax |
-| `modify2_fields` | if non-empty, a **second** MODIFY is generated and sent after the first (the two-MODIFYs-in-a-row shape) |
+| `modify2_fields` .. `modify5_fields` | each non-empty column adds one more MODIFY after the previous one (up to five in a row - the owner's destination chains, 2026-09-07). **They stack**: `MODIFYn` carries every earlier MODIFY's edits plus its own, so a column holds only what changes at that step. Fill them left to right; a blank column before a filled one fails the load (it is almost certainly a row pasted one column off) |
 | `modify_ship_id` | blank = same id as ADD; `NEW` = allocate a fresh id (the never-added shape); or an explicit 8-digit id |
 | `delay_seconds` | overrides `timing.addToModifyDelaySeconds` for this scenario |
 | `allow_invalid_dates` | `Y` downgrades the date rule to a warning for this scenario |
@@ -527,11 +590,30 @@ status. The Summary sheet carries a **per-status pass/fail breakdown**,
 because a single total hides the thing you most want from a matrix run:
 *which status* is failing.
 
-With the current registry of **5 scenarios** x 4 statuses x 1 queue, a full
-run is **20 test cases and 40 messages**. (The owner removed the baseline,
-never-added and double-MODIFY scenarios on 2026-09-03; those two SHAPES -
-`modify_ship_id=NEW` and `modify2_fields` - stay supported and are proven from
-`tests/fixtures/scenarios-shapes.csv`, so they can come back as rows any time.)
+The registry is GENERATED from `scenarios-template.xlsx` by
+`tools/Import-ScenarioSheet.ps1` - see SCENARIOS.md; `tests/16` fails if the
+CSV drifts from the sheet. Two sheets feed it (2026-09-07): `FILL IN HERE`,
+the **same-destination** group (27 rows, 2026-09-06: 17 at all four
+statuses, 9 at TENDERED + TENDER_ACCEPTED, one MODIFY-only row at PLANNED,
+seven rows with a MODIFY2 - 87 test cases and 197 messages on their own), and
+`DESTINATIONS`, the **different-destination** group (12 rows imported
+2026-09-07, one ADD then 2 to 5 MODIFYs per row, 48 cases and 204
+messages), numbered on from S28. A third sheet since 2026-09-29: `Sheet1`,
+the **normal-flow** group (`-NormalFlowSheets`, default `Sheet1`) - rows
+that are ALWAYS ADD, status push, then MODIFY(s), never a setup message
+whatever `-SetupWithAdd` / `-SetupAllOn` say, and a Sheet1 row named like
+an earlier row REPLACES it (same id and position). The owner's new `Load
+Sequence` pair lives there and replaced the FILL IN HERE row as
+`S27_LOAD_SEQUENCE` (ADD, then one MODIFY adding stop 2), and later that
+day a new PDRY dry -> reefer swap pair replaced `S23_PDRY_SWAP_PDCN_DRY_REFER`
+(a replacement keeps the replaced row's statuses unless its cell names
+some, so S23 stays TENDERED / TENDER_ACCEPTED), and a synthetic mirror of
+that pair replaced `S22_PDRY_SWAP_PDCN_REFER_DRY` (the one row that is not
+a real export, marked so in its description), so FILL IN HERE contributes
+24 rows and Sheet1 three. Each row's description starts with its group.
+**The full run is 39 scenarios, 135 test cases, 397 messages.** (The baseline, never-added and double-MODIFY scenarios went on
+2026-09-03; the `modify_ship_id=NEW`, `modify2_fields` and `modify3_fields`
+SHAPES stay supported and are proven from `tests/fixtures/scenarios-shapes.csv`.)
 
 ### WM only - the LA side is not sent
 
@@ -541,31 +623,99 @@ by its own test fixture, but nothing in the registry uses it.
 
 The consequence to be aware of: the LA-vs-WM comparison described further up
 as "the deliverable" **cannot happen from a WM-only run**. The report omits
-the `Comparison` sheet entirely when a run has only one queue side, rather
-than shipping a page of blank LA columns that would read as missing data. Put
-`BOTH` back in the queue column and the sheet returns on its own.
+the `Comparison` sheet entirely unless BOTH the LA and WM sides are in the
+run, rather than shipping a page of blank LA columns that would read as
+missing data (a WM + ASB run gets no sheet either - the comparison is LA vs
+WM, nothing else). Put `BOTH` back in the queue column and the sheet returns
+on its own.
 
 ### The send flow is BATCHED (owner, 2026-09-03: "needs to be fast")
 
 `Send-Payloads` no longer walks the manifest one message at a time with
 per-message waits. It runs two phases:
 
-1. **ADD phase.** Every ADD goes out back to back. Then **one** settle wait -
-   `timing.addSettleSeconds` (60) after a single ADD, `timing.batchSettleSeconds`
-   (120) after several - for PCS, the Logic App and TMS to absorb them. Then,
+1. **ADD phase.** Every ADD goes out back to back. If a registry row asks
+   for it (`setup_actions`, manifest `Phase=SETUP`), the **SETUP**
+   messages follow as a **round of their own after `timing.setupGapSeconds`**
+   (60 s since 2026-09-30, owner: "increase after time to 60 secs"; 30 s
+   from 2026-09-24: "send adds, then send modify after 30 secs, then
+   push"; before that the full ADD settle wait, 2026-09-22) -
+   never right behind their ADD: that back-to-back shape
+   dropped every DD load to OPEN on `run-20260915-032955` (36 failures),
+   while the same second-stop message sent as a plain MODIFY to a load
+   that had settled at PLANNED attached and the load stayed PLANNED
+   (`run-20260922-130256`, all 12 DD cases at PLANNED, 2 legs each in
+   `SHPM_T`). **Since 2026-09-24 the shipped registry has setup rows: every
+   `DESTINATIONS` row's second stop** (owner, after TODO.md 2026-09-22: a
+   second stop sent after the push to TENDERED / TENDER_ACCEPTED never
+   attaches) - generated with `tools/Import-ScenarioSheet.ps1
+   -SetupWithAdd`; the load-sequence rows `S27` / `S39` send EVERY MODIFY
+   as setup (`-SetupAllOn`), so the setups go out **in rounds by kind**
+   (all setup MODIFY, the setup gap, all setup MODIFY2) and those cases
+   have no MODIFY phase. Then **one** settle wait (after the
+   setup round when there was one, else after the ADDs) - `timing.addSettleSeconds` after a single ADD,
+   `timing.batchSettleSeconds` after several, **both 120 s** since the
+   evening of 2026-09-14 (the owner wants the full two minutes before any
+   status is touched) - for PCS, the Logic App and TMS to absorb them. Then,
    per test case: read the status the load landed in (**status after ADD**,
    normally PLANNED), push it to the case's status, verify in the load
-   database. Cases already pushed OK earlier in the run (`status-results.csv`)
-   are not pushed again on `-Resume`.
-2. **MODIFY phase.** Every MODIFY / MODIFY2 goes out back to back (cases whose
-   push failed are skipped and logged), **one** settle wait, then **one**
-   status read per case (**status after MODIFY**), written to
-   `status-after-modify.csv` for the report.
+   database. Cases already pushed OK earlier in the run
+   (`status-results.csv`) are not pushed again on `-Resume`. The pushes run
+   **`statusApi.parallelPushes` cases at a time** - **1 shipped** (one after
+   the other) with **`statusApi.pushGapSeconds`** (5) between cases: the
+   owner found 6 at a time, back to back, caused errors in TMS
+   (2026-09-14 evening). The parallel path is still there (each worker
+   runspace builds its own readers and calls the same `Set-ShipmentStatus`,
+   every outcome recorded through the same code) for when TMS can take it.
+   The first full matrix (2026-09-14 morning) took 22 minutes for 135 pushes
+   one after the other, almost all of it a JVM start per database read;
+   with the persistent DbQuery server the sequential path is a fraction of
+   that.
+2. **MODIFY phase - in rounds** (owner, 2026-09-15). Round 1 is every
+   case's MODIFY back to back, then `timing.modifyRoundGapSeconds` (**150**
+   since 2026-09-30 - the owner: "reduce time from 240 secs to 150 secs
+   after each modify phase in regression testing"; 240 from 2026-09-24:
+   "wait 4 mins after you send modify"; 120 before that), round 2 every
+   MODIFY2, the gap, round 3 every MODIFY3 ...
+   up to MODIFY5; manifest order inside a round, cases whose push failed
+   skipped and logged. A case must not get its next message straight
+   after the last - with the whole matrix in every round, a case's
+   messages are already minutes apart before the gap. Then **one** wait of
+   `timing.afterLastModifySettleSeconds` (**260** since 2026-09-30 - the
+   owner: "increase time after the whole regression testing is done";
+   150 for a few hours that day; 240 from 2026-09-24; 600 from
+   2026-09-15, "the most TMS has been seen to take over a MODIFY") and
+   **one** status read per case (**status after
+   MODIFY**), written to `status-after-modify.csv` for the report. Four
+   minutes still apply after the setup round before the pushes
+   (`timing.setupSettleSeconds`, 240 - unchanged on 2026-09-30).
+   **A SINGLE TEST waits 60 s after each stage instead** (owner,
+   2026-09-29: "wait 60 secs in single tests after each stage - after all
+   adds 60 secs and 1 stage of modify again wait 60 secs"): when the
+   manifest holds exactly ONE test case (one scenario at one status - the
+   UI's Single test mode), `Get-SingleTestSettleSeconds` returns
+   `timing.singleTestSettleSeconds` (60) and it replaces the ADD settle,
+   the MODIFY round gap and the after-last-MODIFY settle; any run with
+   more cases keeps the regression waits. It never replaces the wait after
+   a setup round (2026-09-30: with 60 s there, five DD single tests pushed
+   before TMS had attached the second stop and found one leg) - after a
+   setup message `setupSettleSeconds` (240) stands. `Quick-Test
+   -CheckAfterSeconds` is 60 too (90 from the 2026-09-24 evening).
 
 `-MsgTypes ADD` then `-MsgTypes MODIFY,MODIFY2 -Resume` is the two-phase form
 the UI uses, with the owner's check between them; with no `-MsgTypes` both
 phases run in one process. The manifest's `DelayAfterSeconds` and the
 `delay_seconds` scenario column are still recorded but no longer waited on.
+
+**Load-database reads go through ONE JVM per run** (2026-09-14):
+`java/DbQuery.java --serve` keeps the process and its connection open and
+answers one statement per request line over stdin/stdout, same protocol as a
+one-shot run (`ERR<TAB>msg` on a failed statement, the process survives).
+`New-LoadDbReaders` starts it on the first read and `Close-LoadDbReaders`
+(in every caller's `finally`) stops it; a server that cannot start falls
+back to one JVM per read. Measured on the AVD: 2.3 s for the first read
+(JVM start + source compile + connect), 84 ms per read after that, against
+2.2 s per read before. The first full matrix made ~720 reads.
 
 ### The regression CSV (`reporting.regressionCsvDir`, default `results/`)
 
@@ -581,7 +731,9 @@ one row per test case:
 | `StatusAfterAdd` | ADD phase | status read after the settle wait, before any push |
 | `StatusChange` | ADD phase | the status the case was pushed to |
 | `StatusAfterChange` | ADD phase | the status verified after the push (`FAILED` if the push failed) |
+| `CarrierAfterAdd`, `ServiceAfterAdd`, `LegsAfterAdd` | ADD phase | (2026-09-22) what TMS made of the load once it was at its status: `LD_LEG_T.CARR_CD`, `LD_LEG_T.SRVC_CD` (the **service id** the owner reads in TMS - `T-DRY`, `T-REEFER`, `P-DRY`, `T-SSM`; TMS rates the load to it, the harness never sets it) and the shipment's **legs** - the `SHPM_T` rows `S<id>_1_1`, `S<id>_2_1` ..., one per destination. Read through `loadDatabase.queries.loadFactsSql` / `legsSql`; blank when those are not configured |
 | `StatusAfterModify` | MODIFY phase | the status read after the settle wait following the MODIFY |
+| `CarrierAfterModify`, `ServiceAfterModify`, `LegsAfterModify` | MODIFY phase | the same three facts read after the MODIFYs. `LegsAfterModify` = 1 on a two-stop case IS "the second leg was not created"; a blank carrier with a new service IS "TMS re-rated it and found no carrier" (the OPEN cases) |
 | `PassFail` | **the owner** | never written by the harness; preserved on every update |
 | `Notes` | both | read errors and fault text, verbatim |
 
@@ -656,8 +808,11 @@ Sheets, in workbook order:
 2. `Results` - **one row per test case**, where a test case is one scenario at
    one status on one queue side (`S03_ORIGIN_CHANGE@TENDERED`). Case id,
    scenario, status, name, queue, result, shipment ids, actions sent, status
-   reached, per-step ADD/MODIFY/MODIFY2 outcome, DB verification, first/last
-   send timestamps, error.
+   reached, status after MODIFY, **carrier / service and legs after the
+   push and after the MODIFYs** (2026-09-22, plain facts from the load
+   database, see the regression CSV columns), per-step ADD/MODIFY/MODIFY2
+   outcome, DB verification, first/last send timestamps, error. A
+   MODIFY-only case shows its one id under `Shipment Id`.
 3. `Errors` - failed items only, with the **full verbatim** text. Nothing in
    this pipeline shortens an error string.
 4. `Messages` - one row per message: manifest x Test-Payload proof x runlog.
@@ -697,6 +852,35 @@ all, so the whole feature is inert until someone opts in.
 `PLANNED` -> `TENDER_ACCEPTED` path. `PLANNED` needing no call is *not* the
 same as assuming it worked: a shipment that is not at 305 after its ADD is
 exactly what a run should catch, so it is polled like any other.
+
+**Some tariffs accept the tender the instant it is offered** (first full
+matrix run, 2026-09-07: every reefer load on `LA -> 10275` and the dry
+`STL -> 51229` load went `PLANNED -> 320` on `processTender` alone; eight
+cases failed for it). **Solved at the source the same night:** the TMS
+tender dialog's "Auto-Accept" choice is a request field -
+`processTender.AutoAcceptControlEnumVal` (`AUTOACCEPTCTRL_FALSE` = "Do not
+Auto-Accept Tender", `_TRUE`, `_USEDEFAULT`; from the TransportationManager2
+WSDL, which IS fetchable with the API token at `<baseUrl>?wsdl`, 7.4 MB).
+It sits after `LoadTenderData` in the sequence; the older `AutoAcceptFlag`
+is obsolete per the WSDL. `config.statusApi.tender.autoAcceptControl`
+carries it, the shipped value is `AUTOACCEPTCTRL_FALSE`, blank omits the
+element. Proven live on the worst lane (S09, reefer `LA -> 10275`, shipment
+95000548, load 23358546): held at 310 for minutes, MODIFY sent, status fell
+back to PLANNED as every TENDERED case does. The ladder below stays as the
+safety net for any lane that still overshoots. `Set-ShipmentStatus` walks a LADDER
+(`PLANNED -> TENDERED -> TENDER_ACCEPTED`) rather than a fixed step list: it
+reads the load's status before the first call, skips any step the load has
+already passed, treats arriving at the target early as success (with a Note
+saying the carrier auto-accepted, which lands in the regression Notes), and
+fails BY NAME when the load is carried PAST the target - `TENDERED` cannot be
+held on such a lane, and the error says to run that scenario at
+`TENDER_ACCEPTED` or narrow `applicable_statuses`. The same ladder makes a
+re-push after `-Resume` idempotent: a load already at its target gets no
+call. Never "correct" an overshoot; there is no call that takes a load back
+from 320 to 310. A failed push does NOT fail the ADD phase (counted apart, in
+`pushFailed`): the ADDs went out, the case is recorded in
+`status-results.csv`, the UI still writes the interim report and opens its
+gate, and the MODIFY phase is where that case surfaces as SKIPPED / failed.
 
 ### `CUR_OPTLSTAT_ID` - the confirmed status map (2026-08-28)
 
@@ -868,9 +1052,17 @@ Two runner capabilities exist to support it, both usable headless because
 that is the rule:
 
 - `Generate-Payloads -Only <ids>` (filters BEFORE id allocation, so an
-  unselected scenario costs no shipment numbers) and
-  `-RequiredStatusOverride <status>` (the single-test mode override).
-- `Send-Payloads -MsgTypes ADD` then `-MsgTypes MODIFY,MODIFY2 -Resume`,
+  unselected scenario costs no shipment numbers), `-Statuses <status>` (the
+  single-test mode override) and `-Queue LA|WM|ASB|BOTH|<full name>` (the
+  window's **Queue** box, 2026-09-07: overrides every row's queue column
+  for that run, resolved by the same rule as the column so a typo fails
+  before any id is burned). The banner shows the SELECTED queue, not
+  config's `mq.queue` default - that default is only what a blank queue
+  column means, and showing it made the window say `PCS.LA.I2.PAYLOAD`
+  while every row went to WM. The box defaults to the side the registry
+  rows agree on (WM) and is frozen from the ADD phase until the MODIFYs
+  have gone, because the queue is baked into the manifest.
+- `Send-Payloads -MsgTypes ADD` then `-MsgTypes MODIFY,MODIFY2,..,MODIFY5 -Resume`,
   which is the two-phase flow, and `-CancelFlag <hashtable>`, checked
   **between messages** so a run stops at a boundary rather than mid-put.
   The status push runs in the ADD phase (after the ADD-to-MODIFY gap, 120 s

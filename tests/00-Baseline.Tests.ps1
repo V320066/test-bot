@@ -14,6 +14,9 @@ It 'fieldmap has every documented offset exactly where the handoff says' {
         PICKUP_TIME_1 = @(57, 6); PICKUP_TIME_2 = @(71, 6)
         DELIVERY_TIME_1 = @(85, 6); DELIVERY_TIME_2 = @(99, 6)
         NON_ALC_FLAG = @(126, 1); DATE_197 = @(197, 8)
+        # Added 2026-09-06 from the owner sheet: the pull-date stamp's HHMMSS, and
+        # the two bytes the second-destination (Load Sequence) MODIFYs move.
+        TIME_205 = @(205, 6); FLAG_129 = @(129, 1); LOAD_SEQ_130 = @(130, 3)
     }
     foreach ($k in $expect.Keys) {
         Assert-True $fm.ContainsKey($k) "field $k missing"

@@ -161,6 +161,12 @@ if (-not $FromJournal) {
                 # Verbatim, never truncated - a SOAP fault body is the whole
                 # diagnostic and shortening it here would defeat the point.
                 Error          = (Get-RowValue $row 'Error')
+                # What TMS made of the load at its status (2026-09-22):
+                # carrier, service, stops, legs. Blank on older runs.
+                CarrierCode    = (Get-RowValue $row 'CarrierCode')
+                ServiceCode    = (Get-RowValue $row 'ServiceCode')
+                Stops          = (Get-RowValue $row 'Stops')
+                Legs           = (Get-RowValue $row 'Legs')
             }
             [System.IO.File]::AppendAllText($journalPath, (ConvertTo-Json -InputObject $st -Compress -Depth 5) + "`n", $utf8)
         }
@@ -185,6 +191,10 @@ if (-not $FromJournal) {
                 Ok                = (Get-RowValue $row 'Ok')
                 ObservedMs        = (Get-RowValue $row 'ObservedMs')
                 Error             = (Get-RowValue $row 'Error')
+                CarrierCode       = (Get-RowValue $row 'CarrierCode')
+                ServiceCode       = (Get-RowValue $row 'ServiceCode')
+                Stops             = (Get-RowValue $row 'Stops')
+                Legs              = (Get-RowValue $row 'Legs')
             }
             [System.IO.File]::AppendAllText($journalPath, (ConvertTo-Json -InputObject $am -Compress -Depth 5) + "`n", $utf8)
         }
@@ -312,10 +322,17 @@ foreach ($g in $caseGroups) {
     $first = $g[0]
     $add    = Get-MsgOf $g 'ADD'
     $mod    = Get-MsgOf $g 'MODIFY'
-    $mod2   = Get-MsgOf $g 'MODIFY2'
+    # One step cell per MODIFY kind the core knows (MODIFY2 .. MODIFY5); a
+    # case that never asked for one shows '-'.
+    $extraModCells = @()
+    foreach ($mt in @(Get-HarnessModifyMsgTypes | Where-Object { $_ -ne 'MODIFY' })) { $extraModCells += (Get-StepCell (Get-MsgOf $g $mt)) }
     $addShip = ''; if ($add) { $addShip = [string]$add.LegacyShipNum }
     $modShip = ''; if ($mod) { $modShip = [string]$mod.LegacyShipNum }
     if ($modShip -eq $addShip) { $modShip = '' }
+    # A MODIFY-only case (S26, the never-added shape) has no ADD: its one
+    # shipment id belongs in 'Shipment Id', not off in the MODIFY column
+    # where the owner's export missed it (errors.csv, 2026-09-22).
+    if (-not $add -and $modShip) { $addShip = $modShip; $modShip = '' }
 
     $sent = @($g | Where-Object { $_.SendStatus })
     $bad  = @($g | Where-Object { ($_.SendStatus -and $_.SendStatus -ne 'OK') -or ($_.ProofResult -and $_.ProofResult -ne 'PASS') })
@@ -354,6 +371,20 @@ foreach ($g in $caseGroups) {
     } elseif ($required -and $st -and $st.Ok -eq 'True') {
         $afterCell = New-XlsxCell -Value 'not observed' -Style 'default'
     }
+
+    # What TMS made of the load - after the push and after the MODIFYs
+    # (2026-09-22): "carrier service" and the leg count (one SHPM_T row per
+    # destination). Plain facts, no colour, blank on runs that did not read
+    # them. Legs after MODIFY below legs after ADD is exactly the owner's
+    # "second leg was not created" - readable per case now.
+    function Get-CarrierServiceText { param($Obj)
+        if (-not $Obj) { return '' }
+        return (@(@((Get-RowValue $Obj 'CarrierCode'), (Get-RowValue $Obj 'ServiceCode')) | Where-Object { "$_" -ne '' }) -join ' ')
+    }
+    $tmsAfterAdd = Get-CarrierServiceText $st
+    $legsAfterAdd = ''; if ($st) { $legsAfterAdd = [string](Get-RowValue $st 'Legs') }
+    $tmsAfterMod = Get-CarrierServiceText $am
+    $legsAfterMod = ''; if ($am) { $legsAfterMod = [string](Get-RowValue $am 'Legs') }
 
     # Build the list by appending, never by adding two calls together: a
     # function that emits nothing returns $null, $null + $null is $null, and
@@ -397,7 +428,14 @@ foreach ($g in $caseGroups) {
     elseif ($verdict -eq 'FAIL') { $statusTally[$sk].Fail++ }
     else { $statusTally[$sk].NotRun++ }
 
-    $resultRows += , @(
+    # Built in a variable first: `, @(a) + @(b)` would nest, because the
+    # comma operator binds tighter than +.
+    # The TMS load id (LD_LEG_ID / SystemLoadID) the status push resolved
+    # for this case - next to the shipment id, because that pair is what the
+    # owner looks a case up by in TMS (2026-09-14).
+    $loadId = ''
+    if ($st) { $loadId = [string](Get-RowValue $st 'SystemLoadId') }
+    $resultRow = @(
         $caseId,
         [string]$first.ScenarioId,
         $caseStatus,
@@ -405,24 +443,34 @@ foreach ($g in $caseGroups) {
         [string]$first.QueueLabel,
         $outcome,
         $addShip,
+        $loadId,
         $modShip,
         (@($g | ForEach-Object { [string]$_.MsgType }) -join ';'),
         $reachedCell,
         $afterCell,
+        $tmsAfterAdd,
+        $legsAfterAdd,
+        $tmsAfterMod,
+        $legsAfterMod,
         (Get-StepCell $add),
-        (Get-StepCell $mod),
-        (Get-StepCell $mod2),
+        (Get-StepCell $mod)
+    )
+    $resultRow += $extraModCells
+    $resultRow += @(
         $verifyCell,
         $(if ($times.Count -gt 0) { $times[0] } else { '' }),
         $(if ($times.Count -gt 0) { $times[$times.Count - 1] } else { '' }),
         # Verbatim and untruncated - the Errors sheet repeats it in full too.
         ($errs -join '  |  ')
     )
+    $resultRows += , $resultRow
 }
 $resultHeader = @('Test Case', 'Scenario', 'Status', 'Test Name', 'Queue', 'Result',
-                  'Shipment Id', 'Modify Shipment Id', 'Actions Sent', 'Status Reached', 'Status After MODIFY',
-                  'ADD Result', 'MODIFY Result', 'MODIFY2 Result', 'DB Verification',
-                  'First Sent (UTC)', 'Last Sent (UTC)', 'Error')
+                  'Shipment Id', 'Load Id', 'Modify Shipment Id', 'Actions Sent', 'Status Reached', 'Status After MODIFY',
+                  'Carrier / Service after ADD', 'Legs after ADD', 'Carrier / Service after MODIFY', 'Legs after MODIFY',
+                  'ADD Result', 'MODIFY Result') +
+                @(Get-HarnessModifyMsgTypes | Where-Object { $_ -ne 'MODIFY' } | ForEach-Object { "$_ Result" }) +
+                @('DB Verification', 'First Sent (UTC)', 'Last Sent (UTC)', 'Error')
 
 # ---- Errors: failed cases only, FULL VERBATIM text, nothing shortened ------
 $errHeader = @('Test Case', 'Test Name', 'Queue', 'Source', 'MsgType', 'Shipment Id', 'Detail')
@@ -567,12 +615,14 @@ $sheets = @(
     @{ Name = 'Errors';       Header = $errHeader;         Rows = $errRows;    AutoFilter = $true }
     @{ Name = 'Messages';     Header = $msgHeader;         Rows = $msgRows;    AutoFilter = $true }
 )
-# The Comparison sheet only means anything when BOTH sides are in the run.
-# The registry currently targets WM only, so including it would produce a page
-# of blank LA columns that reads as missing data rather than as "not
-# applicable". It comes back on its own the moment a BOTH run happens.
+# The Comparison sheet only means anything when BOTH the LA and WM sides are
+# in the run. The registry currently targets WM only, so including it would
+# produce a page of blank LA columns that reads as missing data rather than as
+# "not applicable". It comes back on its own the moment a BOTH run happens.
+# Since 2026-09-13 there is a third side (ASB), so "more than one side" is no
+# longer the same thing as "LA and WM": a WM + ASB run gets no sheet either.
 $sidesInRun = @($cases | ForEach-Object { [string]$_.QueueLabel } | Where-Object { $_ } | Sort-Object -Unique)
-$hasComparison = ($sidesInRun.Count -gt 1)
+$hasComparison = (($sidesInRun -contains 'LA') -and ($sidesInRun -contains 'WM'))
 if ($hasComparison) {
     $sheets += @{ Name = 'Comparison'; Header = $cmpHeader; Rows = $cmpRows; AutoFilter = $true }
 }
@@ -585,7 +635,7 @@ if (-not $hasComparison) { $cmpNote = '' }
 Write-Host ("  sheets   : Summary, Results ({0}), Errors ({1}), Messages ({2}), {3}Verification ({4})" -f `
     $resultRows.Count, $errRows.Count, $msgRows.Count, $cmpNote, $verRows.Count) -ForegroundColor DarkGray
 if (-not $hasComparison) {
-    Write-Host ("  note     : single queue side ($($sidesInRun -join ', ')) - no LA-vs-WM Comparison sheet") -ForegroundColor DarkGray
+    Write-Host ("  note     : queue side(s) $($sidesInRun -join ', ') - no LA-vs-WM Comparison sheet (needs both LA and WM in the run)") -ForegroundColor DarkGray
 }
 $passColour = 'Green'; if ($caseFail -gt 0) { $passColour = 'Red' }
 Write-Host ("  cases    : {0} passed, {1} failed, {2} not run" -f $casePass, $caseFail, $caseNotRun) -ForegroundColor $passColour

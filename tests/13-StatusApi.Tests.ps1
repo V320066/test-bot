@@ -602,7 +602,154 @@ It 'the settings loader validates the endpoint and refuses plain http' {
     Assert-Throws { Get-StatusApiSettings -Config $httpCfg } 'must be https'
 }
 
+It 'status pushes are one at a time with a pause between cases, and the ADDs get the full two minutes (owner, 2026-09-14 evening)' {
+    # Six at a time caused errors in TMS; back-to-back pushes did too.
+    Assert-Equal 1 $script:Set.ParallelPushes 'parallelPushes 1 = sequential'
+    Assert-True ($script:Set.PushGapSeconds -ge 5) "pushGapSeconds is $($script:Set.PushGapSeconds); the owner asked for a pause between pushes"
+    Assert-Equal 120 ([int]$script:Cfg.timing.addSettleSeconds) 'wait 120 s even after a single ADD'
+    Assert-Equal 120 ([int]$script:Cfg.timing.batchSettleSeconds) 'and 120 s after several'
+    # The SETUP round (a DD row's second stop) follows the ADDs after a shorter,
+    # separate wait (owner, 2026-09-24: "send modify after 30 secs, then push";
+    # 60 s since 2026-09-30).
+    Assert-Equal 60 ([int]$script:Cfg.timing.setupGapSeconds) 'the setup round goes out 60 s after the ADDs (30 from 2026-09-24; owner 2026-09-30: "increase after time to 60 secs")'
+    $tSend = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
+    Assert-Match $tSend 'setupGapSeconds' 'Send-Payloads reads the setup gap from config.timing'
+    Assert-Match $tSend '\$setupGap = Get-SetupGapSeconds' 'the wait before the setup rounds is the setup gap, not the settle wait'
+    # No setting = no pause, so a config without it behaves as before.
+    $cfgNo = Import-HarnessConfig -Path (Join-Path $RepoRoot 'config.json')
+    $cfgNo.statusApi.PSObject.Properties.Remove('pushGapSeconds')
+    Assert-Equal 0 (Get-StatusApiSettings -Config $cfgNo).PushGapSeconds 'absent = 0'
+    # Send-Payloads honours the gap on the sequential path only, and never
+    # before the first case.
+    $t = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
+    Assert-Match $t 'PushGapSeconds' 'the sequential push loop reads the gap'
+    Assert-Match $t '\$gap -gt 0 -and \$pushedSoFar -gt 0' 'no pause before the first push'
+    # The waits after a MODIFY are FOUR MINUTES (owner, 2026-09-24: "wait 4
+    # mins after you send modify ... in regression testing wait for 4 mins"):
+    # between MODIFY rounds, after the last MODIFY, and after the setup round
+    # before the push. (2026-09-15 it was ten minutes after the last MODIFY.)
+    # 150 since 2026-09-30 (owner: "reduce time from 240 secs to 150 secs
+    # after each modify phase in regression testing"); the setup settle
+    # before the push keeps the four minutes.
+    Assert-Equal 260 ([int]$script:Cfg.timing.afterLastModifySettleSeconds) '260 s after the last MODIFY before the status read (owner 2026-09-30: "increase time after the whole regression testing is done"; 150 earlier that day, 240 from 2026-09-24)'
+    Assert-Equal 150 ([int]$script:Cfg.timing.modifyRoundGapSeconds) '150 s between MODIFY rounds (240 before 2026-09-30)'
+    Assert-Equal 240 ([int]$script:Cfg.timing.setupSettleSeconds) 'four minutes after the setup round before the pushes - unchanged, it is what lets the second leg attach before the push'
+    Assert-Match $tSend 'setupSettleSeconds' 'Send-Payloads reads the setup settle before the pushes'
+    $tQuick = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Quick-Test.ps1'))
+    Assert-Match $tQuick '\$CheckAfterSeconds = 60' 'the single test (Quick-Test) waits 60 s after its MODIFY (owner, 2026-09-29: "wait 60 secs in single tests after each stage"; 90 on 2026-09-24); the regression waits stay 240'
+    Assert-Match $t 'afterLastModifySettleSeconds' 'Send-Payloads reads it from config.timing before the status-after-MODIFY read'
+    # A run holding ONE test case (one scenario at one status - the UI's
+    # Single test mode) waits 60 s after each stage instead (owner,
+    # 2026-09-29: "after all adds 60 secs and 1 stage of modify again wait
+    # 60 secs"); more than one case = the regression waits above.
+    Assert-Equal 60 ([int]$script:Cfg.timing.singleTestSettleSeconds) 'single test: 60 s after each stage of the plain flow (never after a setup round - tests/15)'
+    Assert-Match $t 'function Get-SingleTestSettleSeconds' 'Send-Payloads decides "single test" from the manifest (exactly one case)'
+    Assert-Match $t '\$keys\.Count -ne 1' 'one case = single test; anything else keeps the regression waits'
+    # the definition plus three call sites: ADD/setup settle, round gap, after-last-MODIFY settle
+    Assert-True (([regex]::Matches($t, 'Get-SingleTestSettleSeconds')).Count -ge 4) 'the single-test wait is applied at every stage wait (ADD/setup settle, round gap, after-last-MODIFY settle)'
+}
+
 It 'the shipped config points at a TEST environment, never production' {
     Assert-Match $script:Set.BaseUrl 'ts1' 'the TS1 test endpoint'
     Assert-True ($script:Set.BaseUrl -notmatch '(?i)prod') 'no prod endpoint in the shipped config'
+}
+
+# ---------------------------------------------------------------- auto-accepting carriers (live run 2026-09-07)
+# On some lanes the carrier accepts the tender the moment it is offered, so
+# processTender lands the load on 320, not 310. Eight cases failed for it on
+# the first full matrix run; four of them had TENDER_ACCEPTED as their target
+# and had in fact arrived.
+function New-AutoAcceptSystem {
+    param([string]$Start = 'PLANNED')
+    $state = [pscustomobject]@{ Status = $Start; Bodies = @() }
+    $invoker = {
+        param($Url, $Body, $TimeoutSec)
+        $state.Bodies += $Body
+        if ($Body -match 'processTenderAccept') { $state.Status = 'TENDER_ACCEPTED' }
+        elseif ($Body -match 'processTender') { $state.Status = 'TENDER_ACCEPTED' }   # the carrier accepts at once
+        return [pscustomobject]@{ StatusCode = 200; Body = $script:OkBody; Transport = '' }
+    }.GetNewClosure()
+    $reader = { param($Ship) return $state.Status }.GetNewClosure()
+    return [pscustomobject]@{ Invoker = $invoker; Reader = $reader; CarrierReader = { param($L) return 'ABCD' }; State = $state }
+}
+
+It 'a carrier that auto-accepts the tender counts as TENDER_ACCEPTED reached, and the accept is never sent' {
+    $f = New-AutoAcceptSystem
+    $res = Set-ShipmentStatus -ShipmentNumber '10000001' -TargetStatus 'TENDER_ACCEPTED' -Settings $script:Set `
+                -SystemLoadId '23354896' -HttpInvoker $f.Invoker -StatusReader $f.Reader `
+                -CarrierReader $f.CarrierReader -Sleeper $script:NoSleep
+    Assert-True $res.Ok $res.Error
+    Assert-Equal 'TENDER_ACCEPTED' $res.StatusReached
+    Assert-Equal 1 $f.State.Bodies.Count 'only the tender went out - the service had already accepted it'
+    Assert-Match $f.State.Bodies[0] '<ns0:OperationName>processTender</ns0:OperationName>'
+    Assert-Match $res.Note 'accepted the tender automatically' 'the note says what happened'
+}
+
+It 'a carrier that auto-accepts makes TENDERED unattainable - failed by name, with the cause and the remedy' {
+    $f = New-AutoAcceptSystem
+    $res = Set-ShipmentStatus -ShipmentNumber '10000001' -TargetStatus 'TENDERED' -Settings $script:Set `
+                -SystemLoadId '23354896' -HttpInvoker $f.Invoker -StatusReader $f.Reader -Sleeper $script:NoSleep
+    Assert-True (-not $res.Ok) 'TENDERED was not held'
+    Assert-Equal 'TENDER_ACCEPTED' $res.StatusReached
+    Assert-Match $res.Error 'accepts tenders automatically' 'names the cause'
+    Assert-Match $res.Error 'applicable_statuses' 'names the remedy'
+    Assert-Equal 1 $f.State.Bodies.Count 'nothing else was sent'
+}
+
+It 'a load already at its target (a re-push after -Resume) is verified without a single call' {
+    $f = New-FakeSystem -Start 'TENDER_ACCEPTED'
+    $res = Set-ShipmentStatus -ShipmentNumber '10000001' -TargetStatus 'TENDER_ACCEPTED' -Settings $script:Set `
+                -SystemLoadId '23354896' -HttpInvoker $f.Invoker -StatusReader $f.Reader `
+                -CarrierReader $f.CarrierReader -Sleeper $script:NoSleep
+    Assert-True $res.Ok $res.Error
+    Assert-Equal 0 $f.State.Bodies.Count 'no call'
+    Assert-Match $res.Note 'already at TENDER_ACCEPTED'
+}
+
+It 'a load already TENDERED is walked from the accept only' {
+    $f = New-FakeSystem -Start 'TENDERED'
+    $res = Set-ShipmentStatus -ShipmentNumber '10000001' -TargetStatus 'TENDER_ACCEPTED' -Settings $script:Set `
+                -SystemLoadId '23354896' -HttpInvoker $f.Invoker -StatusReader $f.Reader `
+                -CarrierReader $f.CarrierReader -Sleeper $script:NoSleep
+    Assert-True $res.Ok $res.Error
+    Assert-Equal 1 $f.State.Bodies.Count 'one call'
+    Assert-Match $f.State.Bodies[0] '<ns0:OperationName>processTenderAccept</ns0:OperationName>' 'the accept, not a second tender'
+    Assert-Match $res.Note 'processTender skipped'
+}
+
+It 'a load already PAST a TENDERED target before any call is refused by name, nothing sent' {
+    $f = New-FakeSystem -Start 'TENDER_ACCEPTED'
+    $res = Set-ShipmentStatus -ShipmentNumber '10000001' -TargetStatus 'TENDERED' -Settings $script:Set `
+                -SystemLoadId '23354896' -HttpInvoker $f.Invoker -StatusReader $f.Reader -Sleeper $script:NoSleep
+    Assert-True (-not $res.Ok)
+    Assert-Equal 0 $f.State.Bodies.Count 'nothing sent'
+    Assert-Match $res.Error 'PAST the required TENDERED'
+}
+
+# ---------------------------------------------------------------- do-not-auto-accept (2026-09-07)
+# processTender.AutoAcceptControlEnumVal is the tender dialog's "Auto-Accept"
+# choice. The shipped config sends AUTOACCEPTCTRL_FALSE ("Do not Auto-Accept
+# Tender") so TENDERED can be held on the lanes whose tariff auto-accepts.
+It 'processTender carries AutoAcceptControlEnumVal AFTER LoadTenderData when asked, and omits it when blank' {
+    $t = New-StatusApiEnvelope -Operation 'processTender' -SystemLoadId '23354896' -AutoAcceptControl 'AUTOACCEPTCTRL_FALSE'
+    Assert-Match $t '</ns0:LoadTenderData>\s*<ns0:AutoAcceptControlEnumVal>AUTOACCEPTCTRL_FALSE</ns0:AutoAcceptControlEnumVal>\s*</ns0:processTender>' 'WSDL sequence order: after LoadTenderData, inside processTender'
+    $none = New-StatusApiEnvelope -Operation 'processTender' -SystemLoadId '23354896'
+    Assert-True ($none.IndexOf('AutoAccept') -lt 0) 'blank = element omitted (tariff default)'
+    $acc = New-StatusApiEnvelope -Operation 'processTenderAccept' -SystemLoadId '23354896' -CarrierCode 'ABCD' -AutoAcceptControl 'AUTOACCEPTCTRL_FALSE'
+    Assert-True ($acc.IndexOf('AutoAccept') -lt 0) 'the accept never carries it'
+    Assert-Throws { New-StatusApiEnvelope -Operation 'processTender' -SystemLoadId '1' -AutoAcceptControl 'NO' } 'AutoAcceptControlEnumValType'
+}
+
+It 'the shipped config says Do not Auto-Accept, the settings loader reads it, and the tender call sends it' {
+    Assert-Equal 'AUTOACCEPTCTRL_FALSE' $script:Set.TenderAutoAcceptControl 'config.statusApi.tender.autoAcceptControl'
+    $f = New-FakeSystem
+    $res = Set-ShipmentStatus -ShipmentNumber '10000001' -TargetStatus 'TENDERED' -Settings $script:Set `
+                -SystemLoadId '23354896' -HttpInvoker $f.Invoker -StatusReader $f.Reader -Sleeper $script:NoSleep
+    Assert-True $res.Ok $res.Error
+    Assert-Match $f.State.Bodies[0] '<ns0:AutoAcceptControlEnumVal>AUTOACCEPTCTRL_FALSE</ns0:AutoAcceptControlEnumVal>' 'on the wire'
+    # A config without the section still works - the element is simply omitted.
+    $cfgNo = Import-HarnessConfig -Path $TestConfig
+    $cfgNo.statusApi.PSObject.Properties.Remove('tender')
+    $setNo = Get-StatusApiSettings -Config $cfgNo
+    Assert-Equal '' $setNo.TenderAutoAcceptControl 'no section = blank'
 }

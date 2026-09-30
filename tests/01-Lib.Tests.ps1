@@ -163,6 +163,17 @@ It 'date rule: past dates and delivery-before-pickup are reported, valid pairs a
         PICKUP_DATE_1 = (Get-Date).Date.AddDays(5).ToString('yyyyMMdd')
         DELIVERY_DATE_1 = (Get-Date).Date.AddDays(7).ToString('yyyyMMdd') }
     Assert-Equal 0 $ok.Count 'valid pair'
+    # Same-day delivery is real traffic (11 of 75 raw export records, and the
+    # owner's 2026-09-06 sheet), so pickup = delivery is NOT an issue.
+    $same = Test-HarnessDateRule -Fields @{
+        PICKUP_DATE_1 = (Get-Date).Date.AddDays(5).ToString('yyyyMMdd')
+        DELIVERY_DATE_1 = (Get-Date).Date.AddDays(5).ToString('yyyyMMdd') }
+    Assert-Equal 0 $same.Count 'same-day delivery is allowed'
+    $before = @(Test-HarnessDateRule -Fields @{
+        PICKUP_DATE_1 = (Get-Date).Date.AddDays(6).ToString('yyyyMMdd')
+        DELIVERY_DATE_1 = (Get-Date).Date.AddDays(5).ToString('yyyyMMdd') })
+    Assert-Equal 1 $before.Count 'delivery before pickup is still reported'
+    Assert-Match $before[0] 'is before'
 }
 
 It 'date rule: a malformed date always THROWS regardless of allow flags' {

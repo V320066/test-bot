@@ -13,11 +13,12 @@
   },
 
   "routing": {
-    "_comment": "PCS.WM.I2.PAYLOAD feeds the Azure implementation; PCS.LA.I2.PAYLOAD feeds legacy WebMethods. A scenario whose queue column is BOTH is generated twice - once per queue, each with its own shipment ID and otherwise identical field values - so the two implementations can be compared scenario by scenario.",
+    "_comment": "PCS.WM.I2.PAYLOAD feeds the Azure implementation; PCS.LA.I2.PAYLOAD feeds legacy WebMethods; PCS.WM.I2.PAYLOAD_ASB (added 2026-09-13) is the Azure Service Bus route. A scenario whose queue column is BOTH is generated twice - once per queue in bothQueues, each with its own shipment ID and otherwise identical field values - so the two implementations can be compared scenario by scenario. BOTH stays the LA + WM pair; ASB is reached by its label (queue column or Generate-Payloads -Queue ASB / the UI Queue box), never by BOTH. queueLabels is the list every queue-side choice is built from: the label is what the scenarios.csv queue column, -Queue and the UI Queue box accept, and what the manifest's QueueLabel column carries.",
     "bothQueues": ["PCS.LA.I2.PAYLOAD", "PCS.WM.I2.PAYLOAD"],
     "queueLabels": {
       "PCS.LA.I2.PAYLOAD": "LA",
-      "PCS.WM.I2.PAYLOAD": "WM"
+      "PCS.WM.I2.PAYLOAD": "WM",
+      "PCS.WM.I2.PAYLOAD_ASB": "ASB"
     }
   },
 
@@ -124,8 +125,13 @@
       "_comment": "Each query takes EXACTLY ONE '?' bind and must be a single SELECT (DbQuery refuses anything else). Join path from the owner's working query (2026-09-03): SHPM_T A -> LD_LEG_DETL_T B on SHPM_ID -> LD_LEG_T C on LD_LEG_ID; CARR_T joins on C.CARR_CD. DISTINCT because LD_LEG_DETL_T can hold several detail rows for one shipment on one load; if a shipment genuinely sits on more than one load the lookup returns several ids and the harness refuses to guess. ELMT_T is deliberately NOT joined - it multiplies rows and adds nothing needed here.",
       "loadIdSql": "SELECT DISTINCT B.LD_LEG_ID FROM SHPM_T A JOIN LD_LEG_DETL_T B ON A.SHPM_ID = B.SHPM_ID WHERE A.SHPM_NUM = ?",
       "statusSql": "SELECT DISTINCT C.CUR_OPTLSTAT_ID FROM SHPM_T A JOIN LD_LEG_DETL_T B ON A.SHPM_ID = B.SHPM_ID JOIN LD_LEG_T C ON B.LD_LEG_ID = C.LD_LEG_ID WHERE A.SHPM_NUM = ?",
-      "carrierSql": "SELECT C.CARR_CD FROM LD_LEG_T C WHERE C.LD_LEG_ID = ?"
-    }
+      "carrierSql": "SELECT C.CARR_CD FROM LD_LEG_T C WHERE C.LD_LEG_ID = ?",
+      "_factsNote": "What TMS made of the load, read after the status push and again after the MODIFY phase (2026-09-22, from the owner's errors.csv): the carrier, the SERVICE (SRVC_CD - what TMS shows as the 'service id', e.g. T-DRY / T-REEFER / P-DRY / T-SSM; the harness never sets it, TMS rates the load to one) and the stop count. Recorded in status-results.csv, status-after-modify.csv, the regression CSV and the report; never judged. One bind: the load id. Blank = not read.",
+      "loadFactsSql": "SELECT C.CARR_CD, C.SRVC_CD, C.NUM_STOP FROM LD_LEG_T C WHERE C.LD_LEG_ID = ?",
+      "_legsNote": "The LEGS of a shipment on the TMS side: a second destination is a SEPARATE SHPM_T row, S<8 digits>_2_1 next to the first stop's S<8 digits>_1_1 (proven 2026-09-22 on run-20260922-130256: every DD case at PLANNED and OPEN had the _2_1 row, none at TENDERED / TENDER_ACCEPTED). One bind: legsKeyFormat with the 8 digits inside it, matched with LIKE; the harness then keeps only rows of the form S<the digits>_<n>_<m>. Legs after ADD and after MODIFY go into the regression CSV and the report, so 'the second leg was not created' is read from the database rather than guessed. Blank = not read.",
+      "legsSql": "SELECT A.SHPM_NUM FROM SHPM_T A WHERE A.SHPM_NUM LIKE ?"
+    },
+    "legsKeyFormat": "S{SHIPMENT_ID}_%"
   },
 
   "statusApi": {
@@ -143,11 +149,15 @@
       "backoffMultiplier": 2
     },
     "verify": {
-      "_comment": "After each call the shipment's status is confirmed by POLLING THE DATABASE for CUR_OPTLSTAT_ID. The HTTP response is never taken as proof on its own, and a bare Start-Sleep is never the verification mechanism. afterModifyObserveSeconds: after a case's LAST MODIFY has been sent, the status is watched for this long and recorded (status-after-modify.csv, 'Status After MODIFY' in the report). OBSERVATION ONLY - it stops early when the status moves off the pushed one. Added 2026-09-03 after live runs showed TENDERED falling back to PLANNED and TENDER_ACCEPTED to TENDERED once the MODIFY landed. 0 disables it.",
+      "_comment": "After each call the shipment's status is confirmed by POLLING THE DATABASE for CUR_OPTLSTAT_ID. The HTTP response is never taken as proof on its own, and a bare Start-Sleep is never the verification mechanism. afterModifyObserveSeconds: after a case's LAST MODIFY has been sent, the status is watched for this long and recorded (status-after-modify.csv, 'Status After MODIFY' in the report). OBSERVATION ONLY - it stops early when the status moves off the pushed one. Added 2026-09-03 after live runs showed TENDERED falling back to PLANNED and TENDER_ACCEPTED to TENDERED once the MODIFY landed. 0 disables it. pollIntervalSeconds went 5 -> 2 on 2026-09-14: a read now costs ~0.1 s through the persistent DbQuery server (one JVM per run instead of one per read), so polling more often costs nothing and stops the 5 s over-wait after every call.",
       "timeoutSeconds": 120,
-      "pollIntervalSeconds": 5,
+      "pollIntervalSeconds": 2,
       "afterModifyObserveSeconds": 120
     },
+    "parallelPushes": 1,
+    "_parallelPushesNote": "How many test cases Send-Payloads pushes to their status at the same time. 1 = one after the other. Went 6 -> 1 on 2026-09-14 evening (owner: pushing that fast caused errors in TMS); the 6-worker path is still there and is measured at ~7 s for 8 cases, but with the persistent DbQuery JVM the sequential path is fast enough. Each worker runspace has its own DbQuery server and makes its own HTTP calls; results are recorded exactly as before.",
+    "pushGapSeconds": 5,
+    "_pushGapSecondsNote": "Pause between one case's status push and the next when parallelPushes is 1 (owner, 2026-09-14 evening: a bit slower, back-to-back pushes were causing errors). 0 = no pause. Not applied in the parallel path.",
     "operations": {
       "_comment": "processTender and processTenderAccept are confirmed (200 OK on TS1, status verified in the load database). The return-to-open name was WRONG in the brief: TS1 answered 'Operation name ProcessLoadReturnToOpen is not defined' (2026-09-03, com.i2.cis.api.operation.OperationException) - so the earlier 500 was the name, not the plan id. tools/Probe-StatusApiOperation.ps1 tested 12 candidates with a dummy load id the same day: only processLoadReturnToOpen (lower-case p) and processTenderCancel are defined. NOTE the probe got HTTP 200 with NO fault for load id 0 from both, so a 2xx from this service proves nothing - the CUR_OPTLSTAT_ID poll is the only verification, as designed. With the corrected name OPEN was VERIFIED live the same day: a real load reached 300.",
       "returnToOpen": {
@@ -157,6 +167,11 @@
     },
     "systemPlanId": "9999",
     "_systemPlanIdNote": "SystemPlanID is the CONSTANT 9999 for every load. It is not derived and not looked up, which is why it lives here as a named constant rather than as a magic number inline. The earlier ProcessLoadReturnToOpen failure sent SystemPlanID equal to SystemLoadID; that is almost certainly what the 500 was about.",
+
+    "tender": {
+      "_comment": "The 'Auto-Accept' choice of the TMS tender dialog, sent on every processTender as AutoAcceptControlEnumVal (from the TransportationManager2 WSDL, 2026-09-07). AUTOACCEPTCTRL_FALSE = 'Do not Auto-Accept Tender', AUTOACCEPTCTRL_TRUE = 'Auto-Accept Tender', AUTOACCEPTCTRL_USEDEFAULT = 'Default as per Tariff Service'. Blank omits the element, which is the tariff default - on the reefer LA->10275 and STL->51229 lanes that accepted the tender instantly (first matrix run 2026-09-07), so TENDERED could not be held. FALSE is what lets every scenario run at TENDERED.",
+      "autoAcceptControl": "AUTOACCEPTCTRL_FALSE"
+    },
 
     "defaults": {
       "_comment": "There is deliberately NO carrierCode default. We never assign carriers - the carrier is already on the load by the time it is tendered - so processTenderAccept reads CarrierCode from the load's own database row at call time. A hardcoded carrier would risk either failing the accept or, far worse, succeeding against the WRONG carrier. If the carrier cannot be resolved the transition FAILS; it never falls back. tenderAcceptedBy is different: an audit string saying who accepted, not a business key, so it keeps a sensible default.",
@@ -201,9 +216,21 @@
   },
 
   "timing": {
-    "_comment": "THE SEND FLOW IS BATCHED (owner, 2026-09-03: 'needs to be fast'). Send-Payloads puts every ADD on the queue back to back, waits ONCE - addSettleSeconds after a single ADD, batchSettleSeconds after several - then pushes every case to its status; the MODIFY phase does the same (send all, one settle wait, one status read per case). addToModifyDelaySeconds and scenarioGapSeconds are still written into the manifest's DelayAfterSeconds for the record but Send-Payloads no longer waits on them; the delay_seconds scenario column is likewise recorded, not honoured.",
-    "addSettleSeconds": 60,
+    "_comment": "THE SEND FLOW IS BATCHED (owner, 2026-09-03: 'needs to be fast'). Send-Payloads puts every ADD on the queue back to back, waits ONCE - addSettleSeconds after a single ADD, batchSettleSeconds after several; both 120 since 2026-09-14 evening, the owner wants the full two minutes before any status is touched - then pushes every case to its status (one at a time, pushGapSeconds apart, see statusApi); the MODIFY phase does the same (send all, one settle wait, one status read per case). addToModifyDelaySeconds and scenarioGapSeconds are still written into the manifest's DelayAfterSeconds for the record but Send-Payloads no longer waits on them; the delay_seconds scenario column is likewise recorded, not honoured.",
+    "addSettleSeconds": 120,
     "batchSettleSeconds": 120,
+    "setupGapSeconds": 60,
+    "_setupGapNote": "The wait between the ADDs and the SETUP round (a DD row's second stop, sent before the status push), and between setup rounds - owner, 2026-09-24: 'send adds, then send modify after 30 secs, then push operational status'; raised to 60 on 2026-09-30 (owner: 'increase after time to 60 secs'). The wait AFTER the setup round, before any status is touched, is still batchSettleSeconds (120). Absent = the settle wait. NOTE: on 2026-09-15 a second-stop message right behind its ADD (0 s, Action ADD) dropped every DD load to OPEN; 120 s (2026-09-24, run-20260924-053913) attached every second leg and every push verified.",
+    "modifyRoundGapSeconds": 150,
+    "afterLastModifySettleSeconds": 260,
+    "_afterLastModify260Note": "260 since 2026-09-30 (owner: 'increase time after the whole regression testing is done, make it 260 secs') - the wait after the LAST MODIFY round before the status-after-MODIFY read; the gap between rounds stays 150.",
+    "setupSettleSeconds": 240,
+    "_modifyWaits150Note": "modifyRoundGapSeconds and afterLastModifySettleSeconds were 240 from 2026-09-24 to 2026-09-30 (owner: four minutes after any MODIFY); 150 since 2026-09-30 (owner: 'reduce time from 240 secs to 150 secs after each modify phase in regression testing'). setupSettleSeconds stays 240: it is the wait BEFORE the push after a DD row's second-stop message, and shortening it is what left the pushes with one leg on 2026-09-30.",
+    "singleTestSettleSeconds": 60,
+    "_singleTestSettleNote": "A SINGLE TEST is a run holding exactly one test case (one scenario at one status - the UI's Single test mode). Owner, 2026-09-29: 'wait 60 secs in single tests after each stage - after all adds 60 secs and 1 stage of modify again wait 60 secs'. In such a run this value replaces the stage waits of the plain flow: the settle after the ADDs before the push, the gap between MODIFY rounds and the settle after the last MODIFY before the status read. It NEVER replaces the wait after a setup round (setupSettleSeconds, 240): on 2026-09-30 five DD single tests pushed a minute after the second-stop message and every one found ONE leg - TMS needs the four minutes to attach the stop before the push. Any run with more than one case keeps the regression waits above. Remove the key to switch it off. Quick-Test -CheckAfterSeconds defaults to 60 for the same reason.",
+    "_setupSettleNote": "The wait after the LAST setup round (a MODIFY-kind message) before any status is pushed - owner, 2026-09-24: four minutes after a MODIFY goes out, in a single test and in regression testing alike. Absent = batchSettleSeconds. The same four minutes are modifyRoundGapSeconds (between MODIFY rounds) and afterLastModifySettleSeconds (before the status-after-MODIFY read); Quick-Test -CheckAfterSeconds defaults to 240 too.",
+    "_afterLastModifySettleNote": "How long Send-Payloads waits after the LAST MODIFY round has gone out before reading the status after MODIFY (owner, 2026-09-15: 'after the last modify is sent you might have to wait for some more time'). Ten minutes, the most TMS has been seen to take over a MODIFY. Absent = the batch settle (120). The status-after-MODIFY observation window (statusApi.verify.afterModifyObserveSeconds) starts AFTER this wait.",
+    "_modifyRoundGapNote": "The MODIFY phase goes out IN ROUNDS since 2026-09-15 (owner): every case's MODIFY, then this many seconds, then every MODIFY2, the gap again, every MODIFY3 ... TMS can take up to ten minutes over a MODIFY, so a case must not get its next message straight after the last; with the whole matrix in each round a case's messages are already minutes apart, and this gap adds to that. Raise it (600 = ten minutes) if MODIFY2 still lands before MODIFY has applied. 0 = rounds back to back.",
     "addToModifyDelaySeconds": 60,
     "scenarioGapSeconds": 0
   }

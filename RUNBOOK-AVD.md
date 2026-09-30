@@ -116,6 +116,7 @@ the readers up from config.
 .\Quick-Test.ps1 -ModifyOrigin STL                   # change one thing on the MODIFY
 .\Quick-Test.ps1 -NonAlc N -Destination 30500        # plain switches hit both messages
 .\Quick-Test.ps1 -BothQueues                         # LA + WM, separate id each
+.\Quick-Test.ps1 -Queue PCS.WM.I2.PAYLOAD_ASB        # one shipment to the ASB queue (Quick-Test takes the full name, not the label)
 .\Quick-Test.ps1 -Matrix -BothQueues                 # all origin x destination pairs
 .\Quick-Test.ps1 -ModifyShipmentId 10459999          # never-added MODIFY shape
 .\Quick-Test.ps1 -Raw "CODE_217=ZZ"                  # any mapped field, literally
@@ -137,7 +138,10 @@ the readers up from config.
 .\Report-ShipmentIds.ps1 -CheckDb                    # what was used, for what
 ```
 
-Or the same through `ui\Start-Harness.cmd`, Regression mode: Send ADD, read
+Or the same through `ui\Start-Harness.cmd`, Regression mode: pick the queue
+side in the **Queue** box (LA = legacy WebMethods, WM = Azure Logic Apps,
+ASB = `PCS.WM.I2.PAYLOAD_ASB`, the Azure Service Bus route; the banner
+follows it; headless equivalent `Generate-Payloads -Queue WM`), Send ADD, read
 the CSV, tick, Send MODIFY. The `PassFail` column in the CSV is yours; the
 harness never writes it and keeps whatever you type when it updates the file.
 
@@ -175,11 +179,25 @@ the database and must never be issued again.
   every file before sending - if a payload changed since verification it
   stops. That is deliberate; regenerate instead of bypassing.
 - A failed ADD stops the whole run. Fix, then `-Resume` (skips everything
-  already OK). `-Only S03_ORIGIN_CHANGE` re-runs one scenario.
-- **Adding a scenario = adding a row to `scenarios.csv`.** Columns:
-  `fields` (both messages), `add_fields` / `modify_fields` / `modify2_fields`
-  (second MODIFY), `modify_ship_id` (`NEW` = never-added shape),
-  `delay_seconds`, `allow_invalid_dates`. Values may use `{{SHIPMENT_ID}}`,
+  already OK). `-Only S04_ORIGIN` re-runs one scenario.
+- **Adding a scenario = a row in `scenarios-template.xlsx`** (paste the real
+  ADD and MODIFY payloads, one per cell - sheet `FILL IN HERE` for the
+  same-destination cases, sheet `DESTINATIONS` for the different-destination
+  chains of 2 to 5 MODIFYs, sheet `Sheet1` for a row that must run the
+  NORMAL flow - ADD, status push, then its MODIFY(s) - whatever the switches
+  say; a `Sheet1` row named like an earlier row REPLACES it, keeping its id,
+  which is how the owner's new Load Sequence pair became `S27` on
+  2026-09-29), then
+  `.\tools\Import-ScenarioSheet.ps1 -SetupWithAdd -OutPath scenarios.csv -Force`
+  (reads all the sheets into one CSV; `-SetupWithAdd` is the shipped shape since
+  2026-09-24 - a DD row's second stop goes out before the status push;
+  **close the workbook in Excel first** - an open workbook is locked, or
+  copy it and pass the copy with `-SheetPath`). Read its report: a NOTE is something to check, an
+  ERROR names a byte the field map does not cover. The CSV columns it fills:
+  `fields` (every message), `add_fields` / `modify_fields` /
+  `modify2_fields`..`modify5_fields` (each a further MODIFY, stacking on the
+  last), `modify_ship_id` (`NEW` = never-added shape), `delay_seconds`,
+  `allow_invalid_dates`. Values may use `{{SHIPMENT_ID}}`,
   `{{SCENARIO_ID}}`, `{{TODAY+n}}`.
 - The comparison is the deliverable: `out\<RunId>\runlog.csv` has
   `LegacyShipNum` + UTC timestamps precisely so it joins against Datadog CSV

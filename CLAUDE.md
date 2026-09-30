@@ -57,6 +57,123 @@ Hard rules that are easy to trip over:
   isolated-runspace test that reproduces the real launch shape.
 - Never weaken `Test-Payload.ps1` or the guardrails listed in CONTEXT.md.
 - Adding a scenario must remain a `scenarios.csv` row - never a code change.
+  **Since 2026-09-06 the rows are GENERATED**: the owner pastes real payload
+  pairs into `scenarios-template.xlsx` (gitignored) and
+  `tools/Import-ScenarioSheet.ps1 -SetupWithAdd -OutPath scenarios.csv -Force`
+  rewrites the registry (`-SetupWithAdd` since 2026-09-24, see the two-stop
+  bullet below); `tests/16` fails if the CSV drifts from the sheet, so don't
+  hand-edit it. A byte the sheet changes outside `fieldmap.csv` fails the row
+  with its offset - map the field, never guess. Two data sheets since
+  2026-09-07: `FILL IN HERE` (same destination, ADD + 1-2 MODIFYs) and
+  `DESTINATIONS` (different destination, ADD + 2-5 MODIFYs,
+  `modify_payload`..`modify5_payload`); the tool reads both into ONE CSV.
+  **A third since 2026-09-29: `Sheet1`, the NORMAL-FLOW sheet**
+  (`-NormalFlowSheets`, group `normal flow`): its rows are always ADD,
+  status push, then MODIFY(s) - never a setup message, whatever
+  `-SetupWithAdd` / `-SetupAllOn` say - and **a Sheet1 row named like a
+  row on an earlier sheet REPLACES it** (same id, same position; owner:
+  "dont create a new load sequence, replace the 40 with the 27"). That is
+  how `S27_LOAD_SEQUENCE` became the owner's new pair (ADD, then ONE
+  MODIFY adding stop 2: "first send add then change operational status
+  and then send modify"), `S23_PDRY_SWAP_PDCN_DRY_REFER` (a new pair) and
+  `S22_PDRY_SWAP_PDCN_REFER_DRY` (a SYNTHETIC mirror of the S23 pair the
+  harness built at the owner's request - the only row that is not a real
+  export; swap it for a real one when there is one); the old FILL IN HERE
+  rows are dropped. A replacement KEEPS the replaced
+  row's statuses (and description body) unless its own cells say
+  otherwise - the PDRY rows stay TENDERED / TENDER_ACCEPTED ("i dont want
+  pdry in open and planned"). Owner rule: a new pair for an existing test
+  REPLACES it, never a new test case; Load Sequence stays as it is.
+  A case is ADD then up to five MODIFYs (`MODIFY`, `MODIFY2`..`MODIFY5`,
+  columns `modify_fields`..`modify5_fields`, each stacking on the last) -
+  never hard-code the list, use `Get-HarnessMsgTypes` /
+  `Get-HarnessModifyMsgTypes`. **Dates come from the policy, not the sheet,
+  EXCEPT on the `DESTINATIONS` sheet (2026-09-22): there each MODIFY keeps
+  the sheet's day offsets from its ADD** - the second stop delivers a day
+  after the first, the third five days - because that is what the owner's
+  exports and real traffic carry, and flattening it is what made the second
+  stop fail to attach. `-SheetDateOffsets @()` turns it off; do not.
+- **Same-day delivery is valid** (real traffic proves it); only delivery
+  BEFORE pickup and past dates are date-rule violations.
+- **Since 2026-09-24 the second stop of a `DESTINATIONS` (DD) row is a SETUP
+  message: sent in the ADD phase, BEFORE the status push, with the sheet's
+  Action (MODIFY)** - the owner's decision after the database fact of
+  2026-09-22 (a stop sent after the push to TENDERED / TENDER_ACCEPTED
+  never creates its `SHPM_T` `_2_1` row; at PLANNED / OPEN it always
+  did). The registry is generated with `-SetupWithAdd` (`setup_actions=
+  MODIFY` on the 12 DD rows, manifest `Phase=SETUP`) and `tests/16`
+  derives it the same way. The send shape is ADDs, `timing.setupGapSeconds`
+  (60 s since 2026-09-30, owner: "increase after time to 60 secs"; 30 s
+  from 2026-09-24: "send modify after 30 secs"), setup round,
+  settle wait (120 s), pushes - **never a setup right behind its ADD**, and
+  **never Action ADD** (`-StopAddAction ADD`): the 2026-09-14 shape that
+  did both dropped every DD load to OPEN on `run-20260915-032955` and
+  failed 36 cases. What a TENDERED DD case now tests is "modify a two-stop
+  tendered load", not "add a stop to a tendered load". **The DD
+  load-sequence row (`S39_DD_LOAD_STOP_SEQUENCE`) sends EVERY MODIFY as
+  setup** (owner, 2026-09-24 evening: "send all add, then modify, wait
+  again, then the 2nd modify, then the push"; `S27_LOAD_SEQUENCE` did too
+  until 2026-09-29, when the owner replaced it from `Sheet1` with the
+  normal flow): the import
+  tool's `-SetupAllOn` (default `*LOAD*SEQUENCE*`) names them, the loader
+  allows `setup_actions` to cover every MODIFY (such a case has no MODIFY
+  phase - the push and the facts after it are its result), and the sender
+  sends the setups in rounds by kind with `timing.setupGapSeconds` between
+  (ADDs, 60 s, all setup MODIFY, 60 s, all setup MODIFY2, then
+  `timing.setupSettleSeconds`, pushes). **Four minutes after the setup
+  round before the push, 150 s after each MODIFY round** (owner,
+  2026-09-24: "wait 4 mins after you send modify, in a single test and in
+  regression testing"; 2026-09-30: "reduce time from 240 secs to 150 secs
+  after each modify phase in regression testing"): `setupSettleSeconds`
+  240, `modifyRoundGapSeconds` 150, `afterLastModifySettleSeconds` 260
+  (owner, later on 2026-09-30: "increase time after the whole regression
+  testing is done, make it 260 secs") - for the regression run.
+  **A SINGLE TEST waits 60 s after each stage** (owner, 2026-09-29: "wait
+  60 secs in single tests after each stage - after all adds 60 secs and 1
+  stage of modify again wait 60 secs"): a run whose manifest holds exactly
+  ONE test case (one scenario at one status - the UI's Single test mode)
+  uses `timing.singleTestSettleSeconds` (60) for the settle after the
+  ADDs, the MODIFY round gap and the after-last-MODIFY settle
+  (`Get-SingleTestSettleSeconds` in Send-Payloads); any run with more
+  cases keeps the regression waits. **Never after a setup round**: the
+  first cut shortened that wait too and five DD single tests on
+  2026-09-30 pushed a minute after the second-stop message and found ONE
+  leg (at TENDERED the stop then never attaches) - `setupSettleSeconds`
+  (240) stands whenever a setup message went out, `tests/15` pins it. Quick-Test's `-CheckAfterSeconds`
+  defaults to **60** for the same reason (90 from the 2026-09-24 evening). A
+  MODIFY phase with nothing to send is a notice, not an error. The
+  2026-09-15 normal flow (second stop as a MODIFY after the push) is one
+  switch away: regenerate without `-SetupWithAdd` and update the tests
+  that pin the shape (02, 14, 16). The date policy on a setup row lands
+  where the sheet moves the pickup pair (S31 / S32: MODIFY2), as before.
+- **What TMS made of a load is READ and RECORDED, never judged**
+  (2026-09-22): carrier, service (`LD_LEG_T.SRVC_CD` - the "service id"
+  the owner reads in TMS), `NUM_STOP` and the legs (`SHPM_T` rows) go into
+  `status-results.csv` / `status-after-modify.csv`, the regression CSV
+  (`CarrierAfterAdd` .. `LegsAfterModify`) and the Results sheet through
+  `Read-LoadFacts` and the `loadFactsSql` / `legsSql` config queries. A
+  facts read that fails lands in Notes and never fails a case. **The record
+  DOES name the service** (2026-09-24 correction): bytes 216-220 are the
+  equipment type (`1BVDP`, `1FCDT` - they land verbatim in
+  `LD_LEG_T.EQMT_TYP`) and 221-230 the service code (`P-DRY`, `P-REEFER`,
+  `T-DRY`); the fieldmap's `COMMODITY_CODE` / `SHIP_MODE_2` /
+  `COMMODITY_TEXT` are pieces of those two tokens. Ours are byte-identical
+  to the real exports there. No payload names a CARRIER; whether TMS
+  commits the named service (`SCDS P-DRY`, Aug 4-21) or falls back to
+  `SSM_DONOTUSE T-SSM` (every P-mode ADD since 2026-09-06, ours and
+  anyone's) is the Logic App / TMS side - see TODO 2026-09-24.
+  A pull-date MODIFY pins `DATE_197` at the ADD's
+  value (real pull-date traffic never moves it); the derivation still applies
+  everywhere else.
+- **Load-database reads go through one DbQuery JVM per run**
+  (`java/DbQuery.java --serve`, started by `New-LoadDbReaders`); every
+  script that builds readers closes them in a `finally`
+  (`Close-LoadDbReaders`). Status pushes run `statusApi.parallelPushes` at a
+  time through runspace workers that call the same `Set-ShipmentStatus`; keep
+  anything the workers need free of `$script:` state from the caller.
+  **Shipped at 1** with `statusApi.pushGapSeconds` (5) between cases since
+  2026-09-14 evening: the owner found 6 at a time caused errors in TMS.
+  Don't raise it again without the owner asking.
 - **A run is the MATRIX of scenarios x settable statuses.** One scenario at
   one status is one test case (`S03_ORIGIN_CHANGE@TENDERED`) with its own
   shipment id. `applicable_statuses` blank means all four.

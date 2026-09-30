@@ -131,10 +131,15 @@ if ($readers) {
     $statusReader  = $readers.StatusReader
     $carrierReader = $readers.CarrierReader
 }
-$res = Set-ShipmentStatus -ShipmentNumber $ShipmentNumber -TargetStatus $TargetStatus `
-            -Settings $settings -SystemLoadId $SystemLoadId -SystemPlanId $SystemPlanId `
-            -CarrierCode $CarrierCode -Token $Token -Config $cfg `
-            -LoadIdReader $loadIdReader -StatusReader $statusReader -CarrierReader $carrierReader
+try {
+    $res = Set-ShipmentStatus -ShipmentNumber $ShipmentNumber -TargetStatus $TargetStatus `
+                -Settings $settings -SystemLoadId $SystemLoadId -SystemPlanId $SystemPlanId `
+                -CarrierCode $CarrierCode -Token $Token -Config $cfg `
+                -LoadIdReader $loadIdReader -StatusReader $statusReader -CarrierReader $carrierReader
+} finally {
+    # The readers' DbQuery server (one JVM for the whole call) goes with us.
+    if ($readers) { Close-LoadDbReaders -Readers $readers }
+}
 
 Write-Host ''
 foreach ($c in $res.Calls) {

@@ -56,7 +56,19 @@ function Write-HarnessLog {
         if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
         $path = Join-Path $dir ('harness-' + [datetime]::UtcNow.ToString('yyyyMMdd') + '.log')
         $utf8 = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::AppendAllText($path, ((Get-UtcTimestamp) + '  ' + $Message + [Environment]::NewLine), $utf8)
+        $text = (Get-UtcTimestamp) + '  ' + $Message + [Environment]::NewLine
+        # Parallel status pushes (2026-09-14) append from several runspaces
+        # at once; a collision is an IOException on the open, so retry
+        # briefly rather than drop the line.
+        $attempt = 0
+        while ($true) {
+            try { [System.IO.File]::AppendAllText($path, $text, $utf8); break }
+            catch [System.IO.IOException] {
+                $attempt++
+                if ($attempt -ge 20) { throw }
+                Start-Sleep -Milliseconds 25
+            }
+        }
     } catch {
         Write-Host "  warning: could not write run log: $($_.Exception.Message)" -ForegroundColor Yellow
     }
@@ -285,10 +297,24 @@ function ConvertFrom-FieldSpec {
 # The four operational statuses a scenario may require. Order is the transition
 # map's, not alphabetical: PLANNED is where a shipment lands after its ADD.
 $script:HarnessOperationalStatuses = @('PLANNED', 'OPEN', 'TENDERED', 'TENDER_ACCEPTED')
-$script:HarnessMsgTypes            = @('ADD', 'MODIFY', 'MODIFY2')
+# A case is one ADD followed by up to five MODIFYs (owner, 2026-09-07: the
+# destination scenarios need 2 to 5). MODIFYn stacks on MODIFY(n-1)'s edits;
+# its fields live in modifyN_fields (modify_fields for the first).
+$script:HarnessMaxModify           = 5
+$script:HarnessMsgTypes            = @('ADD', 'MODIFY') + @(2..$script:HarnessMaxModify | ForEach-Object { "MODIFY$_" })
 
 function Get-HarnessOperationalStatuses { return @($script:HarnessOperationalStatuses) }
 function Get-HarnessMsgTypes            { return @($script:HarnessMsgTypes) }
+function Get-HarnessModifyMsgTypes      { return @($script:HarnessMsgTypes | Where-Object { $_ -ne 'ADD' }) }
+function Get-HarnessModifyFieldColumn {
+    # The scenarios.csv column that carries a MODIFY message's own edits:
+    # MODIFY -> modify_fields, MODIFY2 -> modify2_fields, ... MODIFY5.
+    param([Parameter(Mandatory = $true)][string]$MsgType)
+    $t = $MsgType.Trim().ToUpper()
+    if ($t -eq 'MODIFY') { return 'modify_fields' }
+    if ($t -match '^MODIFY([2-9])$' -and [int]$Matches[1] -le $script:HarnessMaxModify) { return ('modify{0}_fields' -f $Matches[1]) }
+    throw "'$MsgType' is not a MODIFY message type"
+}
 
 function Get-TestCaseId {
     # A test case is one scenario at one operational status, so neither half
@@ -350,7 +376,8 @@ function Import-HarnessScenarios {
 
     $statuses  = Get-HarnessOperationalStatuses
     $msgTypes  = Get-HarnessMsgTypes
-    $specCols  = @('fields', 'add_fields', 'modify_fields', 'modify2_fields')
+    $modTypes  = @(Get-HarnessModifyMsgTypes)
+    $specCols  = @('fields', 'add_fields') + @($modTypes | ForEach-Object { Get-HarnessModifyFieldColumn $_ })
     $out       = @()
     $seen      = @{}
     $rowNum    = 0
@@ -422,17 +449,33 @@ function Import-HarnessScenarios {
             throw "$at : delay_seconds must be a whole number of seconds - got '$delayCol'"
         }
 
-        # action_sequence: blank derives the historical plan (ADD, MODIFY, and
-        # MODIFY2 only when modify2_fields is populated). An explicit value
-        # wins, which is what lets an ADD-only or MODIFY-only scenario ship as
-        # a row rather than a code change.
-        $mod2Spec  = Get-RowValue $r 'modify2_fields'
-        $hasMod2   = -not [string]::IsNullOrWhiteSpace($mod2Spec)
+        # action_sequence: blank derives the historical plan (ADD, MODIFY, then
+        # MODIFY2..MODIFY5 for each populated modifyN_fields). An explicit
+        # value wins, which is what lets an ADD-only or MODIFY-only scenario
+        # ship as a row rather than a code change.
+        #
+        # The extra MODIFYs stack, so their columns must be filled left to
+        # right: modify4_fields with a blank modify3_fields is a gap, and a gap
+        # is almost certainly a row pasted one column off - refused, never
+        # closed up silently.
+        $extraMods = @()          # MODIFY2.. whose column is populated, in order
+        $prevBlank = ''
+        foreach ($mt in $modTypes) {
+            if ($mt -eq 'MODIFY') { continue }
+            $colName = Get-HarnessModifyFieldColumn $mt
+            if ([string]::IsNullOrWhiteSpace((Get-RowValue $r $colName))) {
+                if ($prevBlank -eq '') { $prevBlank = $colName }
+                continue
+            }
+            if ($prevBlank -ne '') {
+                throw "$at : $colName is populated but $prevBlank is blank - the MODIFYs stack, so fill the columns left to right without a gap"
+            }
+            $extraMods += $mt
+        }
         $seqCol    = (Get-RowValue $r 'action_sequence').Trim()
         $sequence  = @()
         if ($seqCol -eq '') {
-            $sequence = @('ADD', 'MODIFY')
-            if ($hasMod2) { $sequence += 'MODIFY2' }
+            $sequence = @('ADD', 'MODIFY') + $extraMods
         } else {
             foreach ($tok in ($seqCol -split '[;,]')) {
                 $t = $tok.Trim().ToUpper()
@@ -444,9 +487,61 @@ function Import-HarnessScenarios {
                 $sequence += $t
             }
             if ($sequence.Count -eq 0) { throw "$at : action_sequence is set but names no actions" }
-            if ($hasMod2 -and $sequence -notcontains 'MODIFY2') {
-                throw "$at : modify2_fields is populated but action_sequence ($seqCol) omits MODIFY2 - the second MODIFY would be silently dropped"
+            foreach ($mt in $extraMods) {
+                if ($sequence -notcontains $mt) {
+                    throw "$at : $(Get-HarnessModifyFieldColumn $mt) is populated but action_sequence ($seqCol) omits $mt - that MODIFY would be silently dropped"
+                }
             }
+        }
+
+        # setup_actions / stop_add_actions (2026-09-14, from the two-stop rows).
+        #
+        #   setup_actions     MODIFY kinds that are part of CREATING the
+        #                     shipment, not part of the test: they go out in
+        #                     the ADD phase, right after the ADD and BEFORE
+        #                     the status push. Real traffic adds a second
+        #                     destination as its own message straight after
+        #                     the first (payloads/raw add_2_destination_02),
+        #                     and the first live matrix on the DD rows showed
+        #                     a stop attached AFTER the load was pushed to
+        #                     OPEN / TENDERED never lands. They must be the
+        #                     LEADING MODIFY kinds of action_sequence; since
+        #                     2026-09-24 they may be ALL of them (no MODIFY phase).
+        #   stop_add_actions  MODIFY kinds whose envelope Action is ADD rather
+        #                     than MODIFY - the message that introduces a new
+        #                     stop (LOAD_SEQ_130). That is how real traffic
+        #                     does it; the sheet cells say MODIFY, the raw
+        #                     exports say ADD. The message keeps its MODIFY
+        #                     kind everywhere else (columns, manifest, report).
+        # Both blank = the pre-2026-09-14 behaviour, so older CSVs are intact.
+        $modKindsInSeq = @($sequence | Where-Object { $_ -ne 'ADD' })
+        $listCols = @{ setup_actions = @(); stop_add_actions = @() }
+        foreach ($lc in @('setup_actions', 'stop_add_actions')) {
+            $raw = (Get-RowValue $r $lc).Trim()
+            if ($raw -eq '') { continue }
+            $lst = @()
+            foreach ($tok in ($raw -split '[;,]')) {
+                $t = $tok.Trim().ToUpper()
+                if ($t -eq '') { continue }
+                if ($modTypes -notcontains $t) { throw "$at : $lc must be a ; list of $($modTypes -join '/') - got '$tok'" }
+                if ($sequence -notcontains $t) { throw "$at : $lc names $t, which is not in this row's action sequence ($($sequence -join ';'))" }
+                if ($lst -contains $t) { throw "$at : $lc repeats '$t'" }
+                $lst += $t
+            }
+            $listCols[$lc] = $lst
+        }
+        $setupActions = @($listCols['setup_actions'])
+        if ($setupActions.Count -gt 0) {
+            if ($sequence[0] -ne 'ADD') { throw "$at : setup_actions needs an ADD first in action_sequence - a setup message finishes creating the shipment the ADD started" }
+            for ($k = 0; $k -lt $setupActions.Count; $k++) {
+                if ($modKindsInSeq.Count -le $k -or $modKindsInSeq[$k] -ne $setupActions[$k]) {
+                    throw "$at : setup_actions ($($setupActions -join ';')) must be the LEADING MODIFY kinds of action_sequence ($($sequence -join ';')), in order - setup messages go out right after the ADD"
+                }
+            }
+            # Every MODIFY of the row MAY be setup (2026-09-24, owner - the
+            # load-sequence rows: ADD, stop 2, stop 3, THEN the push): such a
+            # case has no MODIFY phase; the push and what TMS made of the load
+            # after it are its result.
         }
 
         # Field names and value widths. Doing it here means an unknown field or
@@ -486,6 +581,8 @@ function Import-HarnessScenarios {
             Queue             = $queueCol
             ApplicableStatuses = $applicable
             ActionSequence    = $sequence
+            SetupActions      = $setupActions
+            StopAddActions    = @($listCols['stop_add_actions'])
             ExpectedStatus    = $expected
             ModifyShipId      = $modifyShipId
             DelaySeconds      = $delayCol
@@ -688,8 +785,10 @@ function Test-HarnessDateRule {
     foreach ($pair in @(@('PICKUP_DATE_1','DELIVERY_DATE_1'), @('PICKUP_DATE_2','DELIVERY_DATE_2'))) {
         $p = $pair[0]; $dl = $pair[1]
         if ($parsed.ContainsKey($p) -and $parsed.ContainsKey($dl)) {
+            # Delivery BEFORE pickup is the violation. Same-day delivery is real
+            # traffic: 11 of the 75 raw export records and 9 of the 27 owner-sheet
+            # payloads (2026-09-06) pick up and deliver on one date.
             if ($parsed[$dl] -lt $parsed[$p]) { $issues += "$dl ($($Fields[$dl])) is before $p ($($Fields[$p]))." }
-            elseif ($parsed[$dl] -eq $parsed[$p]) { $issues += "$dl equals $p ($($Fields[$p])) - delivery should be later." }
         }
     }
     return $issues
@@ -698,8 +797,9 @@ function Test-HarnessDateRule {
 # ---------------------------------------------------------------- queues
 function Get-QueueTargets {
     # Resolve a scenarios.csv queue column value to one or more queue names.
-    # '' -> config default; 'BOTH' -> both sides; a label (LA/WM) -> that queue;
-    # something containing a dot -> taken as a literal queue name.
+    # '' -> config default; 'BOTH' -> the LA + WM pair (routing.bothQueues);
+    # a label from routing.queueLabels (LA/WM/ASB) -> that queue; something
+    # containing a dot -> taken as a literal queue name.
     param($Config, [AllowEmptyString()][string]$QueueColumn)
     $q = ''
     if ($QueueColumn) { $q = $QueueColumn.Trim() }
@@ -1035,7 +1135,12 @@ function Add-RunLogEntry {
 # Publish-RunReport. Error holds the VERBATIM fault body - never shortened.
 $HarnessStatusResultColumns = @('TimestampUtc', 'RunId', 'ScenarioId', 'TestCaseId', 'Status', 'QueueLabel',
                                 'LegacyShipNum', 'SystemLoadId', 'RequiredStatus', 'StatusReached', 'Ok',
-                                'ElapsedMs', 'Error')
+                                'ElapsedMs', 'Error',
+                                # What TMS made of the load once it was at its status (2026-09-22):
+                                # the carrier, the service it was rated to (SRVC_CD, the 'service
+                                # id' the owner reads in TMS), NUM_STOP, and the shipment's legs
+                                # (SHPM_T rows). Read, never judged; blank when not configured.
+                                'CarrierCode', 'ServiceCode', 'Stops', 'Legs')
 
 # status-after-modify.csv, written per test case by Send-Payloads once the
 # case's LAST MODIFY has gone out, read by Publish-RunReport. An OBSERVATION:
@@ -1045,7 +1150,10 @@ $HarnessStatusResultColumns = @('TimestampUtc', 'RunId', 'ScenarioId', 'TestCase
 # the push outcomes (which gate the MODIFY) stay exactly what they were.
 $HarnessAfterModifyColumns = @('TimestampUtc', 'RunId', 'ScenarioId', 'TestCaseId', 'Status', 'QueueLabel',
                                'LegacyShipNum', 'LastMsgType', 'RequiredStatus', 'StatusAfterModify', 'Changed',
-                               'Ok', 'ObservedMs', 'Polls', 'Error')
+                               'Ok', 'ObservedMs', 'Polls', 'Error',
+                               # Same four facts as status-results.csv, read after the MODIFYs:
+                               # this is where 'the second leg was not created' shows as Legs=1.
+                               'CarrierCode', 'ServiceCode', 'Stops', 'Legs')
 
 # The REGRESSION CSV the owner reviews (owner spec 2026-09-03): one file per
 # run under reporting.regressionCsvDir, named by the date and time the ADD
@@ -1054,7 +1162,14 @@ $HarnessAfterModifyColumns = @('TimestampUtc', 'RunId', 'ScenarioId', 'TestCaseI
 # after the MODIFY phase (status after MODIFY). PassFail is the owner's
 # column - the harness never writes it and preserves whatever is typed there.
 $HarnessRegressionCsvColumns = @('TestCase', 'TestName', 'ShipmentId', 'LoadId', 'StatusAfterAdd', 'StatusChange',
-                                 'StatusAfterChange', 'StatusAfterModify', 'PassFail', 'Notes')
+                                 'StatusAfterChange',
+                                 # 2026-09-22: the carrier and service TMS rated the load to, and its
+                                 # legs (SHPM_T rows, one per destination), read after the push and
+                                 # again after the MODIFYs - the owner's "which service id" and "was
+                                 # the second leg created" questions, answered from the database.
+                                 'CarrierAfterAdd', 'ServiceAfterAdd', 'LegsAfterAdd',
+                                 'StatusAfterModify', 'CarrierAfterModify', 'ServiceAfterModify', 'LegsAfterModify',
+                                 'PassFail', 'Notes')
 
 function Write-CsvFile {
     # Rewrites a whole CSV (header + rows) in one go, UTF-8 no BOM, same
@@ -1393,7 +1508,17 @@ function Get-LoadDbSettings {
     if (-not $loadIdSql  -and $obj -and $shipCol) { $loadIdSql  = "SELECT $loadCol FROM $obj WHERE $shipCol = ?" }
     if (-not $statusSql  -and $obj -and $shipCol) { $statusSql  = "SELECT $statCol FROM $obj WHERE $shipCol = ?" }
     if (-not $carrierSql -and $obj -and $carrCol) { $carrierSql = "SELECT $carrCol FROM $obj WHERE $loadCol = ?" }
-    foreach ($pair in @(@('loadIdSql', $loadIdSql), @('statusSql', $statusSql), @('carrierSql', $carrierSql))) {
+    # What TMS made of the load (2026-09-22): carrier / service / stop count
+    # by load id, and the shipment's LEGS (one SHPM_T row per destination,
+    # S<8 digits>_1_1, _2_1 ...) by a LIKE on legsKeyFormat. Both optional:
+    # blank means the facts are not read and every consumer shows blank.
+    $factsSql = [string](Get-LdProp $q 'loadFactsSql' '')
+    $legsSql  = [string](Get-LdProp $q 'legsSql' '')
+    $legsFmt  = [string](Get-LdProp $s 'legsKeyFormat' '')
+    if ($legsSql -and -not $legsFmt) { throw "config.$Section.legsKeyFormat is needed with queries.legsSql (e.g. S{SHIPMENT_ID}_%)" }
+    if ($legsFmt -and $legsFmt -notmatch '\{SHIPMENT_ID\}') { throw "config.$Section.legsKeyFormat must contain {SHIPMENT_ID} - got '$legsFmt'" }
+    foreach ($pair in @(@('loadIdSql', $loadIdSql), @('statusSql', $statusSql), @('carrierSql', $carrierSql),
+                        @('loadFactsSql', $factsSql), @('legsSql', $legsSql))) {
         if ($pair[1] -and (([regex]::Matches($pair[1], '\?')).Count -ne 1)) {
             throw "config.$Section.queries.$($pair[0]) must contain exactly one '?' bind - got: $($pair[1])"
         }
@@ -1420,6 +1545,9 @@ function Get-LoadDbSettings {
         LoadIdSql         = $loadIdSql
         StatusSql         = $statusSql
         CarrierSql        = $carrierSql
+        LoadFactsSql      = $factsSql
+        LegsSql           = $legsSql
+        LegsKeyFormat     = $legsFmt
         # Enough is known to build the two queries every status push needs.
         SchemaKnown       = [bool]($loadIdSql -and $statusSql)
     }
@@ -1528,6 +1656,141 @@ function ConvertFrom-DbQueryEscaped {
     return $sb.ToString()
 }
 
+function ConvertTo-DbQueryEscaped {
+    # DbQuery.escape(): \ TAB CR LF -> \\ \t \r \n, so a request line stays
+    # one line and a tab inside a value survives.
+    param([AllowEmptyString()][string]$Value)
+    if ($null -eq $Value) { return '' }
+    return $Value.Replace('\', '\\').Replace("`t", '\t').Replace("`r", '\r').Replace("`n", '\n')
+}
+
+# ---------------------------------------------------------------- DbQuery server
+# One JVM per run instead of one per read (2026-09-14). The first full
+# matrix spent ~2 s starting a JVM and compiling DbQuery.java for EVERY one
+# of its ~700 load-database reads - 25 of 105 minutes. java/DbQuery.java's
+# --serve mode keeps the process and its connection alive: the harness
+# writes one request line per query and reads back the same COLS/ROW/END
+# protocol as a one-shot run (ERR<TAB>msg on a failed statement, the process
+# stays up). The password goes down stdin once, as before, and never on a
+# command line.
+function Start-DbQueryServer {
+    param(
+        [Parameter(Mandatory = $true)] $Settings,
+        $Config,
+        [string] $HarnessRoot = '',
+        [string] $Password = ''
+    )
+    if (-not $Settings.OracleJdbcJar -or -not (Test-Path $Settings.OracleJdbcJar)) { throw "load database: oracleJdbcJar not found: '$($Settings.OracleJdbcJar)'" }
+    if (-not $Settings.JavaExe -or -not (Test-Path $Settings.JavaExe)) { throw "load database: javaExe not found: '$($Settings.JavaExe)'" }
+    $prog = Resolve-DbQueryProgram -Config $Config -HarnessRoot $HarnessRoot -OracleJdbcJar $Settings.OracleJdbcJar
+    if (-not $prog) { throw "neither java/classes/DbQuery.class nor java/DbQuery.java found under $HarnessRoot" }
+    $pw = Get-LoadDbPassword -Settings $Settings -Password $Password
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Settings.JavaExe
+    $psi.Arguments = ('-cp "{0}" "{1}" "{2}" "{3}" --serve' -f $prog.Classpath, $prog.Target, $Settings.JdbcUrl, $Settings.User)
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = New-Object System.Text.UTF8Encoding($false)
+    $psi.StandardErrorEncoding = New-Object System.Text.UTF8Encoding($false)
+
+    # The child's stdin writer is built from [Console]::InputEncoding, which
+    # on this AVD is UTF-8 WITH a preamble - and the BOM would land in front
+    # of the password (see Invoke-NativeCommand). Swap in a BOM-less UTF-8
+    # for the start only.
+    $prevIn = $null
+    try { $prevIn = [Console]::InputEncoding; [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { $prevIn = $null }
+    $p = $null
+    try {
+        $p = New-Object System.Diagnostics.Process
+        $p.StartInfo = $psi
+        [void]$p.Start()
+    } finally {
+        if ($null -ne $prevIn) { try { [Console]::InputEncoding = $prevIn } catch { } }
+    }
+    $p.StandardInput.AutoFlush = $true
+    # stderr is drained in the background so a chatty JVM can never block on
+    # a full pipe; the text is kept for the error message if it dies.
+    $errTask = $p.StandardError.ReadToEndAsync()
+    $p.StandardInput.WriteLine($pw)
+
+    # Anything before READY on stdout is JVM noise; READY means the
+    # connection is open. EOF instead means it failed - say why, verbatim.
+    while ($true) {
+        $line = $p.StandardOutput.ReadLine()
+        if ($null -eq $line) {
+            $p.WaitForExit()
+            $err = ''
+            try { $err = [string]$errTask.Result } catch { }
+            throw "DbQuery server did not start (exit $($p.ExitCode)) against $($Settings.User)@$($Settings.JdbcUrl): $($err.Trim())"
+        }
+        if ($line -eq 'READY') { break }
+    }
+    if ($Config) { Write-HarnessLog -Config $Config -Message ("LOADDB SERVER started pid=$($p.Id) mode=$($prog.Mode) url=$($Settings.JdbcUrl) user=$($Settings.User)") }
+    return [pscustomobject]@{
+        Process = $p
+        ErrTask = $errTask
+        Mode    = $prog.Mode
+        JdbcUrl = [string]$Settings.JdbcUrl
+        User    = [string]$Settings.User
+        Queries = 0
+        Closed  = $false
+    }
+}
+
+function Test-DbQueryServerAlive {
+    param($Server)
+    if (-not $Server -or -not $Server.Process) { return $false }
+    if ($Server.PSObject.Properties['Closed'] -and $Server.Closed) { return $false }
+    try { return (-not $Server.Process.HasExited) } catch { return $false }
+}
+
+function Invoke-DbQueryServerRequest {
+    # One request down the pipe, one reply back: the protocol lines up to
+    # and including END. ERR throws with the message verbatim; a reply cut
+    # short (the JVM died) throws too - never a silent zero rows.
+    param([Parameter(Mandatory = $true)] $Server, [Parameter(Mandatory = $true)][string] $Sql, [string[]] $Binds = @())
+    if (-not (Test-DbQueryServerAlive $Server)) { throw "DbQuery server is not running (exit $($Server.Process.ExitCode))" }
+    $req = 'Q' + "`t" + (ConvertTo-DbQueryEscaped -Value $Sql)
+    foreach ($b in @($Binds)) { $req += "`t" + (ConvertTo-DbQueryEscaped -Value ([string]$b)) }
+    $Server.Process.StandardInput.WriteLine($req)
+    $Server.Queries++
+    $lines = @()
+    while ($true) {
+        $line = $Server.Process.StandardOutput.ReadLine()
+        if ($null -eq $line) {
+            $err = ''
+            try { if ($Server.ErrTask.IsCompleted) { $err = [string]$Server.ErrTask.Result } } catch { }
+            throw "DbQuery server closed its output mid-reply (exit $($Server.Process.ExitCode)): $($err.Trim())"
+        }
+        if ($line.StartsWith("ERR`t")) {
+            throw ("DbQuery failed against $($Server.User)@$($Server.JdbcUrl): " + (ConvertFrom-DbQueryEscaped -Value $line.Substring(4)))
+        }
+        $lines += $line
+        if ($line.StartsWith("END`t")) { break }
+    }
+    return $lines
+}
+
+function Stop-DbQueryServer {
+    param($Server, $Config)
+    if (-not $Server -or -not $Server.Process) { return }
+    $p = $Server.Process
+    try {
+        if (-not $p.HasExited) {
+            try { $p.StandardInput.WriteLine('QUIT'); $p.StandardInput.Close() } catch { }
+            if (-not $p.WaitForExit(5000)) { try { $p.Kill() } catch { } }
+        }
+        if ($Config) { Write-HarnessLog -Config $Config -Message ("LOADDB SERVER stopped pid=$($p.Id) queries=$($Server.Queries)") }
+    } finally {
+        try { $p.Dispose() } catch { }
+        $Server.Closed = $true
+    }
+}
+
 function ConvertFrom-DbQueryOutput {
     <#
         Parses DbQuery's line protocol into { Columns; Rows; RowCount;
@@ -1591,12 +1854,24 @@ function Invoke-DbQuery {
         [string] $Password = '',
         $Config,
         [string] $HarnessRoot = '',
-        [scriptblock] $Invoker
+        [scriptblock] $Invoker,
+        # A running DbQuery server (Start-DbQueryServer): the statement goes
+        # down its pipe instead of starting a JVM. Same protocol, same parser.
+        $Server
     )
     $binds = @($Binds | ForEach-Object { [string]$_ })
     $lines = $null
     if ($Invoker) {
         $lines = @(& $Invoker $Settings.JdbcUrl $Settings.User $Sql $binds)
+    } elseif ($Server) {
+        if ($Config) {
+            Write-HarnessLog -Config $Config -Message ("LOADDB QUERY url=$($Settings.JdbcUrl) user=$($Settings.User) mode=server binds=$($binds.Count) sql=" + (Get-LogTruncated -Config $Config -Text $Sql))
+        }
+        try { $lines = @(Invoke-DbQueryServerRequest -Server $Server -Sql $Sql -Binds $binds) }
+        catch {
+            if ($Config) { Write-HarnessLog -Config $Config -Message ("LOADDB QUERY FAIL mode=server detail=" + (Get-LogTruncated -Config $Config -Text $_.Exception.Message)) }
+            throw
+        }
     } else {
         if (-not $Settings.OracleJdbcJar -or -not (Test-Path $Settings.OracleJdbcJar)) { throw "load database: oracleJdbcJar not found: '$($Settings.OracleJdbcJar)'" }
         if (-not $Settings.JavaExe -or -not (Test-Path $Settings.JavaExe)) { throw "load database: javaExe not found: '$($Settings.JavaExe)'" }

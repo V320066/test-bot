@@ -256,30 +256,35 @@ It 'Results rolls messages up per test case and Errors keeps fault text verbatim
         'run-F,1,S1,S1@TENDERED,TENDERED,Good case,d,PCS.WM.I2.PAYLOAD,WM,ADD,10000001,001.xml,,0,,ADD;MODIFY',
         'run-F,2,S1,S1@TENDERED,TENDERED,Good case,d,PCS.WM.I2.PAYLOAD,WM,MODIFY,10000001,002.xml,,0,,ADD;MODIFY',
         'run-F,3,S2,S2@OPEN,OPEN,Bad case,d,PCS.WM.I2.PAYLOAD,WM,ADD,10000002,003.xml,,0,,ADD;MODIFY',
-        'run-F,4,S2,S2@OPEN,OPEN,Bad case,d,PCS.WM.I2.PAYLOAD,WM,MODIFY,10000002,004.xml,,0,,ADD;MODIFY')
+        'run-F,4,S2,S2@OPEN,OPEN,Bad case,d,PCS.WM.I2.PAYLOAD,WM,MODIFY,10000002,004.xml,,0,,ADD;MODIFY',
+        # A MODIFY-only case (the never-added shape, S26 in the registry).
+        'run-F,5,S3,S3@PLANNED,PLANNED,Modify only,d,PCS.WM.I2.PAYLOAD,WM,MODIFY,10000003,005.xml,,0,,MODIFY')
     $log = @('TimestampUtc,RunId,ScenarioId,MsgType,Queue,LegacyShipNum,Status,MqMessageId,Error',
              '2026-08-28T10:00:00Z,run-F,S1,ADD,PCS.WM.I2.PAYLOAD,10000001,OK,aaa,',
              '2026-08-28T10:00:05Z,run-F,S1,MODIFY,PCS.WM.I2.PAYLOAD,10000001,OK,bbb,',
              '2026-08-28T10:00:09Z,run-F,S2,ADD,PCS.WM.I2.PAYLOAD,10000002,OK,ccc,',
-             ('2026-08-28T10:00:12Z,run-F,S2,MODIFY,PCS.WM.I2.PAYLOAD,10000002,FAILED,,"{0}"' -f $script:Fault.Replace('"', '""')))
+             ('2026-08-28T10:00:12Z,run-F,S2,MODIFY,PCS.WM.I2.PAYLOAD,10000002,FAILED,,"{0}"' -f $script:Fault.Replace('"', '""')),
+             '2026-08-28T10:00:15Z,run-F,S3,MODIFY,PCS.WM.I2.PAYLOAD,10000003,OK,ddd,')
     [System.IO.File]::WriteAllText((Join-Path $script:RunF 'runlog.csv'), (($log -join "`r`n") + "`r`n"), $utf8)
+    # With what TMS made of the load (2026-09-22): carrier, service, stops, legs.
     Set-Content -Encoding ASCII -Path (Join-Path $script:RunF 'status-results.csv') -Value @(
-        'ScenarioId,TestCaseId,Status,QueueLabel,LegacyShipNum,SystemLoadId,RequiredStatus,StatusReached,Ok,ElapsedMs,Error',
-        'S1,S1@TENDERED,TENDERED,WM,10000001,23354896,TENDERED,TENDERED,True,1200,')
+        'ScenarioId,TestCaseId,Status,QueueLabel,LegacyShipNum,SystemLoadId,RequiredStatus,StatusReached,Ok,ElapsedMs,Error,CarrierCode,ServiceCode,Stops,Legs',
+        'S1,S1@TENDERED,TENDERED,WM,10000001,23354896,TENDERED,TENDERED,True,1200,,WENL,T-DRY,2,1')
     # After S1's MODIFY the load fell back to PLANNED - the observation the
-    # live runs of 2026-09-03 produced. Reported, never a verdict.
+    # live runs of 2026-09-03 produced. Reported, never a verdict. TMS
+    # re-rated it and the second leg attached.
     Set-Content -Encoding ASCII -Path (Join-Path $script:RunF 'status-after-modify.csv') -Value @(
-        'TimestampUtc,RunId,ScenarioId,TestCaseId,Status,QueueLabel,LegacyShipNum,LastMsgType,RequiredStatus,StatusAfterModify,Changed,Ok,ObservedMs,Polls,Error',
-        '2026-09-03T16:20:00Z,run-F,S1,S1@TENDERED,TENDERED,WM,10000001,MODIFY,TENDERED,PLANNED,True,True,47000,10,')
+        'TimestampUtc,RunId,ScenarioId,TestCaseId,Status,QueueLabel,LegacyShipNum,LastMsgType,RequiredStatus,StatusAfterModify,Changed,Ok,ObservedMs,Polls,Error,CarrierCode,ServiceCode,Stops,Legs',
+        '2026-09-03T16:20:00Z,run-F,S1,S1@TENDERED,TENDERED,WM,10000001,MODIFY,TENDERED,PLANNED,True,True,47000,10,,,P-DRY,3,2')
 
     & $pub -ConfigPath $TestConfig -OutRoot $script:OutRootA -RunId 'run-F' -ReportDir $repDir 6>$null
     $book = @(Get-ChildItem -Path $repDir -Filter 'report-run-F-*.xlsx')[0]
 
-    # Results (sheet2): one row per scenario-side, so 2 rows plus the header.
+    # Results (sheet2): one row per scenario-side, so 3 rows plus the header.
     $rx = [xml](Read-XlsxEntry -Path $book.FullName -EntryName 'xl/worksheets/sheet2.xml')
     $rns = New-Object System.Xml.XmlNamespaceManager($rx.NameTable)
     $rns.AddNamespace('m', 'http://schemas.openxmlformats.org/spreadsheetml/2006/main')
-    Assert-Equal 3 @($rx.SelectNodes('//m:row', $rns)).Count 'header + one row per test case, not per message'
+    Assert-Equal 4 @($rx.SelectNodes('//m:row', $rns)).Count 'header + one row per test case, not per message'
     $rTexts = @(Get-SheetCellTexts -Path $book.FullName -EntryName 'xl/worksheets/sheet2.xml')
     Assert-True ($rTexts -contains 'PASS') 'the clean case reads PASS'
     Assert-True ($rTexts -contains 'FAIL') 'the broken case reads FAIL'
@@ -290,10 +295,22 @@ It 'Results rolls messages up per test case and Errors keeps fault text verbatim
     # A test case is scenario@status, so both halves must be on the row.
     Assert-True ($rTexts -contains 'S1@TENDERED') 'the case id names scenario and status'
     Assert-True ($rTexts -contains 'S2@OPEN') 'the other case too'
+    # What TMS made of the load, after the push and after the MODIFYs.
+    foreach ($h in @('Carrier / Service after ADD', 'Legs after ADD', 'Carrier / Service after MODIFY', 'Legs after MODIFY')) {
+        Assert-True ($rTexts -contains $h) "column '$h'"
+    }
+    Assert-True ($rTexts -contains 'WENL T-DRY') 'carrier and service after the push, as one cell'
+    Assert-True ($rTexts -contains 'P-DRY') 'a re-rated load with no carrier shows the service alone'
     $rRaw = [string](Read-XlsxEntry -Path $book.FullName -EntryName 'xl/worksheets/sheet2.xml')
     Assert-Match $rRaw 's="2"' 'a pass cell is green-styled'
     Assert-Match $rRaw 's="3"' 'a fail cell is red-styled'
     Assert-Match $rRaw '<autoFilter' 'Results is filterable'
+    # The MODIFY-only case's id sits in 'Shipment Id' (column G), not in
+    # 'Modify Shipment Id' (I) where the owner's export missed it.
+    Assert-Match $rRaw '<c r="G1"[^>]*><is><t[^>]*>Shipment Id</t>' 'column G is Shipment Id'
+    Assert-Match $rRaw '<c r="I1"[^>]*><is><t[^>]*>Modify Shipment Id</t>' 'column I is Modify Shipment Id'
+    Assert-Match $rRaw '<c r="G4"[^>]*><is><t[^>]*>10000003</t>' 'the never-added case shows its one id as the shipment id'
+    Assert-True ($rRaw -notmatch '<c r="I4"[^>]*><is><t[^>]*>10000003</t>') 'and not as a second id'
 
     # Errors (sheet3): the failed message only, with the fault text untouched.
     $eTexts = @(Get-SheetCellTexts -Path $book.FullName -EntryName 'xl/worksheets/sheet3.xml')

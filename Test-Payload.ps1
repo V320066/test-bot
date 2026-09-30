@@ -82,9 +82,14 @@ foreach ($row in $manifest) {
 
         $text = [System.IO.File]::ReadAllText($path)
 
-        # Envelope checks.
+        # Envelope checks. The manifest's EnvelopeAction says which Action the
+        # message must carry: ADD for an ADD, and ADD for a stop-add MODIFY
+        # kind (stop_add_actions, 2026-09-14); MODIFY otherwise. A manifest
+        # without the column (older runs) falls back to the message kind.
         $expectedAction = [string]$cfg.envelope.actionModify
-        if ($row.MsgType -eq 'ADD') { $expectedAction = [string]$cfg.envelope.actionAdd }
+        $envAction = (Get-RowValue $row 'EnvelopeAction').Trim().ToUpper()
+        if ($envAction -eq '') { if ($row.MsgType -eq 'ADD') { $envAction = 'ADD' } else { $envAction = 'MODIFY' } }
+        if ($envAction -eq 'ADD') { $expectedAction = [string]$cfg.envelope.actionAdd }
         $action = ''
         try { $action = Get-PayloadAction -PayloadText $text } catch { $problems += $_.Exception.Message }
         if ($action -cne $expectedAction) {

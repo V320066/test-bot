@@ -13,9 +13,11 @@
         wrong name  -> "Operation name X is not defined"        (NOT DEFINED)
         right name  -> some other fault about load 0 / the plan (DEFINED)
 
-    Either way no real load is touched. The WSDL cannot be fetched (Axis
-    generates it dynamically and it times out), so this is the cheapest way
-    to find the name short of someone who has the CIS documentation.
+    Either way no real load is touched. (2026-09-07: the WSDL CAN be fetched
+    after all - GET <baseUrl>?wsdl with the API token's Basic header returns
+    7.4 MB in well under a minute - and it is the authority on request
+    shapes; that is how AutoAcceptControlEnumVal was found. This probe stays
+    useful for checking an OperationName the service actually accepts.)
 
     Everything goes through the same envelope builder and transport the
     harness uses (New-StatusApiEnvelope / Invoke-StatusApiRequest), so a

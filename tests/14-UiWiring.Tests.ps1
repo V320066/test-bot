@@ -66,10 +66,10 @@ It 'the UI contains no business logic - it only calls the harness scripts' {
 # ---- generator: -Only and -RequiredStatusOverride --------------------------
 It '-Only restricts the run and burns no ids for unselected scenarios' {
     & $gen -ConfigPath $TestConfig -OutRoot $outRoot14 -StateDir $state14 `
-        -RunId 'run-only' -Only @('S02_NONALC_FLIP') -Statuses TENDERED 6>$null
+        -RunId 'run-only' -Only @('S01_NON_ALC') -Statuses TENDERED 6>$null
     $m = @(Get-RunManifest (Join-Path $outRoot14 'run-only'))
     $ids = @($m | ForEach-Object { [string]$_.ScenarioId } | Sort-Object -Unique)
-    Assert-Equal 'S02_NONALC_FLIP' ($ids -join ',') 'only the selected scenario is generated'
+    Assert-Equal 'S01_NON_ALC' ($ids -join ',') 'only the selected scenario is generated'
 
     # One scenario, one status, WM only = one test case, so exactly ONE id was
     # burned rather than one per scenario in the file.
@@ -79,14 +79,51 @@ It '-Only restricts the run and burns no ids for unselected scenarios' {
 }
 
 It '-Statuses narrows the matrix, and the full run covers every settable status' {
-    # The matrix is the point: 8 scenarios x 4 statuses, narrowed on demand.
+    # The matrix is the point: every scenario x its applicable statuses, narrowed on demand.
     & $gen -ConfigPath $TestConfig -OutRoot $outRoot14 -StateDir $state14 `
-        -RunId 'run-two-statuses' -Only @('S02_NONALC_FLIP') -Statuses @('PLANNED', 'TENDERED') 6>$null
+        -RunId 'run-two-statuses' -Only @('S01_NON_ALC') -Statuses @('PLANNED', 'TENDERED') 6>$null
     $m = @(Get-RunManifest (Join-Path $outRoot14 'run-two-statuses'))
     $sts = @($m | ForEach-Object { Get-RowValue $_ 'Status' } | Sort-Object -Unique)
     Assert-Equal 'PLANNED,TENDERED' ($sts -join ',') 'exactly the two asked for'
     $adds = @($m | Where-Object { $_.MsgType -eq 'ADD' })
     Assert-Equal 2 $adds.Count 'one test case per status'
+}
+
+It '-Queue overrides every row''s queue column, so the window''s LA / WM choice is a headless capability too' {
+    # The registry says WM everywhere; the operator can still point a run at
+    # LA (owner, 2026-09-07). A label, a full name and BOTH all resolve
+    # through the same rule as the CSV column; a typo fails before any id.
+    & $gen -ConfigPath $TestConfig -OutRoot $outRoot14 -StateDir $state14 `
+        -RunId 'run-queue-la' -Only @('S01_NON_ALC') -Statuses TENDERED -Queue LA 6>$null
+    $m = @(Get-RunManifest (Join-Path $outRoot14 'run-queue-la'))
+    Assert-Equal 'PCS.LA.I2.PAYLOAD' (@($m | ForEach-Object { $_.Queue } | Sort-Object -Unique) -join ',') 'LA label puts every message on the LA queue'
+    Assert-Equal 'LA' (@($m | ForEach-Object { $_.QueueLabel } | Sort-Object -Unique) -join ',')
+
+    & $gen -ConfigPath $TestConfig -OutRoot $outRoot14 -StateDir $state14 `
+        -RunId 'run-queue-wm' -Only @('S01_NON_ALC') -Statuses TENDERED -Queue PCS.WM.I2.PAYLOAD 6>$null
+    $m = @(Get-RunManifest (Join-Path $outRoot14 'run-queue-wm'))
+    Assert-Equal 'PCS.WM.I2.PAYLOAD' (@($m | ForEach-Object { $_.Queue } | Sort-Object -Unique) -join ',') 'a full queue name works too'
+
+    # The third side (2026-09-13): the ASB label is a config line in
+    # routing.queueLabels, and resolves like the other two.
+    & $gen -ConfigPath $TestConfig -OutRoot $outRoot14 -StateDir $state14 `
+        -RunId 'run-queue-asb' -Only @('S01_NON_ALC') -Statuses TENDERED -Queue ASB 6>$null
+    $m = @(Get-RunManifest (Join-Path $outRoot14 'run-queue-asb'))
+    Assert-Equal 'PCS.WM.I2.PAYLOAD_ASB' (@($m | ForEach-Object { $_.Queue } | Sort-Object -Unique) -join ',') 'ASB label puts every message on the ASB queue'
+    Assert-Equal 'ASB' (@($m | ForEach-Object { $_.QueueLabel } | Sort-Object -Unique) -join ',')
+
+    & $gen -ConfigPath $TestConfig -OutRoot $outRoot14 -StateDir $state14 `
+        -RunId 'run-queue-both' -Only @('S01_NON_ALC') -Statuses TENDERED -Queue BOTH 6>$null
+    $m = @(Get-RunManifest (Join-Path $outRoot14 'run-queue-both'))
+    Assert-Equal 2 @($m | Where-Object { $_.MsgType -eq 'ADD' }).Count 'BOTH gives one case per side'
+    Assert-Equal 'PCS.LA.I2.PAYLOAD,PCS.WM.I2.PAYLOAD' (@($m | ForEach-Object { $_.Queue } | Sort-Object -Unique) -join ',') 'BOTH is still the LA + WM pair - ASB is not in it'
+
+    $before = (Get-Content (Join-Path $state14 'next_id.txt') -Raw).Trim()
+    Assert-Throws {
+        & $gen -ConfigPath $TestConfig -OutRoot $outRoot14 -StateDir $state14 `
+            -RunId 'run-queue-bad' -Only @('S01_NON_ALC') -Statuses TENDERED -Queue XX 6>$null
+    } 'Unknown queue'
+    Assert-Equal $before ((Get-Content (Join-Path $state14 'next_id.txt') -Raw).Trim()) 'a bad -Queue burns no ids'
 }
 
 It '-Only naming a scenario that is not in the file fails rather than running an empty set' {
@@ -98,24 +135,24 @@ It '-Only naming a scenario that is not in the file fails rather than running an
 
 It 'a single-status run is how single-test mode pins one scenario at one status' {
     & $gen -ConfigPath $TestConfig -OutRoot $outRoot14 -StateDir $state14 `
-        -RunId 'run-override' -Only @('S02_NONALC_FLIP') -Statuses 'tender_accepted' 6>$null
+        -RunId 'run-override' -Only @('S01_NON_ALC') -Statuses 'tender_accepted' 6>$null
     $m = @(Get-RunManifest (Join-Path $outRoot14 'run-override'))
     foreach ($row in $m) {
         Assert-Equal 'TENDER_ACCEPTED' (Get-RowValue $row 'Status') 'reached the manifest, upper-cased'
-        Assert-Equal 'S02_NONALC_FLIP@TENDER_ACCEPTED' (Get-RowValue $row 'TestCaseId')
+        Assert-Equal 'S01_NON_ALC@TENDER_ACCEPTED' (Get-RowValue $row 'TestCaseId')
     }
 }
 
 It '-Statuses rejects a status that is not settable' {
     Assert-Throws {
         & $gen -ConfigPath $TestConfig -OutRoot $outRoot14 -StateDir $state14 `
-            -RunId 'run-override-bad' -Only @('S02_NONALC_FLIP') -Statuses 'SHIPPED' 6>$null
+            -RunId 'run-override-bad' -Only @('S01_NON_ALC') -Statuses 'SHIPPED' 6>$null
     } 'Statuses must name settable statuses'
     # A decode-only status is not settable either, even though it is a real
     # value the harness understands.
     Assert-Throws {
         & $gen -ConfigPath $TestConfig -OutRoot $outRoot14 -StateDir $state14 `
-            -RunId 'run-override-bad2' -Only @('S02_NONALC_FLIP') -Statuses 'IN_TRANSIT' 6>$null
+            -RunId 'run-override-bad2' -Only @('S01_NON_ALC') -Statuses 'IN_TRANSIT' 6>$null
     } 'Statuses must name settable statuses'
 }
 
@@ -128,14 +165,105 @@ It '-MsgTypes ADD sends the ADDs and leaves the MODIFYs for the gate' {
     $all = @(Get-RunManifest $script:Run14)
     $adds = @($all | Where-Object { $_.MsgType -eq 'ADD' })
     Assert-True ($adds.Count -gt 0 -and $adds.Count -lt $all.Count) 'the fixture has both ADDs and MODIFYs'
+    # Since 2026-09-24 (owner) the DD rows' second stop is a SETUP message:
+    # it rides the ADD phase (ADDs, settle, setups, settle, push) and never
+    # the MODIFY phase; every other MODIFY kind waits for the gate.
+    $setups = @($all | Where-Object { (Get-RowValue $_ 'Phase') -eq 'SETUP' })
+    Assert-True ($setups.Count -gt 0) 'the shipped registry has setup messages (the DD rows)'
 
     $out = @(& $send -ConfigPath $TestConfig -OutRoot $outRoot14 -RunId 'run-send' -MsgTypes @('ADD') -DryRun 6>&1) -join "`n"
-    Assert-Match $out ('types : ADD - {0} message' -f $adds.Count)
-    Assert-Match $out ("Done: {0} sent" -f $adds.Count)
+    Assert-Match $out ('types : ADD - {0} message' -f ($adds.Count + $setups.Count))
+    Assert-Match $out ("Done: {0} sent" -f ($adds.Count + $setups.Count))
+    Assert-Match $out ('then {0} setup message\(s\) after the settle wait' -f $setups.Count) 'the setups are announced as their own round'
 
-    $mods = @($all | Where-Object { $_.MsgType -ne 'ADD' })
-    $out2 = @(& $send -ConfigPath $TestConfig -OutRoot $outRoot14 -RunId 'run-send' -MsgTypes @('MODIFY', 'MODIFY2') -DryRun 6>&1) -join "`n"
+    $mods = @($all | Where-Object { $_.MsgType -ne 'ADD' -and (Get-RowValue $_ 'Phase') -ne 'SETUP' })
+    # Every MODIFY kind the core knows (MODIFY .. MODIFY5), exactly as the UI passes them.
+    $out2 = @(& $send -ConfigPath $TestConfig -OutRoot $outRoot14 -RunId 'run-send' -MsgTypes @(Get-HarnessModifyMsgTypes) -DryRun 6>&1) -join "`n"
     Assert-Match $out2 ("Done: {0} sent" -f $mods.Count) 'the second phase covers exactly the rest'
+    Assert-Equal $all.Count ($adds.Count + $setups.Count + $mods.Count) 'the two phases partition the manifest (setups in the first)'
+}
+
+It 'the MODIFY phase goes out in rounds: every MODIFY, then every MODIFY2, then every MODIFY3 (owner, 2026-09-15)' {
+    # TMS can take up to ten minutes over a MODIFY, so a case must never get
+    # its MODIFY2 straight after its MODIFY. The shipped registry has rows
+    # with MODIFY2 and MODIFY3, so the dry run of run-send proves the order.
+    $all = @(Get-RunManifest $script:Run14)
+    $kinds = @(Get-HarnessModifyMsgTypes)
+    Assert-True (@($all | Where-Object { $_.MsgType -eq 'MODIFY3' }).Count -gt 0) 'the registry has three-MODIFY rows'
+    $lines = @(& $send -ConfigPath $TestConfig -OutRoot $outRoot14 -RunId 'run-send' -MsgTypes $kinds -DryRun 6>&1 | ForEach-Object { [string]$_ })
+    $out = $lines -join "`n"
+    Assert-Match $out 'MODIFY phase: \d+ message\(s\) in \d+ round\(s\)' 'the phase announces its rounds'
+    Assert-Match $out '--- round: MODIFY - ' 'round 1'
+    Assert-Match $out '--- round: MODIFY2 - ' 'round 2'
+    Assert-Match $out '--- round: MODIFY3 - ' 'round 3'
+    # Every sent line, in output order: the kind index never goes down.
+    $seen = @(); $r1 = @()
+    foreach ($ln in $lines) {
+        if ($ln -match '^\[\s*(\d+)\] (MODIFY\d?)\s') {
+            $seen += $Matches[2]
+            if ($Matches[2] -eq 'MODIFY') { $r1 += [int]$Matches[1] }
+        }
+    }
+    Assert-Equal @($all | Where-Object { $_.MsgType -ne 'ADD' -and (Get-RowValue $_ 'Phase') -ne 'SETUP' }).Count $seen.Count 'every MODIFY kind message walked (setup messages belong to the ADD phase)'
+    $last = -1
+    foreach ($k in $seen) {
+        $idx = [Array]::IndexOf($kinds, $k)
+        Assert-True ($idx -ge $last) "a $k came after a $($kinds[$last]) - rounds are not in order"
+        $last = $idx
+    }
+    $highest = @($kinds | Where-Object { $k = $_; @($all | Where-Object { $_.MsgType -eq $k }).Count -gt 0 })[-1]
+    Assert-True ($seen[0] -eq 'MODIFY' -and $seen[-1] -eq $highest) "first message is a MODIFY, last a $highest"
+    # Inside a round the manifest order holds.
+    $sorted = @($r1 | Sort-Object)
+    Assert-Equal ($sorted -join ',') ($r1 -join ',') 'round 1 in manifest Seq order'
+    # The gap is config.timing.modifyRoundGapSeconds; zero in the test config so
+    # the dry run does not sleep, and the sender must read it from there.
+    $t = [System.IO.File]::ReadAllText($send)
+    Assert-Match $t 'modifyRoundGapSeconds' 'the round gap comes from config.timing'
+    Assert-Match $out '0s between rounds' 'the test config zeroes it'
+}
+
+It 'a SETUP message (setup_actions) rides with the ADDs and never with the gate phase - fixture' {
+    # The 2026-09-14 mechanism, kept and switched on per registry row. It
+    # completes the shipment before the status push, so the ADD phase is
+    # ADD + SETUP and the gate phase is the rest. Off in the shipped
+    # registry since 2026-09-15 (a second ADD dropped the load to OPEN).
+    & $gen -ConfigPath $TestConfig -ScenarioCsv (Join-Path $RepoRoot 'tests/fixtures/scenarios-setup.csv') `
+        -OutRoot $outRoot14 -StateDir (Join-Path $TestTmp 'state-14-setup') -RunId 'run-send-setup' 6>$null
+    $all = @(Get-RunManifest (Join-Path $outRoot14 'run-send-setup'))
+    $adds = @($all | Where-Object { $_.MsgType -eq 'ADD' })
+    $setups = @($all | Where-Object { (Get-RowValue $_ 'Phase') -eq 'SETUP' })
+    Assert-True ($setups.Count -gt 0) 'the fixture has setup messages'
+    Assert-Equal 0 @($setups | Where-Object { $_.MsgType -eq 'ADD' }).Count 'a setup message is a MODIFY kind'
+
+    $out = @(& $send -ConfigPath $TestConfig -OutRoot $outRoot14 -RunId 'run-send-setup' -MsgTypes @('ADD') -DryRun 6>&1) -join "`n"
+    Assert-Match $out ('types : ADD - {0} message' -f ($adds.Count + $setups.Count))
+    Assert-Match $out ("Done: {0} sent" -f ($adds.Count + $setups.Count))
+    Assert-Match $out ('{0} ADD\(s\), sent back to back, then {1} setup message\(s\) after the settle wait' -f $adds.Count, $setups.Count) 'the phase says what it carries'
+    # The setup messages are a ROUND OF THEIR OWN after the ADD settle wait
+    # (2026-09-22), never interleaved with the ADDs: back to back with its
+    # ADD a second-stop message dropped the load to OPEN (2026-09-15); sent
+    # to a load that had settled at PLANNED it attached (run-20260922-130256).
+    $iSetup = $out.IndexOf('--- setup phase:')
+    Assert-True ($iSetup -gt 0) 'the setup round is announced'
+    Assert-Match $out.Substring(0, $iSetup) ('Done|\] ADD ') 'ADDs go out first'
+    Assert-True ($out.Substring(0, $iSetup) -notmatch '\] MODIFY') 'no setup message before the setup round'
+    Assert-True ($out.Substring($iSetup) -notmatch '\] ADD ') 'no ADD inside or after the setup round'
+    Assert-Equal $setups.Count ([regex]::Matches($out.Substring($iSetup), '\] MODIFY\S*')).Count 'every setup message is in that round'
+    # Setups go out in ROUNDS BY KIND (2026-09-24, the load-sequence rows:
+    # ADD, stop 2, gap, stop 3, push): every setup MODIFY, then every setup
+    # MODIFY2, never a case's MODIFY2 straight after its MODIFY.
+    Assert-Match $out '--- setup round: MODIFY - ' 'setup round 1'
+    Assert-Match $out '--- setup round: MODIFY2 - ' 'setup round 2 (X_SETUP_ALL)'
+    $iR1 = $out.IndexOf('--- setup round: MODIFY - '); $iR2 = $out.IndexOf('--- setup round: MODIFY2 - ')
+    Assert-True ($iR2 -gt $iR1) 'MODIFY round before MODIFY2 round'
+    Assert-True ($out.Substring($iR1, $iR2 - $iR1) -notmatch '\] MODIFY2 ') 'no MODIFY2 inside the MODIFY round'
+    Assert-Match $out.Substring($iR2) '\] MODIFY2 ' 'the MODIFY2 setups are in round 2'
+
+    $mods = @($all | Where-Object { $_.MsgType -ne 'ADD' -and (Get-RowValue $_ 'Phase') -ne 'SETUP' })
+    $out2 = @(& $send -ConfigPath $TestConfig -OutRoot $outRoot14 -RunId 'run-send-setup' -MsgTypes @(Get-HarnessModifyMsgTypes) -DryRun 6>&1) -join "`n"
+    Assert-Match $out2 ("Done: {0} sent" -f $mods.Count) 'the second phase covers exactly the rest - never a setup message again'
+    Assert-Equal $all.Count ($adds.Count + $setups.Count + $mods.Count) 'the two phases partition the manifest'
 }
 
 It '-MsgTypes rejects a type that is not a real message type' {

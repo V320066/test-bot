@@ -1,11 +1,12 @@
 # MQ shipment test harness
 
-Sends an ADD then a MODIFY payload to two IBM MQ queues per test scenario -
+Sends an ADD then a MODIFY payload to IBM MQ queues per test scenario -
 each with its own 8-digit shipment number - then checks Oracle to confirm the
-shipment landed. The two queues feed the legacy **WebMethods** and the new
-**Azure Logic Apps** implementation of the same integration, so every scenario
-doubles as a side-by-side comparison. Replaces putting messages by hand
-through MQ Explorer.
+shipment landed. The queues feed the legacy **WebMethods**, the new
+**Azure Logic Apps** and (since 2026-09-13) the **Azure Service Bus**
+implementation of the same integration; the queue side is picked per run
+(`LA`, `WM`, `ASB`, or `BOTH` for the LA + WM pair). Replaces putting
+messages by hand through MQ Explorer.
 
 **Read [CONTEXT.md](CONTEXT.md) first** - it records every decision already
 made, with reasons. [SCENARIOS.md](SCENARIOS.md) catalogues the scenario
@@ -51,7 +52,15 @@ shapes; [TODO.md](TODO.md) has the open wiring tasks and open questions.
 .\Verify-Ids.ps1    -Mode PostRun  -RunId <RunId>
 ```
 
-Adding a scenario = adding a **row to scenarios.csv**. Never a code change.
+Adding a scenario = a payload chain (one ADD, one to five MODIFYs) pasted into
+**scenarios-template.xlsx** (`FILL IN HERE`, `DESTINATIONS`, or `Sheet1` for
+a row that must run ADD, status push, then MODIFY whatever the switches say;
+a `Sheet1` row named like an earlier row replaces it, keeping its id), then
+`.\tools\Import-ScenarioSheet.ps1 -SetupWithAdd -OutPath scenarios.csv -Force`
+regenerates **scenarios.csv** from all the sheets (see SCENARIOS.md;
+`-SetupWithAdd` sends a DD row's second stop before the status push, owner
+decision 2026-09-24; `Sheet1` rows are exempt, owner 2026-09-29). Never a
+code change.
 
 ## Files
 

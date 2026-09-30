@@ -92,6 +92,15 @@ function Get-StatusApiSettings {
         BackoffMultiplier   = [double]$(if ($retry) { Get-Prop $retry 'backoffMultiplier' 2 }  else { 2 })
         VerifyTimeoutSeconds= [int]$(if ($verify) { Get-Prop $verify 'timeoutSeconds' 120 }   else { 120 })
         PollIntervalSeconds = [int]$(if ($verify) { Get-Prop $verify 'pollIntervalSeconds' 5 } else { 5 })
+        # How many test cases Send-Payloads pushes at once (statusApi.
+        # parallelPushes, 2026-09-14). 1 = one after the other. Each worker
+        # runspace has its own DbQuery server and HTTP calls; the sequential
+        # cost was TMS's own latency per case, which parallel cases overlap.
+        ParallelPushes      = [int](Get-Prop $s 'parallelPushes' 1)
+        # Pause between one case's push and the next on the sequential path
+        # (statusApi.pushGapSeconds, 2026-09-14 evening: the owner found
+        # back-to-back pushes were causing errors in TMS). 0 = no pause.
+        PushGapSeconds      = [int](Get-Prop $s 'pushGapSeconds' 0)
         # How long to watch the status AFTER a case's last MODIFY (observation
         # only - see Wait-StatusChangeAfterModify). 0 disables the watch.
         AfterModifyObserveSeconds = [int]$(if ($verify) { Get-Prop $verify 'afterModifyObserveSeconds' 120 } else { 120 })
@@ -103,6 +112,11 @@ function Get-StatusApiSettings {
         ReturnToOpenOperationName = [string]$(if ($ops -and $ops.PSObject.Properties['returnToOpen']) { Get-Prop $ops.returnToOpen 'operationName' 'ProcessLoadReturnToOpen' } else { 'ProcessLoadReturnToOpen' })
         # No CarrierCode here on purpose - see Resolve-CarrierCode.
         TenderAcceptedBy    = [string]$(if ($defs) { Get-Prop $defs 'tenderAcceptedBy' 'Test' } else { 'Test' })
+        # statusApi.tender.autoAcceptControl - the "Auto-Accept" choice of the
+        # TMS tender dialog, sent as processTender.AutoAcceptControlEnumVal.
+        # Blank = element omitted = the tariff default (some lanes then accept
+        # at once and TENDERED cannot be held - live run 2026-09-07).
+        TenderAutoAcceptControl = [string]$(if ($s.PSObject.Properties['tender'] -and $s.tender) { Get-Prop $s.tender 'autoAcceptControl' '' } else { '' })
         # SystemPlanID is the constant 9999 for every load: not derived, not
         # looked up. Named here rather than inlined as a magic number.
         SystemPlanId        = [string](Get-Prop $s 'systemPlanId' '9999')
@@ -173,9 +187,22 @@ function New-StatusApiEnvelope {
         # as "Operation name ... is not defined" on 2026-09-03, so the real
         # name has to come from outside this file.
         [string] $ReturnToOpenElement = 'ProcessLoadReturnToOpen',
-        [string] $ReturnToOpenOperationName = 'ProcessLoadReturnToOpen'
+        [string] $ReturnToOpenOperationName = 'ProcessLoadReturnToOpen',
+        # processTender only. The TMS tender dialog's "Auto-Accept" choice:
+        # AUTOACCEPTCTRL_FALSE = "Do not Auto-Accept Tender",
+        # AUTOACCEPTCTRL_TRUE = "Auto-Accept Tender",
+        # AUTOACCEPTCTRL_USEDEFAULT = "Default as per Tariff Service". Blank
+        # omits the element (the service then applies the tariff default,
+        # which is what let some lanes go straight to 320 on 2026-09-07).
+        # From the WSDL: processTender.AutoAcceptControlEnumVal, which follows
+        # LoadTenderData in the sequence; the older AutoAcceptFlag is obsolete.
+        [string] $AutoAcceptControl = ''
     )
     $nl = "`r`n"
+    $autoAcceptValues = @('AUTOACCEPTCTRL_FALSE', 'AUTOACCEPTCTRL_TRUE', 'AUTOACCEPTCTRL_USEDEFAULT', 'AUTOACCEPTCTRL_NULL')
+    if ($AutoAcceptControl -and ($autoAcceptValues -notcontains $AutoAcceptControl)) {
+        throw "AutoAcceptControl '$AutoAcceptControl' is not one of $($autoAcceptValues -join ', ') (WSDL AutoAcceptControlEnumValType)"
+    }
     # No carrier default, ever. See Resolve-CarrierCode for why: accepting
     # against the wrong carrier is worse than failing to accept at all.
     if ($Operation -eq 'processTenderAccept' -and -not $CarrierCode) {
@@ -192,7 +219,7 @@ function New-StatusApiEnvelope {
     }
     switch ($Operation) {
         'processTender' {
-            return (@(
+            $lines = @(
                 '<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope">',
                 '  <soap:Header />',
                 '  <soap:Body>',
@@ -202,10 +229,17 @@ function New-StatusApiEnvelope {
                 '      </ns0:ApiHeader>',
                 '      <ns0:LoadTenderData>',
                 ('        <ns0:SystemLoadID>{0}</ns0:SystemLoadID>' -f $SystemLoadId),
-                '      </ns0:LoadTenderData>',
+                '      </ns0:LoadTenderData>')
+            # Sequence order per the WSDL: LoadTenderData, then the auto-accept
+            # control. Placing it before LoadTenderData would be a schema error.
+            if ($AutoAcceptControl) {
+                $lines += ('      <ns0:AutoAcceptControlEnumVal>{0}</ns0:AutoAcceptControlEnumVal>' -f $AutoAcceptControl)
+            }
+            $lines += @(
                 '    </ns0:processTender>',
                 '  </soap:Body>',
-                '</soap:Envelope>') -join $nl)
+                '</soap:Envelope>')
+            return ($lines -join $nl)
         }
         'processTenderAccept' {
             return (@(
@@ -418,9 +452,12 @@ function Invoke-StatusApiOperation {
     $rtoEl = ''; $rtoOp = ''
     if ($Settings.PSObject.Properties['ReturnToOpenElement']) { $rtoEl = [string]$Settings.ReturnToOpenElement }
     if ($Settings.PSObject.Properties['ReturnToOpenOperationName']) { $rtoOp = [string]$Settings.ReturnToOpenOperationName }
+    $autoAccept = ''
+    if ($Settings.PSObject.Properties['TenderAutoAcceptControl']) { $autoAccept = [string]$Settings.TenderAutoAcceptControl }
     $body = New-StatusApiEnvelope -Operation $Operation -SystemLoadId $SystemLoadId `
                 -SystemPlanId $plan -CarrierCode $carrier -TenderAcceptedBy $by `
-                -ReturnToOpenElement $rtoEl -ReturnToOpenOperationName $rtoOp
+                -ReturnToOpenElement $rtoEl -ReturnToOpenOperationName $rtoOp `
+                -AutoAcceptControl $autoAccept
 
     # Resolve the token once, and only when a real call is about to happen.
     $tok = $Token
@@ -670,12 +707,28 @@ function New-LoadDbReaders {
     $id = [guid]::NewGuid().ToString('N')
     $script:HarnessLoadDbReaderSets[$id] = @{
         Settings = $s; Password = $pw; Config = $Config; HarnessRoot = $HarnessRoot; QueryInvoker = $QueryInvoker
+        # The DbQuery server for this reader set (2026-09-14): started on
+        # the first read, one JVM for the whole run, closed by
+        # Close-LoadDbReaders. ServerFailed = fall back to one JVM per read.
+        Server = $null; ServerFailed = $false
     }
     $loadIdReader = [scriptblock]::Create("param([string]`$ShipmentNumber) Invoke-LoadDbReader -Id '$id' -Kind LoadId -Arg `$ShipmentNumber")
     $statusReader = [scriptblock]::Create("param([string]`$ShipmentNumber) Invoke-LoadDbReader -Id '$id' -Kind Status -Arg `$ShipmentNumber")
     $carrierReader = $null
     if ($s.CarrierSql) {
         $carrierReader = [scriptblock]::Create("param([string]`$SystemLoadId) Invoke-LoadDbReader -Id '$id' -Kind Carrier -Arg `$SystemLoadId")
+    }
+    # What TMS made of the load (2026-09-22): FactsReader (load id) -> the
+    # carrier, service and stop count row; LegsReader (shipment number) ->
+    # the SHPM_T rows of the shipment, one per destination. Both absent when
+    # config has no query for them; Read-LoadFacts then reports blanks.
+    $factsReader = $null
+    if ($s.LoadFactsSql) {
+        $factsReader = [scriptblock]::Create("param([string]`$SystemLoadId) Invoke-LoadDbReader -Id '$id' -Kind Facts -Arg `$SystemLoadId")
+    }
+    $legsReader = $null
+    if ($s.LegsSql) {
+        $legsReader = [scriptblock]::Create("param([string]`$ShipmentNumber) Invoke-LoadDbReader -Id '$id' -Kind Legs -Arg `$ShipmentNumber")
     }
 
     $what = $s.LoadObject
@@ -685,14 +738,158 @@ function New-LoadDbReaders {
         LoadIdReader  = $loadIdReader
         StatusReader  = $statusReader
         CarrierReader = $carrierReader
+        FactsReader   = $factsReader
+        LegsReader    = $legsReader
         Description   = "$($s.User)@$($s.JdbcUrl) via $what, key $($s.ShipmentKeyFormat)"
         Id            = $id
     }
 }
 
+function Read-LoadFacts {
+    <#
+        What TMS made of a shipment's load, read once and recorded, never
+        judged (2026-09-22, from the owner's errors.csv): the carrier and the
+        SERVICE the load is rated to (SRVC_CD - what TMS shows as the
+        'service id': T-DRY, T-REEFER, P-DRY, T-SSM ...), NUM_STOP, and the
+        shipment's LEGS - the SHPM_T rows S<8 digits>_1_1, _2_1 ..., one per
+        destination, which is how 'the second leg was not created' is read
+        from the database.
+
+        Every value is a string; blank means "not read" (no reader, no load
+        id, no row). A reader that throws is recorded in Error and the other
+        facts still come back - a facts read must never fail a case or abort
+        a run. Shared by Send-Payloads' two phases.
+    #>
+    param(
+        [string] $ShipmentNumber = '',
+        [string] $SystemLoadId = '',
+        [scriptblock] $FactsReader,
+        [scriptblock] $LegsReader
+    )
+    $out = [pscustomobject]@{ Carrier = ''; Service = ''; Stops = ''; Legs = ''; LegRows = @(); Error = '' }
+    $errors = @()
+    if ($FactsReader -and $SystemLoadId.Trim() -ne '') {
+        try {
+            $row = & $FactsReader $SystemLoadId.Trim()
+            if ($row) {
+                $out.Carrier = [string](Get-RowValue $row 'Carrier')
+                $out.Service = [string](Get-RowValue $row 'Service')
+                $out.Stops   = [string](Get-RowValue $row 'Stops')
+            }
+        } catch { $errors += "load facts read failed for load ${SystemLoadId}: $($_.Exception.Message)" }
+    }
+    if ($LegsReader -and $ShipmentNumber.Trim() -ne '') {
+        try {
+            $rows = @(& $LegsReader $ShipmentNumber.Trim())
+            $out.LegRows = $rows
+            $out.Legs = [string]$rows.Count
+        } catch { $errors += "legs read failed for shipment ${ShipmentNumber}: $($_.Exception.Message)" }
+    }
+    $out.Error = ($errors -join ' | ')
+    return $out
+}
+
+function Format-LoadFacts {
+    # One console / note fragment: "WENL T-DRY, 2 legs" - blank when nothing
+    # was read, so a run without the facts queries prints exactly as before.
+    param($Facts)
+    if (-not $Facts) { return '' }
+    $parts = @()
+    $cs = @(@($Facts.Carrier, $Facts.Service) | Where-Object { "$_" -ne '' }) -join ' '
+    if ($cs) { $parts += $cs }
+    if ("$($Facts.Legs)" -ne '') { $parts += ('{0} leg(s)' -f $Facts.Legs) }
+    if ("$($Facts.Stops)" -ne '') { $parts += ('{0} stop(s)' -f $Facts.Stops) }
+    return ($parts -join ', ')
+}
+
 # Reader state, keyed by the id baked into each reader scriptblock. Lives in
 # the library's scope so it is reachable wherever the library is.
 if (-not (Test-Path 'variable:script:HarnessLoadDbReaderSets')) { $script:HarnessLoadDbReaderSets = @{} }
+
+function Get-LoadDbReaderServer {
+    # The reader set's DbQuery server, started on first use. $null when the
+    # set runs through a test invoker or the server could not start (then
+    # every read is a one-shot JVM, as before 2026-09-14).
+    param([Parameter(Mandatory = $true)] $Set)
+    if ($Set.QueryInvoker) { return $null }
+    if ($Set.Server) {
+        if (Test-DbQueryServerAlive $Set.Server) { return $Set.Server }
+        $Set.Server = $null
+    }
+    if ($Set.ServerFailed) { return $null }
+    try {
+        $Set.Server = Start-DbQueryServer -Settings $Set.Settings -Config $Set.Config -HarnessRoot $Set.HarnessRoot -Password $Set.Password
+    } catch {
+        $Set.ServerFailed = $true
+        $Set.Server = $null
+        Write-Host "  loaddb : DbQuery server could not start - falling back to one JVM per read ($($_.Exception.Message))" -ForegroundColor Yellow
+        if ($Set.Config) { Write-HarnessLog -Config $Set.Config -Message ("LOADDB SERVER FAIL detail=" + (Get-LogTruncated -Config $Set.Config -Text $_.Exception.Message)) }
+    }
+    return $Set.Server
+}
+
+function Invoke-LoadDbReaderQuery {
+    # One statement for a reader set: through its server when there is one,
+    # retried ONCE on a fresh server if the JVM went away mid-run, one-shot
+    # otherwise. Never hides a statement error - only a dead process is retried.
+    param([Parameter(Mandatory = $true)] $Set, [Parameter(Mandatory = $true)][string] $Sql, [string[]] $Binds = @())
+    $s = $Set.Settings
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        $server = Get-LoadDbReaderServer -Set $Set
+        try {
+            return (Invoke-DbQuery -Settings $s -Sql $Sql -Binds $Binds -Password $Set.Password `
+                        -Config $Set.Config -HarnessRoot $Set.HarnessRoot -Invoker $Set.QueryInvoker -Server $server)
+        } catch {
+            if ($server -and $attempt -eq 1 -and -not (Test-DbQueryServerAlive $server)) {
+                if ($Set.Config) { Write-HarnessLog -Config $Set.Config -Message 'LOADDB SERVER died mid-run - restarting once' }
+                $Set.Server = $null
+                continue
+            }
+            throw
+        }
+    }
+}
+
+function Close-LoadDbReaders {
+    # Stop the reader set's DbQuery server (if one ran). Safe to call twice;
+    # a set with no server is a no-op. Every script that builds readers
+    # calls this in its finally block.
+    param($Readers, [string] $Id = '')
+    $key = $Id
+    if (-not $key -and $Readers -and $Readers.PSObject.Properties['Id']) { $key = [string]$Readers.Id }
+    if (-not $key) { return }
+    $st = $script:HarnessLoadDbReaderSets[$key]
+    if (-not $st) { return }
+    if ($st.Server) {
+        try { Stop-DbQueryServer -Server $st.Server -Config $st.Config } catch { }
+        $st.Server = $null
+    }
+}
+
+function Get-LoadDbReaderSecret {
+    # The password a reader set resolved (env var, Credential Manager or a
+    # prompt) - so a parallel worker runspace can build its own readers
+    # without prompting again. In-memory only; never logged.
+    param([Parameter(Mandatory = $true)][string] $Id)
+    $st = $script:HarnessLoadDbReaderSets[$Id]
+    if (-not $st) { throw "load database reader '$Id' is not registered in this session" }
+    return [string]$st.Password
+}
+
+function Read-ShipmentStatusName {
+    # One read of a shipment's operational status, decoded by name: the load
+    # database's CUR_OPTLSTAT_ID through the map. NOT FOUND when the shipment
+    # is not on the TMS side, UNVERIFIED (with the error verbatim) when the
+    # read itself failed. Shared by Send-Payloads and its parallel workers.
+    param([Parameter(Mandatory = $true)][string] $ShipmentNumber, $Settings, [scriptblock] $StatusReader)
+    if (-not $StatusReader) { return [pscustomobject]@{ Name = 'UNVERIFIED'; Error = 'no load database status reader configured' } }
+    $raw = ''
+    try { $raw = [string](& $StatusReader $ShipmentNumber) }
+    catch { return [pscustomobject]@{ Name = 'UNVERIFIED'; Error = "status read failed: $($_.Exception.Message)" } }
+    if ($raw.Trim() -eq '') { return [pscustomobject]@{ Name = 'NOT FOUND'; Error = '' } }
+    if ($raw -match '^\s*\d+\s*$') { return [pscustomobject]@{ Name = (ConvertFrom-StatusId -Settings $Settings -StatusId $raw); Error = '' } }
+    return [pscustomobject]@{ Name = $raw.Trim().ToUpper(); Error = '' }
+}
 
 function Invoke-LoadDbReader {
     <#
@@ -702,7 +899,7 @@ function Invoke-LoadDbReader {
     #>
     param(
         [Parameter(Mandatory = $true)][string] $Id,
-        [Parameter(Mandatory = $true)][ValidateSet('LoadId', 'Status', 'Carrier')][string] $Kind,
+        [Parameter(Mandatory = $true)][ValidateSet('LoadId', 'Status', 'Carrier', 'Facts', 'Legs')][string] $Kind,
         [Parameter(Mandatory = $true)][string] $Arg
     )
     $st = $script:HarnessLoadDbReaderSets[$Id]
@@ -720,14 +917,12 @@ function Invoke-LoadDbReader {
     switch ($Kind) {
         'LoadId' {
             $key = ConvertTo-LoadDbShipmentKey -Settings $s -ShipmentNumber $Arg
-            $res = Invoke-DbQuery -Settings $s -Sql $s.LoadIdSql -Binds @($key) -Password $st.Password `
-                        -Config $st.Config -HarnessRoot $st.HarnessRoot -Invoker $st.QueryInvoker
+            $res = Invoke-LoadDbReaderQuery -Set $st -Sql $s.LoadIdSql -Binds @($key)
             return @($res.Rows | ForEach-Object { Get-FirstValue $_ } | Where-Object { $_ -ne '' })
         }
         'Status' {
             $key = ConvertTo-LoadDbShipmentKey -Settings $s -ShipmentNumber $Arg
-            $res = Invoke-DbQuery -Settings $s -Sql $s.StatusSql -Binds @($key) -Password $st.Password `
-                        -Config $st.Config -HarnessRoot $st.HarnessRoot -Invoker $st.QueryInvoker
+            $res = Invoke-LoadDbReaderQuery -Set $st -Sql $s.StatusSql -Binds @($key)
             if ($res.RowCount -eq 0) { return '' }
             if ($res.RowCount -gt 1) {
                 throw ("shipment ${Arg} (key '$key') matches $($res.RowCount) rows - ambiguous, refusing to pick one " +
@@ -737,13 +932,48 @@ function Invoke-LoadDbReader {
         }
         'Carrier' {
             if (-not $s.CarrierSql) { throw 'no carrier query is configured (config.json loadDatabase.carrierColumn / queries.carrierSql)' }
-            $res = Invoke-DbQuery -Settings $s -Sql $s.CarrierSql -Binds @($Arg) -Password $st.Password `
-                        -Config $st.Config -HarnessRoot $st.HarnessRoot -Invoker $st.QueryInvoker
+            $res = Invoke-LoadDbReaderQuery -Set $st -Sql $s.CarrierSql -Binds @($Arg)
             if ($res.RowCount -eq 0) { return '' }
             if ($res.RowCount -gt 1) {
                 throw ("load ${Arg} matches $($res.RowCount) rows - ambiguous, refusing to pick a carrier")
             }
             return (Get-FirstValue $res.Rows[0])
+        }
+        'Facts' {
+            # Carrier, service, stop count of ONE load - the first three
+            # columns of loadFactsSql in that order, whatever they are named.
+            if (-not $s.LoadFactsSql) { throw 'no load facts query is configured (config.json loadDatabase.queries.loadFactsSql)' }
+            $res = Invoke-LoadDbReaderQuery -Set $st -Sql $s.LoadFactsSql -Binds @($Arg)
+            if ($res.RowCount -eq 0) { return $null }
+            if ($res.RowCount -gt 1) { throw ("load ${Arg} matches $($res.RowCount) rows - ambiguous, refusing to read its facts") }
+            $p = @($res.Rows[0].PSObject.Properties)
+            function Get-ColText { param($Props, [int]$I)
+                if ($I -ge $Props.Count) { return '' }
+                $v = $Props[$I].Value
+                if ($null -eq $v) { return '' }
+                return ([string]$v).Trim()
+            }
+            return [pscustomobject]@{ Carrier = (Get-ColText $p 0); Service = (Get-ColText $p 1); Stops = (Get-ColText $p 2) }
+        }
+        'Legs' {
+            # The shipment's SHPM_T rows: legsKeyFormat with the digits inside
+            # it is bound to a LIKE, and only rows shaped S<digits>_<n>_<m>
+            # (the digits being this shipment's) are counted, so a LIKE that
+            # happens to catch a longer number cannot inflate the count.
+            if (-not $s.LegsSql) { throw 'no legs query is configured (config.json loadDatabase.queries.legsSql)' }
+            $digits = $Arg.Trim()
+            $key = ([string]$s.LegsKeyFormat).Replace('{SHIPMENT_ID}', $digits)
+            $res = Invoke-LoadDbReaderQuery -Set $st -Sql $s.LegsSql -Binds @($key)
+            $prefix = $key
+            $cut = $prefix.IndexOf('%')
+            if ($cut -ge 0) { $prefix = $prefix.Substring(0, $cut) }
+            $legs = @()
+            foreach ($row in $res.Rows) {
+                $v = (Get-FirstValue $row)
+                if ($v -eq '') { continue }
+                if ($v.StartsWith($prefix) -and $v.Substring($prefix.Length) -match '^\d+_\d+$') { $legs += $v }
+            }
+            return @($legs | Sort-Object)
         }
     }
 }
@@ -1029,6 +1259,7 @@ function Set-ShipmentStatus {
         ElapsedMs      = 0
         Calls          = @()
         Error          = ''
+        Note           = ''      # what happened that was NOT a failure (auto-accept, step skipped)
     }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
 
@@ -1125,32 +1356,90 @@ function Set-ShipmentStatus {
         }
     }
 
-    $calls = @()
-    foreach ($op in $plan) {
-        # $resolvedCarrier was read before the walk started, so the accept
-        # reuses that value rather than hitting the database a second time.
-        $call = Invoke-StatusApiOperation -Operation $op -SystemLoadId $result.SystemLoadId `
-                    -Settings $Settings -ShipmentNumber $ShipmentNumber -SystemPlanId $SystemPlanId `
-                    -CarrierCode $resolvedCarrier -Token $Token -HttpInvoker $HttpInvoker `
-                    -CarrierReader $CarrierReader -Logger $Logger -Config $Config
-        $calls += $call
-        if (-not $call.Ok) {
-            $sw.Stop()
-            $result.Calls = $calls
-            $result.Error = $call.Error         # verbatim fault body
-            $result.ElapsedMs = [int]$sw.ElapsedMilliseconds
-            return $result
-        }
+    # The ladder a load climbs: PLANNED -> TENDERED -> TENDER_ACCEPTED for a
+    # tender walk (PLANNED -> OPEN for return-to-open). It is the FULL chain,
+    # not just the steps this target needs, because a load can be further up
+    # it than a step expects. Live run 2026-09-07: on some lanes the carrier
+    # accepts the tender the moment it is offered, so processTender lands the
+    # load on TENDER_ACCEPTED, not TENDERED. That is the service doing the
+    # next step for us, not a failure - so: a step whose status has already
+    # been passed is skipped, a load already at the target is done, and a
+    # load carried PAST the target (TENDERED wanted, 320 found) is failed BY
+    # NAME, because that target is not attainable on that load. The same
+    # ladder makes a re-push after -Resume idempotent: a load already at its
+    # target gets no call at all.
+    $ladder = @($stepFrom[$plan[0]])
+    if ($plan -contains 'processTender') { $ladder = @('PLANNED', 'TENDERED', 'TENDER_ACCEPTED') }
+    else { foreach ($op in $plan) { $ladder += $stepStatus[$op] } }
+    $targetIdx = [array]::IndexOf($ladder, $target)
 
-        # Verify this step in the DB before moving on. An unverifiable step
-        # stops the walk: sending the next call against a load whose state we
-        # cannot confirm is how shipments end up in the wrong place.
-        $want = $stepStatus[$op]
-        $v = Wait-ShipmentStatus -ShipmentNumber $ShipmentNumber -TargetStatus $want `
-                -Settings $Settings -StatusReader $StatusReader -Sleeper $Sleeper `
-                -WaitingStatuses @($stepFrom[$op])
-        $result.StatusReached = $v.Reached
-        if (-not $v.Ok) {
+    # Where is the load right now?
+    $reachedIdx = 0
+    if ($StatusReader) {
+        $seenNow = ''
+        try {
+            $raw = [string](& $StatusReader $ShipmentNumber)
+            if ($raw -match '^\s*\d+\s*$') { $seenNow = ConvertFrom-StatusId -Settings $Settings -StatusId $raw }
+            else { $seenNow = $raw.Trim().ToUpper() }
+        } catch { $seenNow = '' }     # the walk's own verification reports a broken reader
+        $idx = [array]::IndexOf($ladder, $seenNow)
+        if ($idx -gt 0) { $reachedIdx = $idx }
+    }
+
+    $calls = @()
+    $overshot = $false
+    if ($reachedIdx -eq $targetIdx) {
+        $result.Note = "already at $target before any call - nothing sent"
+    } elseif ($reachedIdx -gt $targetIdx) {
+        $overshot = $true
+    } else {
+        for ($si = 0; $si -lt $plan.Count; $si++) {
+            $op = $plan[$si]
+            $want = $stepStatus[$op]
+            $wantIdx = [array]::IndexOf($ladder, $want)
+            if ($wantIdx -le $reachedIdx) {
+                $result.Note = "$op skipped - the load was already at $($ladder[$reachedIdx])"
+                continue
+            }
+
+            # $resolvedCarrier was read before the walk started, so the accept
+            # reuses that value rather than hitting the database a second time.
+            $call = Invoke-StatusApiOperation -Operation $op -SystemLoadId $result.SystemLoadId `
+                        -Settings $Settings -ShipmentNumber $ShipmentNumber -SystemPlanId $SystemPlanId `
+                        -CarrierCode $resolvedCarrier -Token $Token -HttpInvoker $HttpInvoker `
+                        -CarrierReader $CarrierReader -Logger $Logger -Config $Config
+            $calls += $call
+            if (-not $call.Ok) {
+                $sw.Stop()
+                $result.Calls = $calls
+                $result.Error = $call.Error         # verbatim fault body
+                $result.ElapsedMs = [int]$sw.ElapsedMilliseconds
+                return $result
+            }
+
+            # Verify this step in the DB before moving on. An unverifiable step
+            # stops the walk: sending the next call against a load whose state we
+            # cannot confirm is how shipments end up in the wrong place.
+            $v = Wait-ShipmentStatus -ShipmentNumber $ShipmentNumber -TargetStatus $want `
+                    -Settings $Settings -StatusReader $StatusReader -Sleeper $Sleeper `
+                    -WaitingStatuses @($ladder[$reachedIdx])
+            $result.StatusReached = $v.Reached
+            if ($v.Ok) {
+                $reachedIdx = $wantIdx
+                if ($reachedIdx -eq $targetIdx) { break }
+                continue
+            }
+
+            # Not where this step expected - but further UP the ladder?
+            $seenIdx = [array]::IndexOf($ladder, [string]$v.Reached)
+            if ($seenIdx -gt $wantIdx) {
+                $reachedIdx = $seenIdx
+                $desc = Get-StatusDescription -Settings $Settings -StatusName ([string]$v.Reached)
+                $result.Note = "$op took the load straight to $desc - the carrier accepted the tender automatically"
+                if ($reachedIdx -eq $targetIdx) { break }
+                if ($reachedIdx -gt $targetIdx) { $overshot = $true; break }
+                continue
+            }
             $sw.Stop()
             $result.Calls = $calls
             $result.Error = $v.Error
@@ -1161,8 +1450,22 @@ function Set-ShipmentStatus {
 
     $sw.Stop()
     $result.Calls = $calls
-    $result.StatusReached = $target
-    $result.Ok = $true
     $result.ElapsedMs = [int]$sw.ElapsedMilliseconds
+    if ($overshot) {
+        $seen = $ladder[$reachedIdx]
+        $desc = Get-StatusDescription -Settings $Settings -StatusName $seen
+        $result.StatusReached = $seen
+        $result.Error = ("shipment ${ShipmentNumber} is at $desc, PAST the required $target - the carrier on this " +
+                         "load accepts tenders automatically, so $target cannot be held here. Run this scenario at " +
+                         "$seen instead, or narrow its applicable_statuses.")
+        return $result
+    }
+    if ($reachedIdx -eq $targetIdx) {
+        $result.StatusReached = $target
+        $result.Ok = $true
+        return $result
+    }
+    $result.StatusReached = $ladder[$reachedIdx]
+    $result.Error = "shipment ${ShipmentNumber} ended at $($ladder[$reachedIdx]) rather than $target"
     return $result
 }

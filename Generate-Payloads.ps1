@@ -45,7 +45,13 @@ param(
     # status, which is the full matrix. Naming one is how single-test mode
     # pins a run to a single status; it is a parameter rather than UI-side
     # logic so a headless run can do exactly the same thing.
-    [string[]] $Statuses = @()
+    [string[]] $Statuses = @(),
+    # Which queue side this run targets: blank = each row's own queue column
+    # (the registry says WM everywhere); LA / WM / ASB / BOTH / a full queue
+    # name overrides every row for this run. It is a parameter rather than
+    # UI-side logic so a headless run can pick the side the same way the
+    # window does (owner, 2026-09-07: "give option between these two").
+    [string] $Queue = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -95,7 +101,9 @@ if ($disabled.Count -gt 0) {
 # -Only, applied before id allocation so an unselected scenario costs nothing.
 if ($Only.Count -gt 0) {
     $wanted = @{}
-    foreach ($o in $Only) { if ($o.Trim()) { $wanted[$o.Trim()] = $true } }
+    # Under `powershell.exe -File` (the runbook's launch shape) "S01,S02" arrives
+    # as ONE string, not an array - split it, as Send-Payloads does for -MsgTypes.
+    foreach ($o in @($Only | ForEach-Object { [string]$_ -split ',' })) { if ($o.Trim()) { $wanted[$o.Trim()] = $true } }
     $known = @{}
     foreach ($s in $allScenarios) { $known[$s.ScenarioId] = $true }
     foreach ($o in $wanted.Keys) {
@@ -129,6 +137,14 @@ if ($Statuses.Count -gt 0) {
 }
 Write-Host "  statuses : $($runStatuses -join ', ')" -ForegroundColor Cyan
 
+# -Queue: resolved through the same rule as a row's queue column, so LA / WM /
+# ASB / BOTH / a full name all work and a typo fails here, before any id is burned.
+$queueOverride = $Queue.Trim()
+if ($queueOverride -ne '') {
+    $resolved = @(Get-QueueTargets -Config $cfg -QueueColumn $queueOverride)
+    Write-Host ("  queue    : {0} (-Queue overrides every row's queue column)" -f (@($resolved | ForEach-Object { '{0} ({1})' -f $_, (Get-QueueLabel -Config $cfg -QueueName $_) }) -join ' + ')) -ForegroundColor Cyan
+}
+
 # ---------------------------------------------------------------- id demand
 # One id per test case (scenario x status) per queue side; a NEW
 # modify_ship_id consumes one more.
@@ -137,7 +153,9 @@ foreach ($st in $runStatuses) {
     foreach ($s in $scenarios) {
         # A scenario unique to one status only runs there.
         if ($s.ApplicableStatuses -notcontains $st) { continue }
-        foreach ($q in @(Get-QueueTargets -Config $cfg -QueueColumn $s.Queue)) {
+        $queueColumn = $s.Queue
+        if ($queueOverride -ne '') { $queueColumn = $queueOverride }
+        foreach ($q in @(Get-QueueTargets -Config $cfg -QueueColumn $queueColumn)) {
             $plan += [pscustomobject]@{
                 Scenario   = $s
                 ScenarioId = $s.ScenarioId
@@ -265,19 +283,25 @@ for ($pi = 0; $pi -lt $plan.Count; $pi++) {
 
     $sharedPairs  = @(ConvertFrom-FieldSpec -Text (Get-RowValue $s.Row0 'fields'))
     $addPairs     = @(ConvertFrom-FieldSpec -Text (Get-RowValue $s.Row0 'add_fields'))
-    $modPairs     = @(ConvertFrom-FieldSpec -Text (Get-RowValue $s.Row0 'modify_fields'))
-    $mod2Pairs    = @(ConvertFrom-FieldSpec -Text (Get-RowValue $s.Row0 'modify2_fields'))
 
     # Message plan for this scenario-side, in the order action_sequence asks
-    # for. MODIFY2 stacks on top of MODIFY's edits - it is the second MODIFY
-    # of the two-in-a-row shape, not an independent message.
+    # for. Each MODIFYn stacks on top of the previous MODIFY's edits - it is
+    # the n-th MODIFY of the in-a-row shape, not an independent message, so
+    # a later MODIFY's pairs are applied AFTER every earlier one's.
     $byType = @{
-        ADD     = [pscustomobject]@{ MsgType='ADD';     ShipId=$shipId;    Action=[string]$cfg.envelope.actionAdd;    Baseline=$baselines.Add;
-                                     Pairs=@($defaultsBoth + $defaultsAdd    + $sharedPairs + $addPairs) }
-        MODIFY  = [pscustomobject]@{ MsgType='MODIFY';  ShipId=$modShipId; Action=[string]$cfg.envelope.actionModify; Baseline=$baselines.Modify;
-                                     Pairs=@($defaultsBoth + $defaultsModify + $sharedPairs + $modPairs) }
-        MODIFY2 = [pscustomobject]@{ MsgType='MODIFY2'; ShipId=$modShipId; Action=[string]$cfg.envelope.actionModify; Baseline=$baselines.Modify;
-                                     Pairs=@($defaultsBoth + $defaultsModify + $sharedPairs + $modPairs + $mod2Pairs) }
+        ADD = [pscustomobject]@{ MsgType='ADD'; ShipId=$shipId; Action=[string]$cfg.envelope.actionAdd; Baseline=$baselines.Add;
+                                 Pairs=@($defaultsBoth + $defaultsAdd + $sharedPairs + $addPairs) }
+    }
+    $stacked = @($defaultsBoth + $defaultsModify + $sharedPairs)
+    foreach ($mt in (Get-HarnessModifyMsgTypes)) {
+        $stacked = @($stacked) + @(ConvertFrom-FieldSpec -Text (Get-RowValue $s.Row0 (Get-HarnessModifyFieldColumn $mt)))
+        # A stop-add message (stop_add_actions) travels with Action ADD, the
+        # way real traffic introduces a new destination; everything else
+        # about it is the n-th MODIFY.
+        $action = [string]$cfg.envelope.actionModify
+        if ($s.StopAddActions -contains $mt) { $action = [string]$cfg.envelope.actionAdd }
+        $byType[$mt] = [pscustomobject]@{ MsgType=$mt; ShipId=$modShipId; Action=$action; Baseline=$baselines.Modify;
+                                          Pairs=@($stacked) }
     }
     $messages = @()
     foreach ($mt in $s.ActionSequence) { $messages += $byType[$mt] }
@@ -303,10 +327,19 @@ for ($pi = 0; $pi -lt $plan.Count; $pi++) {
         $file = ('{0:d3}_{1}_{2}_{3}_{4}_{5}.xml' -f $seq, $sid, $reqStatus, $queueLabel, $msg.ShipId, $msg.MsgType)
         Write-PayloadFile -Path (Join-Path $runDir $file) -Content $xml
 
-        # Delay AFTER this message: the ADD->MODIFY (and MODIFY->MODIFY2) gap
+        # Delay AFTER this message: the ADD->MODIFY (and MODIFY->MODIFYn) gap
         # inside a scenario, the scenario gap after its last message.
         $delayAfter = $scenarioGap
         if ($mi -lt ($messages.Count - 1)) { $delayAfter = $gap }
+
+        # Which send phase the message belongs to: ADD, SETUP (a MODIFY kind
+        # that finishes creating the shipment - sent with the ADD, before the
+        # status push) or MODIFY (the test, sent after the push).
+        $phase = 'MODIFY'
+        if ($msg.MsgType -eq 'ADD') { $phase = 'ADD' }
+        elseif ($s.SetupActions -contains $msg.MsgType) { $phase = 'SETUP' }
+        $envelopeAction = 'MODIFY'
+        if ($msg.Action -ceq [string]$cfg.envelope.actionAdd) { $envelopeAction = 'ADD' }
 
         $manifest += [pscustomobject]@{
             RunId             = $RunId
@@ -326,8 +359,13 @@ for ($pi = 0; $pi -lt $plan.Count; $pi++) {
             ExpectedStatus    = $expStatus
             RequiredStatus    = $reqStatus
             ActionSequence    = ($s.ActionSequence -join ';')
+            Phase             = $phase
+            EnvelopeAction    = $envelopeAction
         }
-        Write-Host ("        {0,-7} {1}" -f $msg.MsgType, $file) -ForegroundColor DarkGray
+        $tag = ''
+        if ($phase -eq 'SETUP') { $tag = '  (setup - sent with the ADD, before the status push)' }
+        if ($envelopeAction -eq 'ADD' -and $msg.MsgType -ne 'ADD') { $tag += '  [Action ADD - new stop]' }
+        Write-Host ("        {0,-7} {1}{2}" -f $msg.MsgType, $file, $tag) -ForegroundColor DarkGray
     }
 }
 

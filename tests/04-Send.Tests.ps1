@@ -24,9 +24,12 @@ It 'sends a verified run in manifest order and logs every message OK' {
         & $send -SkipIdCheck -ConfigPath $TestConfig -RunDir $script:RunA 6>$null
     } finally { Remove-Item Env:MQPUT_LOG -ErrorAction SilentlyContinue }
     $rows = @(Import-Csv -Path $runlogA)
-    Assert-Equal 34 $rows.Count 'one row per message'
+    # The registry is the owner's sheet (27 rows, mixed statuses and MODIFY2s),
+    # so the message count is the manifest's, not a multiplied-out literal.
+    $expected = @(Get-RunManifest $script:RunA).Count
+    Assert-Equal $expected $rows.Count 'one row per message'
     Assert-Equal 0 (@($rows | Where-Object { $_.Status -ne 'OK' })).Count 'all OK'
-    Assert-Equal 34 (@(Get-Content (Join-Path $TestTmp 'mqput-A.log'))).Count 'transport called 34 times'
+    Assert-Equal $expected (@(Get-Content (Join-Path $TestTmp 'mqput-A.log'))).Count "transport called $expected times"
     Assert-Equal '414d5120534341474641414b45303031' $rows[0].MqMessageId 'msgid captured from putter output'
     Assert-Match $rows[0].TimestampUtc '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$' 'UTC ISO timestamp'
     # ordering equals manifest Seq
@@ -38,15 +41,18 @@ It 'sends a verified run in manifest order and logs every message OK' {
 }
 
 It '-Resume skips everything already OK (guardrail 9)' {
+    $before = @(Import-Csv -Path $runlogA).Count
     & $send -SkipIdCheck -ConfigPath $TestConfig -RunDir $script:RunA -Resume 6>$null
-    Assert-Equal 34 (@(Import-Csv -Path $runlogA)).Count 'no new rows'
+    Assert-Equal $before (@(Import-Csv -Path $runlogA)).Count 'no new rows'
 }
 
 It '-Only re-runs just the named scenario (guardrail 10)' {
-    & $send -SkipIdCheck -ConfigPath $TestConfig -RunDir $script:RunA -Only 'S02_NONALC_FLIP' 6>$null
+    $before = @(Import-Csv -Path $runlogA).Count
+    $s01Msgs = @(Get-RunManifest $script:RunA | Where-Object { $_.ScenarioId -eq 'S01_NON_ALC' }).Count
+    & $send -SkipIdCheck -ConfigPath $TestConfig -RunDir $script:RunA -Only 'S01_NON_ALC' 6>$null
     $rows = @(Import-Csv -Path $runlogA)
-    Assert-Equal 38 $rows.Count '4 more rows (2 sides x 2 msgs)'
-    Assert-Equal 4 (@($rows[34..37] | Where-Object { $_.ScenarioId -eq 'S02_NONALC_FLIP' })).Count
+    Assert-Equal ($before + $s01Msgs) $rows.Count "$s01Msgs more rows (every S01_NON_ALC message, 4 statuses x 2 msgs)"
+    Assert-Equal $s01Msgs (@($rows[$before..($rows.Count - 1)] | Where-Object { $_.ScenarioId -eq 'S01_NON_ALC' })).Count
 }
 
 It 'a failed ADD stops the entire run after logging it (guardrail 6)' {

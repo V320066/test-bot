@@ -18,7 +18,10 @@ STATUS_122,122,4,L,,YES,the PTNN before the non-alc flag - confirmed 122-125 acr
 SHIP_MODE_1,123,1,L,,YES,T or R - confirmed as the 2nd char of the PTNNYNNN block (T->R on SINGLE SHIPPING MODIFY)
 NON_ALC_FLAG,126,1,L,,YES,the Y in PTNNYNNN; Y = non-alcoholic N = alcoholic
 SAME_DAY_BEER_FLAG,127,1,L,,UNVERIFIED,immediately after NON_ALC_FLAG per handoff; Y/N/S. Position is consistent with the PTNNYNNN block but it is N in all 15 samples and never changes - value semantics still unconfirmed
+FLAG_129,129,1,L,,UNVERIFIED,"last char of the PTNNYNNN block at 122-129. N in every sample; became 1 on the MODIFY that adds a second destination (owner sheet 2026-09-06, Load Sequence row). Meaning unconfirmed - set only from a real payload"
+LOAD_SEQ_130,130,3,R,0,UNVERIFIED,"3 digits at 130-132, right after the flag block. 001 in every sample; 002 on the MODIFY2 that adds a second destination (owner sheet 2026-09-06, Load Sequence row) - looks like the load/stop sequence. Set only from a real payload"
 DATE_197,197,8,L,,YES,fifth date - in the real samples it tracks the PICKUP date (same day or the day before) on ADD and moves with it on some MODIFYs; the export names call it the pull date. ADDs stamp TODAY here by owner instruction 2026-09-03 (config fieldDefaultsAdd)
+TIME_205,205,6,L,,YES,"HHMMSS of the DATE_197 stamp: the P at 196 is followed by the 8-char pull date and this 6-char time, then N at 211. 100000 in the baseline; the owner sheet rows (2026-09-06) carry 020000 / 080000, so it is set per scenario like the four stamp times. Untouched unless a scenario sets it"
 CODE_217,217,2,L,,YES,"2-char origin abbreviation at 217-218 (FCL->FC, JKSV->JK, BLDV->BV). NOTE: it does NOT follow an origin change on a MODIFY - it stayed FC when ORIGIN went FCL->STL, and BV when BLDV->OHCO. Leave it alone unless a scenario sets it"
 COMMODITY_CODE,219,1,L,,YES,"first letter of the commodity (D for DRY, R for REEFER) - was wrongly mapped to 146, which is blank in every real sample. Changed D->R alongside COMMODITY_TEXT DRY->REEFER"
 SHIP_MODE_2,220,2,L,,YES,"doubled shipping mode at 220-221 (TT / RR) - was wrongly mapped to 134, which is blank in every real sample. Went TT->RR on the SINGLE SHIPPING MODIFY, in step with SHIP_MODE_1 T->R"
@@ -56,3 +59,11 @@ PDCN4_UNITS,347,6,R,0,YES,units x10 (139 layout)
 PDCN4_DECIMAL,353,10,L,,YES,10-char decimal (139 layout)
 PDCN4_PIECES,353,3,R,0,YES,pieces (139 layout)
 PDCN4_END,363,3,L,,YES,trailing 141 (139 layout)
+PDCN5_SLOT,366,31,L,,YES,whole leg slot 5 - first seen 2026-09-07 in the owner's DESTINATIONS rows (DD Comm Change DRY>>REFER / REFER>>DRY write a fifth leg); empty in every earlier sample
+PDCN5_TYPE,366,3,L,,YES,segment type
+PDCN5_CODE,369,4,L,,YES,4-char code (139 layout)
+PDCN5_SEQ,373,5,R,0,YES,5-char sequence (139 layout)
+PDCN5_UNITS,378,6,R,0,YES,units x10 (139 layout)
+PDCN5_DECIMAL,384,10,L,,YES,10-char decimal (139 layout)
+PDCN5_PIECES,384,3,R,0,YES,pieces (139 layout)
+PDCN5_END,394,3,L,,YES,trailing 141 (139 layout)

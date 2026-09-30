@@ -138,7 +138,7 @@ param(
     [switch] $NoSend,
     [switch] $NoCheck,
     [switch] $CheckOnly,
-    [int]    $CheckAfterSeconds = 20,
+    [int]    $CheckAfterSeconds = 60,    # 60 s after the MODIFY before the check (owner, 2026-09-29: "wait 60 secs in single tests after each stage"; 90 from 2026-09-24 evening); the regression run keeps its 240 s waits
     [string] $DbPassword,            # skip the prompt (automation)
 
     [string] $ConfigPath = '',

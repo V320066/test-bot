@@ -81,6 +81,12 @@ function New-TestConfig {
     # box without the credential). tests/15 opts back in from config.json.
     if ($cfg.timing.PSObject.Properties['addSettleSeconds'])   { $cfg.timing.addSettleSeconds = 0 }
     if ($cfg.timing.PSObject.Properties['batchSettleSeconds']) { $cfg.timing.batchSettleSeconds = 0 }
+    if ($cfg.timing.PSObject.Properties['setupGapSeconds']) { $cfg.timing.setupGapSeconds = 0 }
+    if ($cfg.timing.PSObject.Properties['setupSettleSeconds']) { $cfg.timing.setupSettleSeconds = 0 }
+    if ($cfg.timing.PSObject.Properties['modifyRoundGapSeconds']) { $cfg.timing.modifyRoundGapSeconds = 0 }
+    if ($cfg.timing.PSObject.Properties['afterLastModifySettleSeconds']) { $cfg.timing.afterLastModifySettleSeconds = 0 }
+    if ($cfg.timing.PSObject.Properties['singleTestSettleSeconds']) { $cfg.timing.singleTestSettleSeconds = 0 }
+    if ($cfg.PSObject.Properties['statusApi'] -and $cfg.statusApi.PSObject.Properties['pushGapSeconds']) { $cfg.statusApi.pushGapSeconds = 0 }
     if ($cfg.PSObject.Properties['loadDatabase']) { $cfg.loadDatabase.host = '' }
     $cfg.idAllocation.start = 90000001
     if ($Mutate) { & $Mutate $cfg }

@@ -83,7 +83,23 @@ try {
     # The same loader the generator uses - the UI does not parse scenarios.csv
     # itself, so a row that fails validation fails identically in both.
     $scenarios = @(Import-HarnessScenarios -Path $ScenarioCsv -FieldMap $fieldMap -Config $cfg)
-    $envName = ('{0}   {1}   {2}' -f $cfg.mq.queueManager, $cfg.mq.host, $cfg.mq.queue)
+    # The queue sides the operator can pick from (routing.queueLabels: LA, WM
+    # and ASB), in config order. The run goes to the one selected in the window -
+    # never to config's mq.queue default, which is only what a BLANK queue
+    # column means and used to be what this banner showed (owner, 2026-09-07:
+    # "it says PCS.LA.I2.PAYLOAD but should have written PCS.WM.I2.PAYLOAD").
+    $script:QueueChoices = @()
+    foreach ($p in $cfg.routing.queueLabels.PSObject.Properties) {
+        if ($p.Name -notlike '_*') { $script:QueueChoices += [pscustomobject]@{ Label = [string]$p.Value; Name = [string]$p.Name } }
+    }
+    if ($script:QueueChoices.Count -eq 0) { throw 'config routing.queueLabels names no queues' }
+    # Default to the side the registry rows themselves target when they all
+    # agree (WM by owner decision), else the config default.
+    $rowQueues = @{}
+    foreach ($s in $scenarios) { foreach ($q in @(Get-QueueTargets -Config $cfg -QueueColumn $s.Queue)) { $rowQueues[$q] = $true } }
+    $script:DefaultQueue = [string]$cfg.mq.queue
+    if ($rowQueues.Count -eq 1) { $script:DefaultQueue = [string]@($rowQueues.Keys)[0] }
+    $envName = ('{0}   {1}   {2}' -f $cfg.mq.queueManager, $cfg.mq.host, $script:DefaultQueue)
     $script:ConfigOk = $true
 } catch {
     $loadError = "$($_.Exception.Message)"
@@ -221,6 +237,47 @@ $btnReport.Location = New-Object System.Drawing.Point(288, 264)
 $btnReport.Size = New-Object System.Drawing.Size(110, 30)
 $form.Controls.Add($btnReport)
 
+# ---- queue side ----------------------------------------------------------
+# Which queue the run goes to: LA (legacy WebMethods), WM (Azure Logic Apps)
+# or ASB (PCS.WM.I2.PAYLOAD_ASB, the Azure Service Bus route, 2026-09-13).
+# The list comes from config routing.queueLabels, so a new queue is a config
+# line, not a UI change. Passed to Generate-Payloads -Queue, which is the same
+# override a headless run uses; the banner above follows the choice.
+$lblQueue = New-Object System.Windows.Forms.Label
+$lblQueue.Text = 'Queue:'
+$lblQueue.Location = New-Object System.Drawing.Point(408, 269)
+$lblQueue.Size = New-Object System.Drawing.Size(48, 22)
+$lblQueue.Anchor = 'Top, Right'
+$form.Controls.Add($lblQueue)
+
+$cboQueue = New-Object System.Windows.Forms.ComboBox
+$cboQueue.Location = New-Object System.Drawing.Point(456, 268)
+$cboQueue.Size = New-Object System.Drawing.Size(168, 22)
+$cboQueue.DropDownStyle = 'DropDownList'
+# The dropped list is wider than the box so the longest name
+# ('ASB  PCS.WM.I2.PAYLOAD_ASB') reads in full while choosing.
+$cboQueue.DropDownWidth = 240
+$cboQueue.Anchor = 'Top, Right'
+$cboQueue.Enabled = $false
+if ($script:ConfigOk) {
+    foreach ($c in $script:QueueChoices) { [void]$cboQueue.Items.Add(('{0}  {1}' -f $c.Label, $c.Name)) }
+    for ($i = 0; $i -lt $script:QueueChoices.Count; $i++) { if ($script:QueueChoices[$i].Name -eq $script:DefaultQueue) { $cboQueue.SelectedIndex = $i } }
+    if ($cboQueue.SelectedIndex -lt 0) { $cboQueue.SelectedIndex = 0 }
+    $cboQueue.Enabled = $true
+}
+$form.Controls.Add($cboQueue)
+
+function Get-SelectedQueue {
+    # The full queue name behind the combo's current row.
+    if (-not $script:ConfigOk -or $cboQueue.SelectedIndex -lt 0) { return '' }
+    return [string]$script:QueueChoices[$cboQueue.SelectedIndex].Name
+}
+function Update-EnvBanner {
+    if (-not $script:ConfigOk) { return }
+    $lblEnv.Text = ('{0}   {1}   {2}' -f $cfg.mq.queueManager, $cfg.mq.host, (Get-SelectedQueue))
+}
+$cboQueue.Add_SelectedIndexChanged({ Update-EnvBanner })
+
 # ---- log -----------------------------------------------------------------
 $txtLog = New-Object System.Windows.Forms.TextBox
 $txtLog.Location = New-Object System.Drawing.Point(12, 302)
@@ -326,6 +383,8 @@ $workScript = {
             # leaves it blank, which means the full matrix: every scenario
             # against every settable status it is applicable to.
             if ($Opts.StatusOverride) { $genArgs['Statuses'] = @($Opts.StatusOverride) }
+            # The queue side chosen in the window, applied to every row.
+            if ($Opts.Queue) { $genArgs['Queue'] = [string]$Opts.Queue }
             & (Join-Path $RepoRoot 'Generate-Payloads.ps1') @genArgs 6>&1 |
                 ForEach-Object { Send-Line ([string]$_) }
 
@@ -371,10 +430,10 @@ $workScript = {
         else {
             $Sync['Phase'] = 'Sending MODIFYs'
             Send-Line ''
-            Send-Line '=== Send-Payloads (MODIFY / MODIFY2) ==='
+            Send-Line '=== Send-Payloads (MODIFY / MODIFY2 .. MODIFY5) ==='
             Send-Line 'Scenarios that never reached their required status are SKIPPED here and say so.'
             & (Join-Path $RepoRoot 'Send-Payloads.ps1') -ConfigPath $Opts.ConfigPath `
-                -OutRoot $Opts.OutRoot -RunId $Opts.RunId -MsgTypes @('MODIFY', 'MODIFY2') `
+                -OutRoot $Opts.OutRoot -RunId $Opts.RunId -MsgTypes @($Opts.ModifyTypes) `
                 -Resume -CancelFlag $Sync 6>&1 | ForEach-Object { Send-Line ([string]$_) }
 
             if (-not $Sync['Cancelled']) {
@@ -417,7 +476,7 @@ $workScript = {
 }
 
 function Start-Work {
-    param([string]$Phase, [string]$RunId, [string[]]$Only, [string]$StatusOverride)
+    param([string]$Phase, [string]$RunId, [string[]]$Only, [string]$StatusOverride, [string]$Queue = '')
 
     $sync['Cancelled'] = $false
     $sync['Completed'] = $false
@@ -425,9 +484,12 @@ function Start-Work {
     $sync['RunId'] = $RunId
 
     $opts = @{
-        Phase = $Phase; RunId = $RunId; Only = $Only; StatusOverride = $StatusOverride
+        Phase = $Phase; RunId = $RunId; Only = $Only; StatusOverride = $StatusOverride; Queue = $Queue
         ConfigPath = $ConfigPath; ScenarioCsv = $ScenarioCsv
         OutRoot = (Join-Path $RepoRoot 'out'); StateDir = (Join-Path $RepoRoot 'state')
+        # Every MODIFY kind the core knows (MODIFY, MODIFY2 .. MODIFY5) - read
+        # here, where the libraries are loaded; the runspace only runs scripts.
+        ModifyTypes = @(Get-HarnessModifyMsgTypes)
     }
 
     $script:Runspace = [runspacefactory]::CreateRunspace()
@@ -443,6 +505,10 @@ function Start-Work {
     $btnRun.Enabled = $false
     $btnModify.Enabled = $false
     $btnAbort.Enabled = $true
+    # The queue is baked into the run's manifest at generation, so the combo
+    # is frozen from the ADD phase until the MODIFY phase has gone - otherwise
+    # the banner could disagree with the MODIFYs about to be sent.
+    $cboQueue.Enabled = $false
     $timer.Start()
 }
 
@@ -463,6 +529,8 @@ function Stop-Work {
     $script:AsyncState = $null
     $btnAbort.Enabled = $false
     $btnRun.Enabled = $script:ConfigOk
+    # Unfreeze the queue choice only when no run is waiting at the gate.
+    $cboQueue.Enabled = ($script:ConfigOk -and -not $sync['AddDone'])
 }
 
 # ============================================================== progress
@@ -602,10 +670,12 @@ $btnRun.Add_Click({
 
     # Messages in the ADD phase = one per scenario-side.
     $script:PhaseTotal = 0
+    $queue = Get-SelectedQueue
     Write-UiLog "Run $runId  -  $($ids.Count) scenario(s): $($ids -join ', ')"
+    Write-UiLog "Queue: $queue"
     if ($override) { Write-UiLog "Target status override: $override" }
     Write-UiLog ''
-    Start-Work -Phase 'ADD' -RunId $runId -Only $ids -StatusOverride $override
+    Start-Work -Phase 'ADD' -RunId $runId -Only $ids -StatusOverride $override -Queue $queue
 })
 
 $btnModify.Add_Click({
@@ -616,6 +686,9 @@ $btnModify.Add_Click({
         'Send MODIFY', 'YesNo', 'Question')
     if ($answer -ne 'Yes') { return }
     $script:PhaseTotal = 0
+    # The MODIFY phase clears the gate on completion, which is what lets the
+    # queue choice thaw for the next run.
+    $sync['AddDone'] = $false
     Start-Work -Phase 'MODIFY' -RunId $runId -Only @() -StatusOverride ''
 })
 
@@ -682,7 +755,7 @@ $form.Add_Shown({
 
     Update-ScenarioList
     Write-UiLog "Environment : $($cfg.mq.queueManager)  $($cfg.mq.host):$($cfg.mq.port)  $($cfg.mq.channel)"
-    Write-UiLog "Queues      : $(@($cfg.routing.bothQueues) -join ', ')"
+    Write-UiLog "Queues      : $(@($script:QueueChoices | ForEach-Object { '{0} = {1}' -f $_.Label, $_.Name }) -join ', ')  -  pick one in the Queue box; the run goes there"
     Write-UiLog "Database    : $($cfg.database.user)@$($cfg.database.host):$($cfg.database.port)/$($cfg.database.serviceName)"
     Write-UiLog "Scenarios   : $($script:AllScenarios.Count) enabled in $ScenarioCsv"
     Write-UiLog ''

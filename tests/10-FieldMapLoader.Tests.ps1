@@ -173,6 +173,50 @@ It 'action_sequence is derived when blank and honoured when set' {
     Assert-Throws { Import-Registry (New-RegistryCsv 'seq-drop.csv' @('R1,Y,a,d,LA,,ADD;MODIFY,,,,DESTINATION=30500,,,,')) } 'silently dropped'
 }
 
+It 'modify3_fields .. modify5_fields extend the sequence in order, and a gap in them is refused' {
+    # The destination-chain rows (owner sheet DESTINATIONS, 2026-09-07): up to
+    # five MODIFYs, each stacking on the last. Columns are filled left to
+    # right; a blank column before a filled one is a row pasted one column off.
+    $hdr5 = 'scenario_id,enabled,name,description,queue,applicable_statuses,action_sequence,fields,add_fields,modify_fields,modify2_fields,modify3_fields,modify4_fields,modify5_fields,modify_ship_id,delay_seconds,allow_invalid_dates,expected_status'
+    function New-Registry5 { param([string]$Name, [string[]]$Rows)
+        $p = Join-Path $TestTmp $Name; Set-Content -Path $p -Value (@($hdr5) + $Rows) -Encoding UTF8; return $p }
+    $five = Import-Registry (New-Registry5 'seq-five.csv' @('R1,Y,a,d,WM,,,,,DESTINATION=21200,DESTINATION=40920,DESTINATION=30500,DESTINATION=13733,DESTINATION=21200,,,,'))
+    Assert-Equal 'ADD;MODIFY;MODIFY2;MODIFY3;MODIFY4;MODIFY5' ($five[0].ActionSequence -join ';') 'five MODIFYs derive the full sequence'
+    $three = Import-Registry (New-Registry5 'seq-three.csv' @('R1,Y,a,d,WM,,,,,DESTINATION=21200,DESTINATION=40920,DESTINATION=30500,,,,,,'))
+    Assert-Equal 'ADD;MODIFY;MODIFY2;MODIFY3' ($three[0].ActionSequence -join ';') 'three MODIFYs stop at MODIFY3'
+    Assert-Throws { Import-Registry (New-Registry5 'seq-gap.csv' @('R1,Y,a,d,WM,,,,,DESTINATION=21200,,DESTINATION=30500,,,,,,')) } 'modify2_fields is blank'
+    Assert-Throws { Import-Registry (New-Registry5 'seq-drop3.csv' @('R1,Y,a,d,WM,,ADD;MODIFY;MODIFY2,,,DESTINATION=21200,DESTINATION=40920,DESTINATION=30500,,,,,,')) } 'omits MODIFY3'
+    Assert-Throws { Import-Registry (New-Registry5 'seq-six.csv' @('R1,Y,a,d,WM,,ADD;MODIFY;MODIFY6,,,,,,,,,,,')) } 'action_sequence must be'
+}
+
+It 'setup_actions and stop_add_actions are validated against the sequence, and absent columns mean none' {
+    $hdrS = 'scenario_id,enabled,name,description,queue,applicable_statuses,action_sequence,setup_actions,stop_add_actions,fields,add_fields,modify_fields,modify2_fields,modify3_fields,modify4_fields,modify5_fields,modify_ship_id,delay_seconds,allow_invalid_dates,expected_status'
+    function New-RegistryS { param([string]$Name, [string[]]$Rows)
+        $p = Join-Path $TestTmp $Name; Set-Content -Path $p -Value (@($hdrS) + $Rows) -Encoding UTF8; return $p }
+    $ok = Import-Registry (New-RegistryS 'setup-ok.csv' @('R1,Y,a,d,WM,,,MODIFY,MODIFY,,,LOAD_SEQ_130=002,NON_ALC_FLAG=N,,,,,,,'))
+    Assert-Equal 'MODIFY' ($ok[0].SetupActions -join ';') 'the leading MODIFY is setup'
+    Assert-Equal 'MODIFY' ($ok[0].StopAddActions -join ';') 'and a stop-add'
+    $none = Import-Registry (New-RegistryS 'setup-none.csv' @('R1,Y,a,d,WM,,,,,,,DESTINATION=30500,,,,,,,,'))
+    Assert-Equal 0 $none[0].SetupActions.Count
+    Assert-Equal 0 $none[0].StopAddActions.Count
+    # The pre-2026-09-14 header has neither column: still loads, nothing set.
+    $old = Import-Registry (New-RegistryCsv 'setup-old.csv' @('R1,Y,a,d,LA,,,,,,DESTINATION=30500,,,,'))
+    Assert-Equal 0 $old[0].SetupActions.Count 'no column = no setup'
+    Assert-Equal 0 $old[0].StopAddActions.Count
+    # Refusals: not in the sequence, not leading, nothing left for the test, unknown kind.
+    Assert-Throws { Import-Registry (New-RegistryS 'setup-notin.csv' @('R1,Y,a,d,WM,,,MODIFY3,,,,LOAD_SEQ_130=002,NON_ALC_FLAG=N,,,,,,,')) } 'not in this row''s action sequence'
+    Assert-Throws { Import-Registry (New-RegistryS 'setup-order.csv' @('R1,Y,a,d,WM,,,MODIFY2,,,,LOAD_SEQ_130=002,NON_ALC_FLAG=N,,,,,,,')) } 'LEADING MODIFY kinds'
+    # Every MODIFY may be setup since 2026-09-24 (the load-sequence rows:
+    # stop 2, stop 3, then the push) - such a case has no MODIFY phase.
+    $allSetup = Import-Registry (New-RegistryS 'setup-all.csv' @('R1,Y,a,d,WM,,,MODIFY,,,,LOAD_SEQ_130=002,,,,,,,,'))
+    Assert-Equal 'MODIFY' ($allSetup[0].SetupActions -join ';') 'a row whose every MODIFY is setup loads'
+    $allSetup2 = Import-Registry (New-RegistryS 'setup-all2.csv' @('R1,Y,a,d,WM,,,MODIFY;MODIFY2,,,,LOAD_SEQ_130=002,LOAD_SEQ_130=003,,,,,,,'))
+    Assert-Equal 'MODIFY;MODIFY2' ($allSetup2[0].SetupActions -join ';') 'both MODIFYs setup, in order'
+    Assert-Throws { Import-Registry (New-RegistryS 'setup-kind.csv' @('R1,Y,a,d,WM,,,ADD,,,,LOAD_SEQ_130=002,NON_ALC_FLAG=N,,,,,,,')) } 'setup_actions must be'
+    Assert-Throws { Import-Registry (New-RegistryS 'setup-noadd.csv' @('R1,Y,a,d,WM,,MODIFY;MODIFY2,MODIFY,,,,LOAD_SEQ_130=002,NON_ALC_FLAG=N,,,,,,,')) } 'needs an ADD first'
+    Assert-Throws { Import-Registry (New-RegistryS 'stopadd-bad.csv' @('R1,Y,a,d,WM,,,,MODIFY2,,,LOAD_SEQ_130=002,,,,,,,,')) } 'not in this row''s action sequence'
+}
+
 It 'an ADD-only scenario generates one message and no MODIFY' {
     $csv = New-RegistryCsv 'addonly.csv' @('X4,Y,ADD only,d,LA,TENDERED,ADD,PICKUP_DATE_1={{TODAY+3}};DELIVERY_DATE_1={{TODAY+5}},,,,,,,')
     & $gen -ConfigPath $TestConfig -ScenarioCsv $csv -OutRoot $outRoot10 -StateDir $state10 -RunId 'run-addonly' 6>$null
