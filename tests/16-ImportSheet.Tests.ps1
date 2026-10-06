@@ -164,18 +164,22 @@ if (Test-Path $sheet) {
             # sent after the push to TENDERED / TENDER_ACCEPTED never
             # attached - TODO.md 2026-09-22). Still the sheet's Action: no
             # stop-add (the 2026-09-14 Action ADD dropped the loads to OPEN).
-            # The load-sequence rows (S27 - second destination as its last
-            # message - and S39 - a third stop) send EVERY MODIFY as setup
-            # (-SetupAllOn, owner 2026-09-24 evening): no MODIFY phase, the
-            # push is the test. Other FILL IN HERE rows stay the normal flow.
-            # A normal-flow (Sheet1) row is exempt even when its name says
-            # load sequence (S27 since 2026-09-29): ADD, push, then the MODIFY.
-            $isNormal = ($r.Description -like 'normal flow*')
-            $isLoadSeq = ($r.ScenarioId -like '*LOAD*SEQUENCE*') -and -not $isNormal
+            # The load-sequence rows sent EVERY MODIFY as setup from
+            # 2026-09-24 evening (-SetupAllOn) - S27 until the owner moved it
+            # to Sheet1 on 2026-09-29, S39 until 2026-09-30 evening ("send
+            # add then do operational status change then send all the modify
+            # in modify stage ... together with other modify"). Both are the
+            # NORMAL flow now: S27 by sheet, S39 by name (-NormalFlowOn,
+            # default '*LOAD*SEQUENCE*') - ADD, push, then the MODIFY(s).
+            # Other FILL IN HERE rows stay the normal flow as ever.
+            $isNormal = ($r.Description -like 'normal flow*') -or ($r.ScenarioId -like '*LOAD*SEQUENCE*')
             if ($isNormal) {
                 Assert-Equal '' ($r.SetupActions -join ';') "$($r.ScenarioId): a normal-flow row has no setup message"
-            } elseif ($isLoadSeq) {
-                Assert-Equal (@($r.ActionSequence | Where-Object { $_ -ne 'ADD' }) -join ';') ($r.SetupActions -join ';') "$($r.ScenarioId): every MODIFY is setup"
+                if ($r.ScenarioId -eq 'S39_DD_LOAD_STOP_SEQUENCE') {
+                    Assert-Equal 'ADD;MODIFY;MODIFY2' ($r.ActionSequence -join ';') 'S39: ADD, stop 2, stop 3 - both MODIFYs in the MODIFY phase'
+                    Assert-Match (Get-RowValue $r.Row0 'modify_fields') '(^|;)LOAD_SEQ_130=002(;|$)' 'S39: the MODIFY is stop 2'
+                    Assert-Match (Get-RowValue $r.Row0 'modify2_fields') '(^|;)LOAD_SEQ_130=003(;|$)' 'S39: MODIFY2 is stop 3'
+                }
             } elseif ($isDd) {
                 Assert-Equal 'MODIFY' ($r.SetupActions -join ';') "$($r.ScenarioId): the stop-2 MODIFY is setup (-SetupWithAdd)"
                 Assert-Match (Get-RowValue $r.Row0 'modify_fields') '(^|;)LOAD_SEQ_130=002(;|$)' "$($r.ScenarioId): the first MODIFY carries stop 2"
@@ -361,25 +365,30 @@ It 'a two-stop row is plain MODIFYs by default; -StopAddAction ADD / -SetupWithA
     Assert-Equal '' ($r2.SetupActions -join ';') 'no setup when the stop-add is the test'
     Assert-Equal 'MODIFY' ($r2.StopAddActions -join ';') 'but still an ADD on the wire'
 
-    # -SetupAllOn (owner, 2026-09-24 evening): a row whose test_name matches
-    # sends EVERY MODIFY as setup - ADD, stop 2, stop 3, then the push - so
-    # the same one-stop row named as a load-sequence test is all setup, and
-    # the three-message two-stop row too. Off with @() or without
-    # -SetupWithAdd.
+    # A load-sequence row by NAME (owner, 2026-09-30 evening: -NormalFlowOn,
+    # default '*LOAD*SEQUENCE*') is the normal flow whatever the switches
+    # say - ADD, push, then every MODIFY in the MODIFY phase, no setup, the
+    # sheet's Action. The 2026-09-24 all-setup shape is one switch away:
+    # -NormalFlowOn @() -SetupAllOn '*LOAD*SEQUENCE*' (with -SetupWithAdd).
     $wb4 = Join-Path $TestTmp 'probe-loadseq.xlsx'
     New-TestWorkbook -Path $wb4 -AddText (New-SheetPayload 'ADD   ' $addRec) -TestName 'DD Load Stop Sequence' `
         -ModTexts @((New-SheetPayload 'MODIFY' $stop2), (New-SheetPayload 'MODIFY' $stop1b), (New-SheetPayload 'MODIFY' $stop2b))
     $out4 = Join-Path $TestTmp 'probe-loadseq.csv'
-    & $tool -SheetPath $wb4 -OutPath $out4 -SetupWithAdd -OriginTestDestinations @{} 6>$null
+    $log4 = (& $tool -SheetPath $wb4 -OutPath $out4 -SetupWithAdd -OriginTestDestinations @{} 6>&1 | Out-String)
     $r4 = @(Import-HarnessScenarios -Path $out4 -FieldMap $fm)[0]
-    Assert-Equal 'MODIFY;MODIFY2;MODIFY3' ($r4.SetupActions -join ';') 'a load-sequence row: every MODIFY is setup'
+    Assert-Equal 'ADD;MODIFY;MODIFY2;MODIFY3' ($r4.ActionSequence -join ';') 'a load-sequence row by name: ADD then three MODIFYs'
+    Assert-Equal '' ($r4.SetupActions -join ';') 'no setup message - the normal flow by name, even with -SetupWithAdd'
     Assert-Equal '' ($r4.StopAddActions -join ';') 'still the sheet''s Action'
-    & $tool -SheetPath $wb4 -OutPath $out4 -Force -SetupWithAdd -SetupAllOn @() -OriginTestDestinations @{} 6>$null
+    Assert-Match $log4 'normal-flow row by name \(-NormalFlowOn\)' 'the report says why the switch did not apply'
+    & $tool -SheetPath $wb4 -OutPath $out4 -Force -SetupWithAdd -NormalFlowOn @() -SetupAllOn '*LOAD*SEQUENCE*' -OriginTestDestinations @{} 6>$null
     $r4 = @(Import-HarnessScenarios -Path $out4 -FieldMap $fm)[0]
-    Assert-Equal 'MODIFY' ($r4.SetupActions -join ';') '-SetupAllOn @(): back to the leading stop-add only'
+    Assert-Equal 'MODIFY;MODIFY2;MODIFY3' ($r4.SetupActions -join ';') '-NormalFlowOn @() -SetupAllOn ''*LOAD*SEQUENCE*'': the 2026-09-24 all-setup shape'
+    & $tool -SheetPath $wb4 -OutPath $out4 -Force -SetupWithAdd -NormalFlowOn @() -OriginTestDestinations @{} 6>$null
+    $r4 = @(Import-HarnessScenarios -Path $out4 -FieldMap $fm)[0]
+    Assert-Equal 'MODIFY' ($r4.SetupActions -join ';') '-NormalFlowOn @() alone: an ordinary two-stop row, the leading stop-add is setup'
     & $tool -SheetPath $wb4 -OutPath $out4 -Force -OriginTestDestinations @{} 6>$null
     $r4 = @(Import-HarnessScenarios -Path $out4 -FieldMap $fm)[0]
-    Assert-Equal '' ($r4.SetupActions -join ';') 'no -SetupWithAdd: -SetupAllOn does nothing'
+    Assert-Equal '' ($r4.SetupActions -join ';') 'no -SetupWithAdd: no setup either way'
 
     # A NORMAL-FLOW sheet (owner, 2026-09-29: Sheet1 - "first send add then
     # change operational status and then send modify"): the same
@@ -400,7 +409,10 @@ It 'a two-stop row is plain MODIFYs by default; -StopAddAction ADD / -SetupWithA
     Assert-Match (Get-RowValue $r5.Row0 'modify_fields') '(^|;)LOAD_SEQ_130=002(;|$)' 'the first MODIFY still carries stop 2'
     & $tool -SheetPath $wb5 -SheetName Sheet1 -OutPath $out5 -Force -SetupWithAdd -NormalFlowSheets @() -OriginTestDestinations @{} 6>$null
     $r5 = @(Import-HarnessScenarios -Path $out5 -FieldMap $fm)[0]
-    Assert-Equal 'MODIFY;MODIFY2;MODIFY3' ($r5.SetupActions -join ';') '-NormalFlowSheets @(): Sheet1 is an ordinary sheet and the load-sequence rule applies'
+    Assert-Equal '' ($r5.SetupActions -join ';') '-NormalFlowSheets @(): Sheet1 is an ordinary sheet, but a load-sequence NAME is still the normal flow (-NormalFlowOn, 2026-09-30 evening)'
+    & $tool -SheetPath $wb5 -SheetName Sheet1 -OutPath $out5 -Force -SetupWithAdd -NormalFlowSheets @() -NormalFlowOn @() -SetupAllOn '*LOAD*SEQUENCE*' -OriginTestDestinations @{} 6>$null
+    $r5 = @(Import-HarnessScenarios -Path $out5 -FieldMap $fm)[0]
+    Assert-Equal 'MODIFY;MODIFY2;MODIFY3' ($r5.SetupActions -join ';') '-NormalFlowSheets @() -NormalFlowOn @() -SetupAllOn: an ordinary sheet and the 2026-09-24 all-setup rule'
 
     # THE REPLACE RULE (owner, 2026-09-29: "dont create a new load sequence,
     # replace the 40 with the 27"): a Sheet1 row named like a row on an
@@ -435,7 +447,7 @@ It 'a two-stop row is plain MODIFYs by default; -StopAddAction ADD / -SetupWithA
     & $tool -SheetPath $wb6 -OutPath $out6 -Force -StartNumber 27 -SetupWithAdd -OriginTestDestinations @{} 6>$null
     $r6 = @(Import-HarnessScenarios -Path $out6 -FieldMap $fm)
     Assert-Equal 'S27_LOAD_SEQUENCE;S28_SECOND_STOP_PLAIN' (@($r6 | ForEach-Object { $_.ScenarioId }) -join ';') 'a new name is a new row, numbered on'
-    Assert-Equal 'MODIFY;MODIFY2' ($r6[0].SetupActions -join ';') 'the FILL IN HERE load-sequence row keeps the all-setup shape when nothing replaces it'
+    Assert-Equal '' ($r6[0].SetupActions -join ';') 'a FILL IN HERE load-sequence row is the normal flow by name (-NormalFlowOn) when nothing replaces it (all-setup until 2026-09-30 evening)'
     # The same name twice on ordinary sheets is still refused.
     New-TestWorkbook -Path $wb6 -SheetName 'FILL IN HERE' -TestName 'Load Sequence' -AddText (New-SheetPayload 'ADD   ' $addRec) -ModText (New-SheetPayload 'MODIFY' $stop2) `
         -SecondSheet @{ Name = 'DESTINATIONS'; TestName = 'Load Sequence'; AddText = (New-SheetPayload 'ADD   ' $addRec); ModTexts = @((New-SheetPayload 'MODIFY' $stop2), (New-SheetPayload 'MODIFY' $stop1b)) }
@@ -560,4 +572,58 @@ It 'a byte that differs outside every fieldmap field is refused with its offset'
     New-TestWorkbook -Path $wb -AddText (New-SheetPayload 'ADD   ' $addRec) -ModText (New-SheetPayload 'MODIFY' $modRec)
     Assert-Throws { & $tool -SheetPath $wb -OutPath (Join-Path $TestTmp 'probe-bad.csv') 6>$null } 'offset\(s\) 128'
     Assert-True (-not (Test-Path (Join-Path $TestTmp 'probe-bad.csv'))) 'nothing written on a refusal'
+}
+
+# ---------------------------------------------------------------- lane rules (owner, 2026-09-30)
+It 'the PDRY rows are always origin BLDV (code BV) to destination 21200 - the shipped registry and the -LaneRules default' {
+    # Owner, 2026-09-30: "for s22 and s23 test cases related to PDRY we need
+    # to make sure the origin is BLDV and destination is 21200 always because
+    # it needs that particular combination only". Every other PDRY row on
+    # FILL IN HERE already had it from the sheet; the Sheet1 pair (S23) and
+    # its synthetic mirror (S22) sat on the baseline origin FCL. The rule
+    # forces the four fields on every message of a '*PDRY*' row.
+    $all = @(Import-HarnessScenarios -Path (Join-Path $RepoRoot 'scenarios.csv') -FieldMap $fm)
+    $pdry = @($all | Where-Object { $_.ScenarioId -like '*PDRY*' -or $_.Name -like '*PDRY*' })
+    Assert-Equal 7 $pdry.Count 'seven PDRY rows (S17, S19, S21-S25)'
+    foreach ($r in $pdry) {
+        $spec = Get-RowValue $r.Row0 'fields'
+        Assert-Match $spec '(^|;)ORIGIN_1=BLDV;ORIGIN_2=BLDV(;|$)' "$($r.ScenarioId): origin BLDV on the ADD"
+        Assert-Match $spec '(^|;)DESTINATION=21200(;|$)' "$($r.ScenarioId): destination 21200 on the ADD"
+        Assert-Match $spec '(^|;)CODE_217=BV(;|$)' "$($r.ScenarioId): the BLDV origin code"
+        foreach ($n in @('modify_fields', 'modify2_fields', 'modify3_fields', 'modify4_fields', 'modify5_fields')) {
+            $v = Get-RowValue $r.Row0 $n
+            Assert-True ($v -notmatch 'ORIGIN_|DESTINATION=|CODE_217=') "$($r.ScenarioId) ${n}: no MODIFY moves the lane"
+        }
+    }
+    foreach ($id in @('S22_PDRY_SWAP_PDCN_REFER_DRY', 'S23_PDRY_SWAP_PDCN_DRY_REFER')) {
+        Assert-Equal 1 @($pdry | Where-Object { $_.ScenarioId -eq $id }).Count "$id is one of them"
+    }
+    # The tool's default rule and the switch to turn it off, on a synthetic
+    # workbook whose row is named for PDRY and whose records sit on the
+    # baseline lane (FCL -> 30500).
+    $addRec = Set-RecordField -Record $baseline -FieldMap $fm -Name 'SHIP_MODE_1' -Value 'P'
+    $modRec = Set-RecordField -Record $addRec -FieldMap $fm -Name 'NON_ALC_FLAG' -Value 'Y'
+    $wb = Join-Path $TestTmp 'probe-lane.xlsx'
+    New-TestWorkbook -Path $wb -AddText (New-SheetPayload 'ADD   ' $addRec) -ModText (New-SheetPayload 'MODIFY' $modRec) -TestName 'PDRY probe lane'
+    $out = Join-Path $TestTmp 'probe-lane.csv'
+    & $tool -SheetPath $wb -OutPath $out -Force -OriginTestDestinations @{} 6>$null
+    $r = @(Import-HarnessScenarios -Path $out -FieldMap $fm)[0]
+    $spec = Get-RowValue $r.Row0 'fields'
+    Assert-Match $spec '(^|;)ORIGIN_1=BLDV;ORIGIN_2=BLDV(;|$)' 'default -LaneRules: BLDV forced on a PDRY-named row'
+    Assert-Match $spec '(^|;)DESTINATION=21200(;|$)' 'and 21200'
+    Assert-Match $spec '(^|;)CODE_217=BV(;|$)' 'and the BV code'
+    Assert-True ((Get-RowValue $r.Row0 'modify_fields') -notmatch 'ORIGIN_|DESTINATION|CODE_217') 'the MODIFY diff carries no lane fields - the rule sits on every message'
+    Assert-Match (Get-RowValue $r.Row0 'modify_fields') '(^|;)NON_ALC_FLAG=Y(;|$)' 'the row''s own change is intact'
+    & $tool -SheetPath $wb -OutPath $out -Force -OriginTestDestinations @{} -LaneRules @{} 6>$null
+    $r = @(Import-HarnessScenarios -Path $out -FieldMap $fm)[0]
+    Assert-True ((Get-RowValue $r.Row0 'fields') -notmatch 'ORIGIN_|DESTINATION|CODE_217') '-LaneRules @{}: the sheet''s own lane (baseline) stands'
+    # A row not named for PDRY is untouched by the default.
+    New-TestWorkbook -Path $wb -AddText (New-SheetPayload 'ADD   ' $addRec) -ModText (New-SheetPayload 'MODIFY' $modRec) -TestName 'Plain probe'
+    & $tool -SheetPath $wb -OutPath $out -Force -OriginTestDestinations @{} 6>$null
+    $r = @(Import-HarnessScenarios -Path $out -FieldMap $fm)[0]
+    Assert-True ((Get-RowValue $r.Row0 'fields') -notmatch 'ORIGIN_|DESTINATION|CODE_217') 'a non-PDRY row keeps its lane'
+    # The tool's help and the report say so.
+    $t = [System.IO.File]::ReadAllText($tool)
+    Assert-Match $t "\[hashtable\] \`$LaneRules = @\{ '\*PDRY\*' = @\{ ORIGIN_1 = 'BLDV'; ORIGIN_2 = 'BLDV'; CODE_217 = 'BV'; DESTINATION = '21200' \} \}" 'the default rule is the PDRY lane'
+    Assert-Match $t 'lane rule ''\$pat''' 'a NOTE in the report names the rule'
 }

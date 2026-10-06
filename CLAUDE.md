@@ -39,6 +39,54 @@ Hard rules that are easy to trip over:
   **source-launched** at run time under SQL Developer's Java 17 (the AVD has
   no javac, but that JRE carries `jdk.compiler`) - keep it a single file with
   no dependencies beyond `java.sql`, and keep it SELECT-only.
+- **A queue can carry its own database, and the WM queue does** (owner,
+  2026-09-30): `PCS.WM.I2.PAYLOAD` lands in the Azure SQL TMS
+  (`bg18ts2tmdb`, SQL Server authentication), not the Oracle one -
+  `config.loadDatabase.byQueue."PCS.WM.I2.PAYLOAD"`, merged over the
+  section by `Resolve-HarnessConfigForQueue` for that queue (Send-Payloads
+  once per run, Verify-Ids per id's queue, `Probe-LoadDb -Queue`); the
+  same `byQueue` shape exists on `database` and `statusApi`. Engines:
+  `type` oracle (default), sqlserver, mysql - `Get-DbJdbcUrl` /
+  `Get-DbJdbcJar`; **sqlserver runs through .NET SqlClient** (no jar, no
+  JVM: `Invoke-SqlServerQuery` speaks DbQuery's COLS/ROW/END protocol, one
+  open connection is the run's "server"). Password by
+  `<credentialTarget>_PASSWORD` or Credential Manager (`TMS_WM_DB`, stored
+  2026-09-30). Java untouched. A byQueue entry with a blank host (blank
+  baseUrl for statusApi) is a template and is ignored.
+- **The WM queue's status API is JSON, not SOAP** (owner, 2026-10-05: "it
+  needed json api calls instead of soap calls"). `statusApi.byQueue
+  ."PCS.WM.I2.PAYLOAD"` is the non-prod Azure APIM `transportLoadUpdates`
+  endpoint with `protocol: json`, its own secret (`TMS_APIM_KEY`, env var
+  or Credential Manager, sent as `Ocp-Apim-Subscription-Key`, never Basic
+  auth) and one request template per operation under `json.templates`
+  (returnToOpen = OPEN, tender = TENDERED, tenderAccept = the accept step),
+  copied from the owner's brief. The `%2F` in the path is the route - keep
+  it. Placeholders (`{{loadId}}`, `{{planId}}`, `{{carrierId}}`) are whole
+  string values substituted by walking the structure
+  (`New-StatusApiJsonBody`), never by editing JSON text; arrays stay
+  arrays. The transition map, carrier-from-the-load, `SystemPlanID` 9999
+  and the `CUR_OPTLSTAT_ID` poll as the only proof are shared with SOAP;
+  only the body and headers differ (`Invoke-StatusApiRequest -Protocol`).
+  A non-2xx is the failure with its body verbatim; a 4xx is not retried.
+  **APIM answers HTTP 200 to a refusal**: a body whose
+  `applicationResponseStatusCode` is ERROR is a rejection
+  (`Get-StatusApiJsonBodyError`), failed at once with every message
+  verbatim and never retried - a 2xx alone proves nothing, as on TS1.
+  **The tender template sends `AUTOACCEPTCTRL_FALSE`, not the brief's
+  `AUTOACCEPTCTRL_NULL`**: NULL let every NAFL / HJCS load auto-accept
+  (run-20261005-193738). **The WM ADD minimum (140 s since 2026-10-05) also governs the wait
+  before the setup round** (five DD loads whose second stop arrived
+  150-215 s after the ADD were at OPEN before any push), and a load found
+  OFF the walk's ladder (OPEN when a tender is wanted) fails by name with
+  nothing sent - never tendered "to see".
+  The shipped section (ASB, LA) stays SOAP and nothing about it moved.
+  Change a template in config, never in code; `tools/tms_load.py` is the
+  owner's standalone Python CLI for the same four calls. **All three
+  transitions are verified live on this path (2026-10-05 evening: OPEN,
+  TENDERED, TENDER_ACCEPTED, each confirmed by the WM database poll)**; the
+  key is stored as Credential Manager `TMS_APIM_KEY`. Send-Payloads
+  resolves the status API secret BEFORE the first ADD and stops with
+  nothing sent when it cannot - never a prompt mid-run.
 - **Two databases, never confuse them.** `config.database` is PCS (ORAT,
   `PCS_RO`, the `COMM_*` message log). `config.loadDatabase` is the TMS load
   database (SID `ABIQATM`, `SUPPORT`) where `LD_LEG_ID`, `CUR_OPTLSTAT_ID`
@@ -70,7 +118,8 @@ Hard rules that are easy to trip over:
   **A third since 2026-09-29: `Sheet1`, the NORMAL-FLOW sheet**
   (`-NormalFlowSheets`, group `normal flow`): its rows are always ADD,
   status push, then MODIFY(s) - never a setup message, whatever
-  `-SetupWithAdd` / `-SetupAllOn` say - and **a Sheet1 row named like a
+  `-SetupWithAdd` / `-SetupAllOn` say (a row named `*LOAD*SEQUENCE*` is the
+  same by name on any sheet, `-NormalFlowOn`, 2026-09-30) - and **a Sheet1 row named like a
   row on an earlier sheet REPLACES it** (same id, same position; owner:
   "dont create a new load sequence, replace the 40 with the 27"). That is
   how `S27_LOAD_SEQUENCE` became the owner's new pair (ADD, then ONE
@@ -110,17 +159,24 @@ Hard rules that are easy to trip over:
   did both dropped every DD load to OPEN on `run-20260915-032955` and
   failed 36 cases. What a TENDERED DD case now tests is "modify a two-stop
   tendered load", not "add a stop to a tendered load". **The DD
-  load-sequence row (`S39_DD_LOAD_STOP_SEQUENCE`) sends EVERY MODIFY as
-  setup** (owner, 2026-09-24 evening: "send all add, then modify, wait
-  again, then the 2nd modify, then the push"; `S27_LOAD_SEQUENCE` did too
-  until 2026-09-29, when the owner replaced it from `Sheet1` with the
-  normal flow): the import
-  tool's `-SetupAllOn` (default `*LOAD*SEQUENCE*`) names them, the loader
-  allows `setup_actions` to cover every MODIFY (such a case has no MODIFY
-  phase - the push and the facts after it are its result), and the sender
-  sends the setups in rounds by kind with `timing.setupGapSeconds` between
-  (ADDs, 60 s, all setup MODIFY, 60 s, all setup MODIFY2, then
-  `timing.setupSettleSeconds`, pushes). **Four minutes after the setup
+  load-sequence row (`S39_DD_LOAD_STOP_SEQUENCE`) is the NORMAL flow since
+  2026-09-30 evening** (owner: "send add then do operational status change
+  then send all the modify in modify stage after operational change phase
+  together with other modify"): ADD, push, then its MODIFY (stop 2) and
+  MODIFY2 (stop 3) in the MODIFY rounds with everyone else. The import
+  tool's `-NormalFlowOn` (default `*LOAD*SEQUENCE*`) makes a row the
+  normal flow BY NAME on any sheet, and `-SetupAllOn` is empty by default.
+  From 2026-09-24 evening to then it sent EVERY MODIFY as setup ("send all
+  add, then modify, wait again, then the 2nd modify, then the push" -
+  `-SetupAllOn '*LOAD*SEQUENCE*'`; `S27_LOAD_SEQUENCE` likewise until
+  2026-09-29, when the owner replaced it from `Sheet1`); the loader still
+  allows `setup_actions` to cover every MODIFY, the sender still sends
+  setups in rounds by kind with `timing.setupGapSeconds` between (ADDs,
+  60 s, all setup MODIFY, 60 s, all setup MODIFY2, then
+  `timing.setupSettleSeconds`, pushes), and an all-setup case still gets
+  its **status after MODIFY** at the end of the MODIFY phase (2026-09-30,
+  `Get-AllSetupClosers` - before that S39's after-MODIFY columns were never
+  filled) - none of which the shipped registry uses now. **Four minutes after the setup
   round before the push, 150 s after each MODIFY round** (owner,
   2026-09-24: "wait 4 mins after you send modify, in a single test and in
   regression testing"; 2026-09-30: "reduce time from 240 secs to 150 secs
@@ -135,7 +191,34 @@ Hard rules that are easy to trip over:
   uses `timing.singleTestSettleSeconds` (60) for the settle after the
   ADDs, the MODIFY round gap and the after-last-MODIFY settle
   (`Get-SingleTestSettleSeconds` in Send-Payloads); any run with more
-  cases keeps the regression waits. **Never after a setup round**: the
+  cases keeps the regression waits. **Except on `PCS.WM.I2.PAYLOAD`: at
+  least 140 s after the ADDs and at least 140 s after a MODIFY (between
+  rounds and before the status read; 240 until 2026-10-05: "140 secs after
+  each after modify phases"), single test and matrix alike; and since
+  2026-10-05 evening the WM queue has its OWN after-last-MODIFY wait,
+  	iming.afterLastModifySettleByQueue 150, replacing the shipped 260 -
+  owner: "after modify i need to only wait 150 secs ... for
+  pcs.wm.i2.payload queue only"**
+  (owner, 2026-09-30: "when in PCS.WM.I2.PAYLOAD after ADD we need to have
+  160 secs wait even in single test, this is the minimum", then "increase
+  wait time ... to 180 secs, and after modify keep at least 240 secs only
+  for this queue"; 2026-10-05: "for this queue after add u will need to
+  keep it to 300 secs", then "actually make it 400 secs", then - after the owner raised the
+  Azure ingestion's capacity - "you can now decrease it to 200 secs", then "actually make it 140 secs" -
+  under the 150 s regression floor, so a matrix run keeps 150 and the 140
+  bites in a single test) - `timing.addSettleMinimumByQueue` /
+  `timing.modifySettleMinimumByQueue` (queue name -> seconds,
+  `Get-AddSettleFloor` / `Get-ModifySettleFloor`), applied last so they
+  only ever raise the wait; ASB and LA are not listed and keep the ordinary
+  waits. **And in a REGRESSION run no
+  stage wait is under 150 s** (owner, 2026-09-30: "even in the normal
+  scenario in regression testing keep all timings which are less than 150
+  secs as 150 secs"): `timing.regressionMinimumSeconds` (150,
+  `Get-RegressionFloorSeconds`) raises the ADD settle 120 -> 150 and the
+  setup gap 60 -> 150 when the run holds more than one case; the setup
+  settle (240), round gap (150) and after-last settle (260) already
+  qualify; the 5 s push gap is not a stage wait and is untouched; a single
+  test keeps its 60 s. **Never after a setup round**: the
   first cut shortened that wait too and five DD single tests on
   2026-09-30 pushed a minute after the second-stop message and found ONE
   leg (at TENDERED the stop then never attaches) - `setupSettleSeconds`
@@ -152,7 +235,15 @@ Hard rules that are easy to trip over:
   `status-results.csv` / `status-after-modify.csv`, the regression CSV
   (`CarrierAfterAdd` .. `LegsAfterModify`) and the Results sheet through
   `Read-LoadFacts` and the `loadFactsSql` / `legsSql` config queries. A
-  facts read that fails lands in Notes and never fails a case. **The record
+  facts read that fails lands in Notes and never fails a case. **Since
+  2026-09-30 the "Changes" cells** (`ChangesAfterAdd` /
+  `ChangesAfterModify`, `Changes` on the two status CSVs, "Changes after
+  ADD / MODIFY" on the Results sheet) show what the case changes as TMS
+  holds it - ONLY the groups the case's own payloads change
+  (`config.loadDatabase.changeFacts`: alc, origin, dest, pickup, delivery,
+  commodity + service, weight), per leg when there are several, read by
+  `legDetailsSql` (owner: "dont add all fields for all test cases - do the
+  ones that change only"). Add a group in config, never in code. **The record
   DOES name the service** (2026-09-24 correction): bytes 216-220 are the
   equipment type (`1BVDP`, `1FCDT` - they land verbatim in
   `LD_LEG_T.EQMT_TYP`) and 221-230 the service code (`P-DRY`, `P-REEFER`,
@@ -173,7 +264,11 @@ Hard rules that are easy to trip over:
   anything the workers need free of `$script:` state from the caller.
   **Shipped at 1** with `statusApi.pushGapSeconds` (5) between cases since
   2026-09-14 evening: the owner found 6 at a time caused errors in TMS.
-  Don't raise it again without the owner asking.
+  Don't raise it again without the owner asking. **Since 2026-10-05 the
+  WM queue's byQueue entry carries its own pushGapSeconds (2)** - the
+  shipped 5 s pause was 65% of a 17-minute status phase - and **the pause
+  is taken only after a case that actually called the API**: PLANNED and
+  refused cases leave nothing to space out.
 - **A run is the MATRIX of scenarios x settable statuses.** One scenario at
   one status is one test case (`S03_ORIGIN_CHANGE@TENDERED`) with its own
   shipment id. `applicable_statuses` blank means all four.
@@ -209,6 +304,17 @@ uses, so everything it does is still doable from the command line. If
 something needs adding, put it in the core and call it from both - a test
 fails the build if the form starts calling `Set-RecordField`,
 `Send-MqPayload` and friends directly.
+
+**Manual step at the gate (owner, 2026-09-30):** when a case in the run
+matches `config.manualSteps.afterStatusPush` (the PDRY rows: set the
+carrier to SCDS and the service id to P-DRY in TMS once the status is in),
+`Send-Payloads` prints a framed yellow-on-red banner at the end of the ADD
+phase with every matching case's ship id and load id, and the UI shows a
+red notice above the gate plus a red gate checkbox. Lib:
+`Get-ManualSteps` / `Format-ManualStepBanner`. The PDRY rows themselves are
+pinned to origin BLDV (code BV) -> destination 21200 on every message by
+the import tool's `-LaneRules` (default `*PDRY*`); regenerate the registry
+after changing the rule. See SCENARIOS.md.
 
 The window's whole purpose is the gate at the bottom: ADDs go out, you read
 the interim report to check shipment ids against test names, you tick "I have

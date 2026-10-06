@@ -1,5 +1,583 @@
 # TODO
 
+## 2026-10-05 - the WM queue's status API is JSON (Azure APIM): wired as a second transport under statusApi.byQueue
+
+Owner: "for PCS.WM.I2.PAYLOAD we were unable to change operational status
+as it needed json api calls instead of soap calls which was used in
+PCS.WM.I2.PAYLOAD_ASB, so only for this queue i wanted to change those api
+calls". `run-20261005-183137` (12 WM cases) showed the fail-fast from
+2026-09-30 doing its job: 3 PLANNED passed, the 9 that need a call were
+`NOT PUSHED` ("no status API of its own"). The owner's brief (prompt.md)
+gives the endpoint, the header and the four request bodies.
+
+- `config.json statusApi.byQueue."PCS.WM.I2.PAYLOAD"`: baseUrl (the APIM
+  `transportLoadUpdates` route, `%2F` kept), environment APIM-NONPROD,
+  credentialTarget `TMS_APIM_KEY`, `protocol: json`,
+  `json.subscriptionKeyHeader`, `json.templates` (returnToOpen, tender,
+  tenderAccept, setLoadToPlanned - the brief's bodies byte for byte, with
+  `{{loadId}}` / `{{planId}}` / `{{carrierId}}` placeholders).
+- `lib/StatusApi.Common.ps1`: `Get-StatusApiSettings` carries `Protocol`,
+  `JsonTemplates`, `SubscriptionKeyHeader` (json without templates is
+  refused up front); `New-StatusApiJsonBody` + `Copy-StatusApiJsonNode` /
+  `Find-StatusApiJsonPlaceholders` (structural substitution, unfilled
+  placeholder = failed result, no call); `Invoke-StatusApiRequest
+  -Protocol / -KeyHeader` (json: key header + application/json; soap:
+  unchanged; posts `[uri]$Url` so `%2F` survives; the fake transport gets
+  the protocol as a 4th argument); `Invoke-StatusApiOperation` branches on
+  the settings' protocol for the body and for failure semantics
+  (`Get-StatusApiJsonErrorText`: non-2xx = failure, body verbatim, 4xx not
+  retried). Token resolution is per target: `Get-StatusApiCredentialTarget`,
+  `Get-StatusApiEnvToken` (TMS_STATUS_API keeps TMS_STATUS_API_TOKEN; any
+  other target reads `<target>_TOKEN` then the bare `<target>`, so the
+  WM key is `TMS_APIM_KEY` - the same variable `tools/tms_load.py` reads),
+  prompt cache per target (`$script:StatusApiTokens`).
+- `Send-Payloads`: the parallel status worker now takes the run's queue
+  and resolves the config (it never did - with parallelPushes 1 the
+  sequential path hid it); the header line names the protocol. The
+  "STATUS PUSHES WILL NOT WORK" detection is untouched and now stays quiet
+  for WM because `statusApi` moves for that queue.
+- `Set-ShipmentStatus.ps1 -Queue`: resolves like a run; `-WhatIfEnvelope`
+  prints the JSON bodies for a json queue.
+- `tools/tms_load.py`: the owner's standalone Python CLI from the brief
+  (positional action, `--dry-run`, raw response verbatim, non-2xx = exit
+  1). No Python on this machine, so it is UNRUN - first run it with
+  `--dry-run`.
+- tests/13 (+8: resolved settings, the three bodies byte-equal to the
+  brief, hostile id escaped, arrays stay arrays, header/protocol choice,
+  4xx/5xx/timeout semantics, the carrier rule on the JSON path, a full
+  TENDER_ACCEPTED and OPEN walk against a fake APIM + fake WM DB, per-target
+  secrets, the worker wiring, config refusal), tests/01 (the resolver now
+  moves statusApi for WM; the template test uses a queue of its own).
+  CLAUDE.md, CONTEXT.md, RUNBOOK c3.
+
+**First WM run on the new transport (run-20261005, 12 cases) died at the
+first OPEN push**, 180 s and 12 ADDs in: "The variable
+'$script:StatusApiTokens' cannot be retrieved because it has not been
+set" - the new per-target prompt cache was read with `$null -eq` under the
+runner's StrictMode, and it was reached at all because no APIM key is
+stored (the TS1 token had always been found in Credential Manager before
+the prompt line, which is why the old single cache never tripped). Fixed
+two ways: the cache is created / probed with `Test-Path
+variable:script:StatusApiTokens`, and **Send-Payloads now resolves the
+status API secret right after the settings, before the first message** -
+like the database password - and STOPS with nothing sent and the `cmdkey`
+command when a case needs a call and the secret is not resolvable (in the
+UI's runspace there is no console to prompt on anyway). The UI's startup
+log says per byQueue status API whether its own secret resolves. tests/13
+pins all three.
+
+**PROVEN LIVE, 2026-10-05 evening** (key stored in Credential Manager as
+`TMS_APIM_KEY`; three loads from `run-20261005-191143`, each pushed with
+`Set-ShipmentStatus.ps1 -Queue PCS.WM.I2.PAYLOAD` and verified by the
+`CUR_OPTLSTAT_ID` poll in the WM database):
+
+| case | ship | load | calls | result |
+|---|---|---|---|---|
+| S01_NON_ALC@OPEN | 95004776 | 23734537 | LoadReturnToOpen, HTTP 200 in 4.7 s | OPEN (300) in 5.7 s |
+| S01_NON_ALC@TENDERED | 95004779 | 23734533 | Tender, HTTP 200 in 2.3 s | TENDERED (310) in 3.3 s |
+| S01_NON_ALC@TENDER_ACCEPTED | 95004782 | 23734532 | Tender then TenderAccept, both HTTP 200 | TENDER_ACCEPTED (320) in 5.7 s |
+
+So: APIM accepts `planId` 9999; `carrierId` is the `CARR_CD` value (WENL,
+read from the load).
+
+## 2026-10-05 (late) - first WM matrix on the JSON path: 121/134; auto-accept on NAFL / HJCS, five DD loads at OPEN before any push; APIM says 200 to a refusal
+
+`run-20261005-193738` (134 cases, the first full matrix through
+Send-Payloads on the APIM path): PLANNED 29/29, OPEN 29/29, TENDERED 30/38,
+TENDER_ACCEPTED 33/38. Owner: "its auto tendering which should not happen
+and some are going to open check those". Traced against
+`status-results.csv`, the regression CSV and the harness log:
+
+- **8 TENDERED cases landed at TENDER_ACCEPTED - every NAFL (T-REEFER, 7)
+  and HJCS (DCAB-DRY, 1) load; all 21 WENL and 9 SSM_DONOTUSE loads held
+  TENDERED.** Cause: the brief's tender template sends
+  `autoAcceptControlCode` `AUTOACCEPTCTRL_NULL`, which leaves the carrier's
+  auto-accept in force; the SOAP side has sent `AUTOACCEPTCTRL_FALSE` since
+  2026-09-07 for exactly this. **Fixed in config** (the WM template now
+  sends FALSE); verified that APIM accepts the value (WENL 95004797 ->
+  TENDERED in 3.3 s). NOT yet verified that it HOLDS a NAFL load: both
+  leftover NAFL loads at PLANNED (S34 95004821, S15 95004811 - each had a
+  commodity-swap MODIFY) are refused by TMS as "not a built load" (below),
+  so the next matrix's own NAFL cases at TENDERED are the proof.
+- **5 TENDER_ACCEPTED cases "reached OPEN": they were at OPEN BEFORE any
+  push** (`StatusAfterAdd` = OPEN; S28, S29, S32, S34, S37 @TENDER_ACCEPTED,
+  loads 23734678 / 677 / 674 / 681 / 680). TMS moved them between the ADD
+  and the status phase - the only thing in between is the setup message
+  (second stop). All five are in the LAST ADD block, whose second stops
+  went out 150-215 s after their ADDs (the setup gap is 150 s in a
+  regression run and the WM 180 s ADD minimum applied only before the
+  status push); every block that had had 4-5 minutes held PLANNED. Not
+  every load in that block dropped (6 of 12 held), so it is a race on the
+  TMS side, but the timing fits. **Two fixes:** the WM
+  `timing.addSettleMinimumByQueue` floor now applies to the wait before
+  the setup round too (applied last, only raising: 150 -> 180 on WM), and
+  `Set-ShipmentStatus` now fails BY NAME, with nothing sent, a load found
+  OFF the walk's ladder before any call ("already at OPEN before any call
+  - not on the PLANNED -> TENDERED -> TENDER_ACCEPTED ladder ... Nothing
+  sent") instead of tendering it and reporting "reached OPEN instead of
+  TENDERED" (verified live on 95004920). Re-planning an OPEN load (the
+  brief's `setLoadToPlanned` body is in config) is the owner's call, not
+  something a push does on its own.
+- **APIM answers HTTP 200 to a refusal.** Probing the NAFL fix: HTTP 200,
+  body `applicationResponseMessageHeaderLevel.applicationResponseStatusCode`
+  = "ERROR", reason under `applicationResponseErrorOrWarning[].
+  errorOrWarningCodeDescription[].value` ("Invalid status transition:
+  Cannot tender or update tender for load 23734580: The load is either
+  suspended or not a built load"). The first cut took any 2xx as "sent"
+  and then polled 120 s. Now `Get-StatusApiJsonBodyError` reads the body
+  like a SOAP fault inside a 200: ERROR = a rejection, failed at once,
+  every message verbatim in the Error column (`rejected (HTTP 200,
+  applicationResponseStatusCode ERROR): ...`), marked like a userException
+  so it is never retried, no poll. tests/13 carries the real body.
+- A TMS observation, recorded not judged: after a NAFL commodity-swap
+  MODIFY (S15 PDCN refer->dry, S34 DD comm change refer->dry) the load
+  still reads PLANNED (305) but TMS calls it "not a built load" and
+  refuses to tender it.
+- Tests: tests/13 (+4: off-ladder by name incl. the blank-read case, the
+  setup-gap floor, the real rejection body end to end, the FALSE tender
+  body), config notes, CLAUDE.md, CONTEXT.md. Suite: 9 environmental
+  failures only.
+
+**Owner, after the report (2026-10-05): "for this queue after add u will
+need to keep it to 300 secs", then "actually make it 400 secs"** -
+`timing.addSettleMinimumByQueue`.`PCS.WM.I2.PAYLOAD` 180 -> 300 -> 400 -> 200 -> **140** (owner, after the
+latency measurement below: "the azure was the problem i increased
+processing time you can now decrease it to 200 secs" - the WM ingestion's
+capacity was raised on the Azure side, then "actually make it 140 secs".
+140 is under the 150 s regression floor, so a MATRIX run's WM waits after
+the ADDs stay at 150 s (setup gap and ADD settle alike) and the 140 only
+shows in a SINGLE test, 60 -> 140; the next matrix's CRTD_DTT minus put
+times say whether 150 s now covers the last ADD of 134). It governs both the settle before the
+status push and (since today) the wait before the setup round, single
+test and matrix alike; ASB / LA unlisted, unchanged. tests/13 pins 140.
+
+**Owner, 2026-10-05: "when adds are sent its going very slowly, i can see
+the adds coming later, but this was not the issue in prev queue".**
+Measured, not assumed. The harness sends at the same rate on both queues
+(134 ADD puts in ~163 s, 1.2 s apart, every run since 2026-09-22 - the
+harness log). What differs is how fast the TMS behind each queue turns a
+message into a load, measured as `SHPM_T.CRTD_DTT` minus the MQ put time
+for every ADD of a 134-case run (`LD_LEG_T.CRTD_DTT` is the same to the
+second; the WM TMS stamps UTC, the Oracle TMS local time, UTC-5):
+
+| run | TMS | first ADD -> load | median | last ADD -> load |
+|---|---|---|---|---|
+| run-20260930-145126 (ASB) | Oracle, TS1 | 26 s | 70 s | 117-125 s |
+| run-20261005-193738 (WM) | Azure SQL via APIM | 41 s | 220 s | 259-307 s |
+
+Both TMSs fall behind a 1.2 s/ADD feed and the backlog grows through the
+run; the WM side drains it at roughly 3.5 s per ADD against 2.1 s on the
+Oracle side, so the last of 134 ADDs becomes a load ~5 minutes after its
+put instead of ~2. Nothing in the harness changes this - sending slower
+would only move the same wait earlier - and the 400 s after-ADD minimum
+on WM (above) covers the worst case seen (307 s) for a 134-case run; a
+bigger matrix would need proportionally more. The one-off measurement
+script is not kept (it needs no code: the two CRTD_DTT columns and the
+harness log's put lines are all it reads).
+
+**Owner, 2026-10-05: "the changing the operational status is taking a LOT
+of time, why and can we reduce it"** - measured on run-20261005-193738
+(134 cases, 1026 s): the shipped 5 s pause between cases 670 s (65%), 136
+APIM round trips at 2.3 s 309 s (30%), status polls 18 s, per-case reads
+~40 s. Owner: "do 1 and 2 and 140 secs after each after modify phases":
+(1) the pause is taken only after a case that actually CALLED the API -
+the 29 PLANNED cases (no call) and any case refused before a call leave
+nothing to space out (\ in the sequential path; ~2.5 min
+saved); (2) the WM byQueue entry carries pushGapSeconds 2 (ASB keeps the
+shipped 5 from 2026-09-14) - expected status phase ~8 min instead of 17;
+the Error column of the next run is the check for TMS refusing fast
+pushes; (3) 	iming.modifySettleMinimumByQueue.PCS.WM.I2.PAYLOAD 240 ->
+140 - under the 150 s regression floor and the 260 s after-last settle, so
+a MATRIX's WM MODIFY waits stay 150 / 260 and the 140 shows in a SINGLE
+test (60 -> 140), same as the ADD floor. Parallel pushes (option 3) not
+touched - the owner's call after a clean run. tests/13 pins all three.
+
+**Owner, 2026-10-05 evening: "after modify i need to only wait 150 secs
+and even if some operational status fail to change i want the report for
+the ones which passed all phases" - "this is for pcs.wm.i2.payload queue
+only".** (a) New 	iming.afterLastModifySettleByQueue (queue -> seconds,
+an exact value, not a floor): WM 150 replaces the shipped 260 for a WM
+run; applied before the single-test rule and the floors, so a WM matrix
+waits 150 between MODIFY rounds (modifyRoundGapSeconds, unchanged) and
+150 after the last one, a WM single test 140 (its floor); ASB / LA keep
+260. tests/13 pins it. (b) The report: already the case - run-20261006-000229
+had ONE status push refused (S07@OPEN: "Cannot return load '23735116' to
+Open: operational status is not Planned or Tender Rejected" - the new
+body-level rejection read, reported at once), that case's MODIFY was
+SKIPPED, the other 133 ran every phase and the report shows 133 passed /
+1 failed. Nothing changed for it; if the owner saw a run where a status
+failure cost the others their report, that run id is the next question.
+**run-20261006-011414 (the first matrix after the auto-accept / OPEN
+fixes): 134 / 134 status pushes OK - NAFL and HJCS held TENDERED with
+AUTOACCEPTCTRL_FALSE and no DD load was at OPEN before its push.**
+
+## 2026-10-06 - WM vs ASB: the PDRY / RDRY MODIFYs move the status on WM where ASB held it (TMS-side, recorded not judged)
+
+Owner, on `run-20261006-020052` (the 18 PDRY / RDRY cases at TENDERED and
+TENDER_ACCEPTED): "in prdry and dry test cases some difference in
+operational status like pull date and pick delivery having operational
+status change and some test cases going to open ... this is different
+from what i saw in ASB queue which is right". Traced in
+`status-after-modify.csv` across the ASB run `run-20260930-145126` and the
+WM runs `run-20261006-011414` (134-case matrix) and `run-20261006-020052`
+(18 cases) - same payloads (one registry, one generator), same statuses
+verified at push, same carrier at push (`SSM_DONOTUSE / T-SSM`, the
+manual SCDS / P-DRY step not applied in either), the only difference the
+route:
+
+| case (both at TENDERED and TENDER_ACCEPTED) | ASB after MODIFY | WM after MODIFY |
+|---|---|---|
+| S17 / S18 pick & delivery change | HELD (TENDERED / TENDER_ACCEPTED) | PLANNED |
+| S19 pull date | HELD | PLANNED |
+| S20 pull date (RDRY) | HELD | PLANNED (TA), OPEN (TENDERED) |
+| S25 delete dry legs (weight) | HELD | PLANNED |
+| S22 swap PDCN refer->dry | PLANNED (SCDS P-DRY) | PLANNED (SCDS P-DRY) - same |
+| S21 / S23 / S24 commodity changes | PLANNED (carrier blank) | OPEN (carrier blank) |
+
+So on the WM route's TMS a date or weight MODIFY on a tendered load
+re-plans it (back to PLANNED) where the ASB route's TMS kept the tender,
+and a commodity MODIFY drops it to OPEN where ASB re-planned to PLANNED.
+Identical on both WM runs, so it is the WM TMS / Logic App's handling of a
+MODIFY on a tendered load, not timing and not the harness. Nothing to
+change here: the harness reads and records (this table is what the
+Results sheet's "Status After MODIFY" column shows); the difference is the
+finding for the TMS / integration team. Note the 2026-09-03 TS1 history:
+a destination change took a TENDER_ACCEPTED load back to TENDERED there -
+a re-tender on change is normal TMS behaviour; the WM route goes further.
+
+Next: the next WM matrix run - expect the NAFL / HJCS TENDERED cases to
+hold, the last ADD block's DD loads to stay PLANNED, and any TMS refusal to
+show its reason in the Error column instead of a 120 s timeout.
+
+## 2026-09-30 (evening) - first WM run on the Azure TMS: loads found, pushes fail - the status API is the missing half
+
+`run-20260930-170417` (owner, S04 on the WM queue at four statuses, 17:04
+UTC): the loadDatabase.byQueue wiring worked end to end - "loadDatabase:
+PCS.WM.I2.PAYLOAD -> sqlserver ...", PreFlight passed in PCS and TMS, the
+180 s WM floor applied ("Waiting 180s (timing.addSettleMinimumByQueue ...)"),
+all four ADDs landed as PLANNED with load ids (23707014 ...), facts read
+(WENL T-DRY, 1 leg, 2 stops, origin=STL). Then OPEN / TENDERED /
+TENDER_ACCEPTED all FAILED "did not reach ... within 120s (last seen
+PLANNED after 60 polls)". The log shows why: `processTender loadId=23707015
+http=200 ok=True` and the same for 23707017 - the calls went to
+`statusApi.baseUrl` (TS1) with load ids that exist only in the Azure TMS;
+TS1 answers 200 with no fault for an id it does not know (probe,
+2026-09-03) and nothing moves. PLANNED passed because it needs no call.
+A read-only probe for a TS2 twin of the TS1 host
+(`abus-tms-mulews-ts2.jdadelivers.com`) found no DNS; the endpoint has to
+come from the owner / the TMS team.
+
+`run-20260930-171821` (owner, 17:18 UTC, the same four cases) repeated it
+with the new explanation on every failed line - so the pushes now FAIL FAST:
+when the mismatch is known, a status that needs a call is recorded as
+`NOT PUSHED` (Ok False, load id resolved, "not pushed: <reason>") without
+a call to TS1 and without the 120 s poll; PLANNED still goes through
+Set-ShipmentStatus (no call, verified). The MODIFY phase skips those cases
+as before. tests/01 pins it.
+
+Built so this is not a 6-minute mystery next time: Send-Payloads detects
+"queue with its own TMS but no status API of its own" (loadDatabase.byQueue
+without statusApi.byQueue) and prints a yellow-on-red "STATUS PUSHES WILL
+NOT WORK ON THIS QUEUE ..." line under the header, and every failed push
+carries "pushed to a TMS that does not hold this load". tests/01 pins it.
+**Still needed from the owner: the WM TMS's TransportationManager2 SOAP
+endpoint (and its token if it differs) -> `statusApi.byQueue."PCS.WM.I2.PAYLOAD"`.**
+The owner also sent the bare line "Omar A." after the earlier report -
+possibly the contact for it; unconfirmed.
+
+## 2026-09-30 (evening) - WM queue waits: 180 s after the ADDs, at least 240 s after a MODIFY
+
+Owner: "after add for wm queue can u increase wait time in single and
+regression tests to 180 secs, and after modify keep at least 240 secs only
+for this queue". Both are per-queue FLOORS on `PCS.WM.I2.PAYLOAD` only:
+
+- `timing.addSettleMinimumByQueue."PCS.WM.I2.PAYLOAD"` 160 -> 180 (set
+  earlier today at 160). Applied last at the settle after the ADDs.
+- New `timing.modifySettleMinimumByQueue."PCS.WM.I2.PAYLOAD"` 240, read by
+  `Get-ModifySettleFloor` (both floors now go through
+  `Get-QueueSettleFloor -Key`), applied last - after the single-test
+  replacement and the regression floor - at the MODIFY round gap (from the
+  queues of the phase's MODIFYs) and at the settle after the last round
+  (from the closed cases' queues). Only ever raising, so on WM: single test
+  60 -> 240 for both; matrix round gap 150 -> 240, after-last settle 260
+  stays. ASB / LA unlisted, unchanged. The console names the floor and the
+  queue when it applied.
+- tests/13 (the 160 pins -> 180; a new test for the MODIFY floor, the two
+  call sites and their order, Run-Tests zeroing), config notes, CLAUDE.md,
+  CONTEXT.md. Untested live - the next WM run's "Waiting 180s" / "Waiting
+  240s" lines are the proof. (WM pushes still address TS1 - see the entry
+  below.)
+
+## 2026-09-30 (evening) - PCS.WM.I2.PAYLOAD has its own TMS: Azure SQL, now wired (was "a MySQL login")
+
+Owner: "i want to add new db details related to when we use
+PCS.WM.I2.PAYLOAD ... whenever i use this queue i want to use this db ...
+its a mysql login" - then the details: server
+`otldgx8t2ubgijn8f437kd9x.database.windows.net`, database `bg18ts2tmdb`,
+user `hu_ro_tmuser`, a password (pasted in chat; stored in Windows
+Credential Manager as `TMS_WM_DB` and NOWHERE in the repo), and "i am using
+microsoft sql server to access this - authentication using SQL SERVER
+Authentication". It is not MySQL: `*.database.windows.net` is Azure SQL
+Database, port 1433 answered and 3306 did not.
+
+**What it is (probed read-only):** SQL Server 12.00.0256, 1653 tables,
+`dbo.SHPM_T` / `LD_LEG_T` / `LD_LEG_DETL_T` / `ELMT_T` / `CARR_T` - a TMS
+load database with the same names as the Oracle one, holding 132 harness
+shipments (`S9500*`), among them today's WM single tests S95004332-36.
+**And that explains today's WM failures:** `run-20260930-142514` and
+`-143415` (S27 on the WM queue) failed every push "no load id found for
+shipment ... after 59 poll(s)" because the harness polled the Oracle
+`ABIQATM`; the loads were here all along (load id 23707009 for 95004336,
+status 305). So the role is `loadDatabase`, not the message log.
+
+Built (the "where and how" the owner asked for):
+
+- `config.loadDatabase.byQueue."PCS.WM.I2.PAYLOAD"`: type sqlserver, host,
+  port 1433, databaseName, user, credentialTarget TMS_WM_DB. Everything
+  else (queries, key formats, columns) inherited - `loadIdSql` /
+  `statusSql` verified there. The MySQL template on `database.byQueue` is
+  gone (wrong engine, wrong role); the mechanism's note stays.
+  `statusApi.byQueue` exists with a NOTE only (below).
+- `type: sqlserver` runs through .NET SqlClient (PowerShell 5.1 has it): no
+  driver jar, no JVM. `Get-SqlClientConnectionString` (encrypted, cert
+  checked, ApplicationIntent ReadOnly, SQL auth, never logged),
+  `New-SqlServerConnection`, `ConvertTo-SqlServerParameterSql` ('?' ->
+  @p0..), `ConvertTo-DbQueryLines` (an IDataReader -> DbQuery's
+  COLS/ROW/END protocol, \N for NULL, DbQuery escaping, dates yyyy-MM-dd
+  HH:mm:ss, invariant numbers, TRUNCATED past 5000),
+  `Invoke-SqlServerQuery`. `Invoke-DbQuery` branches on the engine before
+  any jar check (one-shot: one connection per statement);
+  `Start-DbQueryServer` returns a `{ Type='sqlserver'; Connection }`
+  "server" for the run, `Invoke-DbQueryServerRequest` /
+  `Test-DbQueryServerAlive` / `Stop-DbQueryServer` handle it;
+  `Test-DbQueryAvailable` is true for it. `Get-LoadDbSettings` carries
+  `Type` and `DatabaseName`, port 1433 default. Readers, status polls,
+  facts, legs, presence: unchanged code, same parser.
+- `Resolve-HarnessConfigForQueue` covers `statusApi` too (configured =
+  baseUrl); `Test-QueueSectionOverride` says which section moves for a
+  queue, and `Verify-Ids` groups its PCS-side ids by `database` and its
+  TMS-side ids by `loadDatabase` (so the WM ids split only on the TMS
+  side); console notes are filtered to the section at hand.
+  `Probe-LoadDb -Queue` probes a queue's TMS, with SQL Server spellings
+  for its own diagnostics (SUSER_SNAME / INFORMATION_SCHEMA / TOP).
+- **LIVE, 2026-09-30:** `Verify-Ids -Mode PostRun -RunId
+  run-20260930-143415` prints "loadDatabase: PCS.WM.I2.PAYLOAD ->
+  sqlserver hu_ro_tmuser@...:1433/bg18ts2tmdb", finds 95004336 FOUND in
+  SHPM_T and passes - the first harness read of the WM TMS.
+  `Probe-LoadDb -Queue PCS.WM.I2.PAYLOAD -ShipmentNumber 95004336` runs
+  end to end (after the probe's Oracle-only diagnostics got their SQL
+  Server forms).
+- **OPEN FOR THE OWNER - the status API of that TMS.** `statusApi.baseUrl`
+  is the TS1 service (`abus-tms-mulews-ts1.jdadelivers.com`); the WM loads
+  live in a different instance (`bg18ts2tmdb`, "ts2"). A push for a WM load
+  addressed to TS1 names a load id TS1 does not have; TS1 answers 2xx with
+  no fault for an unknown id (probe, 2026-09-03), so the harness would find
+  the load id now, push into the void and time out on the status poll.
+  When the endpoint (and token, if different) is known: `statusApi.byQueue
+  ."PCS.WM.I2.PAYLOAD" = { baseUrl, environment, credentialTarget }` - the
+  resolver already carries it to Send-Payloads / Set-ShipmentStatus.
+- Tests: tests/01 (engines incl. sqlserver + the mssql alias; the resolver
+  on the shipped config: WM -> the Azure TMS, database / statusApi
+  untouched, ASB / LA untouched, template ignored, filled-in merge, a
+  statusApi entry by baseUrl, env var per target; Verify-Ids /
+  Send-Payloads wiring), tests/15 (settings, connection string, bind
+  translation, protocol lines from a DataTable incl. NULL / escaping /
+  dates / truncation round-tripping through the parser, server lifecycle,
+  the engine branch order). RUNBOOK c3 rewritten, CLAUDE.md, this entry.
+  Not touched: Quick-Test, Report-ShipmentIds, Show-Record, New-ShipmentIds
+  (no queue; shipped section), Set-ShipmentStatus.ps1 standalone.
+## 2026-09-30 (evening) - UI: the log pane gets the room; the manual-step notice no longer squashes it
+
+Owner: "there is too much gap between the open area which shows the
+updates ... and the tick option that we click to send modify, i cant see
+whats happening in the update box, the note to change the carrier and
+service id is making it even more smaller". Two causes, both in
+`ui/Start-Harness.ps1`:
+
+- The window was drawn for a 524 px client area with a 150 px log. Now,
+  after the last control is added, the client height grows to the screen's
+  room (`WorkingArea.Height - 80`, 780 at most); the log is the only
+  control anchored top AND bottom, so the anchors hand every extra pixel to
+  it and slide the gate row and status bar down. On a 1080 px screen the
+  log is ~400 px tall on open; the minimum size (650 x 560) is unchanged.
+- `Show-ManualSteps` (this afternoon) set the log to the DESIGN height
+  minus 30 = 120 px. On a maximised window that threw away the log's grown
+  height and left exactly the gap the owner saw, with the red notice
+  floating in it. Now it takes 30 px off the log's CURRENT height, once
+  (`$script:ManualShown`), and `Hide-ManualSteps` gives them back;
+  `$script:LogHeightNormal` is gone.
+
+tests/14 pins both. Not run through the form here (the UI is the owner's);
+every script parses (tests/14).
+
+## 2026-09-30 (evening) - a regression run keeps no stage wait under 150 s
+
+Owner: "even in the normal scenario in regression testing keep all timings
+which are less than 150 secs as 150 secs". Built as a regression-only
+FLOOR: `timing.regressionMinimumSeconds` (150) read by
+`Get-RegressionFloorSeconds` in `Send-Payloads` (with `Test-SingleTestRun`:
+one case = single test = no floor) and applied at the four stage-wait
+sites, only ever raising: the setup gap (60 -> 150 - ADDs to setup round,
+and between setup rounds), the settle after the ADDs (120 -> 150; the
+per-queue minimum comes after it, so WM is 160), the MODIFY round gap (150
+already), the after-last-MODIFY settle (260 already); the setup settle
+(240) is reached through the ADD-settle site and already qualifies. The
+console lines name the floor when it applied. **Not applied to
+`statusApi.pushGapSeconds`** (5 s between one push and the next): that is
+a pause inside the push loop, not a stage wait, and 150 s there would add
+about five and a half hours to a 135-case run - read the owner's "all
+timings" as the stage waits; say so if that was not the intent. The
+config values themselves (`setupGapSeconds` 60, `batchSettleSeconds` 120)
+are unchanged because a single test still uses them; the floor does the
+raising at run time. Regression run shape now: ADDs, 150 s, setup MODIFY
+round, 240 s, pushes, [gate], MODIFY rounds 150 s apart, 260 s, reads.
+tests/13 pins the value, the helpers (two cases -> 150, one case -> 0, key
+absent -> 0), the four call sites and their order, the untouched push gap,
+the Run-Tests zeroing. CLAUDE.md, CONTEXT.md, the config note. Untested
+live.
+
+## 2026-09-30 (evening) - at least 160 s after the ADDs on PCS.WM.I2.PAYLOAD, even in a single test
+
+Owner: "when in PCS.WM.I2.PAYLOAD after ADD we need to have 160 secs wait
+even in single test, this is the minimum". Built as a per-queue FLOOR, not
+a new stage wait: `timing.addSettleMinimumByQueue` (`"PCS.WM.I2.PAYLOAD":
+160`; keys starting `_` are notes) is read by `Get-AddSettleFloor` in
+`Send-Payloads` and applied LAST at the settle after the ADDs - after the
+regression 120 / single-test 60 choice and after the setup-settle choice -
+whenever an ADD of the run went to a listed queue, and only when the floor
+is larger. So on the WM queue a single test waits 160 s after its ADD
+(was 60) and the matrix 160 s (was 120); a DD row's setup settle (240)
+stays; ASB (`PCS.WM.I2.PAYLOAD_ASB`, a different queue name) and LA are not
+listed and keep 60 / 120 - add them to the map if the owner wants the floor
+there too. The console line names the floor and the queue. Under
+`-Resume` with the ADDs already sent nothing waits, as before (no ADD went
+out in that process). tests/13 pins the config value, the function against
+the shipped config (WM 160, ASB / LA 0, case-insensitive exact name, the
+largest of a mixed run, no block = 0), the call site order and the
+Run-Tests zeroing. CLAUDE.md, CONTEXT.md, the config note. Untested live -
+the next WM single test's "Waiting 160s" line is the proof.
+
+## 2026-09-30 (evening) - the DD load-sequence row goes back to the normal flow
+
+Owner: "for dd_load sequence we are changing again - send add then do
+operational status change then send all the modify in modify stage after
+operational change phase together with other modify". So
+`S39_DD_LOAD_STOP_SEQUENCE` is ADD, push, then MODIFY (stop 2) and MODIFY2
+(stop 3) in MODIFY rounds 1 and 2 with every other case - no setup message
+at all (the second stop is NOT a setup either; "send all the modify in
+modify stage"). The all-setup shape of 2026-09-24 evening is gone from the
+registry.
+
+- `tools/Import-ScenarioSheet.ps1`: new `-NormalFlowOn` (default
+  `'*LOAD*SEQUENCE*'`) - a row whose test_name matches is the normal flow BY
+  NAME on any sheet, whatever `-SetupWithAdd` / `-SetupAllOn` /
+  `-StopAddAction` say (NOTE "normal-flow row by name (-NormalFlowOn)" in
+  the report); the sheet-based `$isNormalFlow` alone still drives the
+  Sheet1 replace rule. `-SetupAllOn` defaults to `@()` (it held
+  `'*LOAD*SEQUENCE*'` from 2026-09-24). The 2026-09-24 shape is one switch
+  away: `-NormalFlowOn @() -SetupAllOn '*LOAD*SEQUENCE*'`.
+- Registry regenerated from a workbook copy (`-SetupWithAdd -SheetPath
+  <copy> -OutPath scenarios.csv -Force`): only S39 changed -
+  `setup_actions` empty, `ADD;MODIFY;MODIFY2` as before, fields unchanged.
+- Send-Payloads: nothing to change - the MODIFY phase already sends in
+  rounds by kind, so S39's MODIFY goes in round 1 and its MODIFY2 in round
+  2, 150 s apart, and its status after MODIFY is read 260 s after the last
+  round with everyone else. The all-setup after-MODIFY read from this
+  morning stays in for any row that is all-setup; nothing shipped is now.
+- Tests: tests/02 (S39 = ADD;MODIFY;MODIFY2 all in the MODIFY phase,
+  MODIFY2 is stop 003, no load-sequence setup), tests/16 (S39 normal by
+  name; the synthetic load-sequence row: normal by default with the NOTE,
+  all-setup with `-NormalFlowOn @() -SetupAllOn`, leading stop-add with
+  `-NormalFlowOn @()` alone; the FILL IN HERE 'Load Sequence' probe is
+  normal too), tests/15 comment. Docs: CLAUDE.md, CONTEXT.md, SCENARIOS.md.
+  Untested live - the next run's S39 rows (2 legs at PLANNED / OPEN after
+  MODIFY? none attached at TENDERED / TENDER_ACCEPTED, as on 2026-09-22 and
+  2026-09-29) are the proof.
+
+## 2026-09-30 (later still) - the PDRY lane is pinned (BLDV -> 21200) and the gate carries a highlighted manual step
+
+Owner: "for s22 and s23 test cases related to PDRY we need to make sure
+the origin is BLDV and destination is 21200 always because it needs that
+particular combination only for this test case; also - if i am running
+this test case either in single or part of regression, ie if this test
+case is involved, put a note to change the carrier to SCDS and service id
+to P-DRY after the operational status change phase where you usually stop
+- make it highlighted".
+
+- **Lane rule in the import tool** - `tools/Import-ScenarioSheet.ps1
+  -LaneRules` (default `'*PDRY*'` -> `ORIGIN_1`/`ORIGIN_2` BLDV, `CODE_217`
+  BV, `DESTINATION` 21200) forces the fields onto every message (ADD and
+  each MODIFY) of a matching row before the diffs; NOTE in the report;
+  `@{}` turns it off. `CODE_217=BV` is the two-letter origin code every
+  BLDV export carries (samples, fieldmap) - the DD rows pair `LA` with
+  `CODE_217=LA` the same way. Registry regenerated from a copy of the
+  workbook (`-SetupWithAdd -SheetPath <copy> -OutPath scenarios.csv
+  -Force`): only S22 and S23 changed (`ORIGIN_1=BLDV;ORIGIN_2=BLDV` and
+  `CODE_217=BV` added; `DESTINATION=21200` was already there). The other
+  five PDRY rows (S17, S19, S21, S24, S25) had the lane from the sheet
+  already - the rule matched all seven and changed nothing on them. A
+  scratch generation of S22 / S23 (OutRoot / StateDir in the scratchpad,
+  `state/next_id.txt` untouched) shows `BLDVBLDV` at 27-34, `21200` at
+  40-44 and `BV` at 217-218 on all twelve messages; `Test-Payload` passes.
+  Before this, S23's Sheet1 records (and S22, mirrored from them) sat on
+  the baseline origin FCL.
+- **Manual step at the gate** - `config.manualSteps.afterStatusPush`
+  (`match` `*PDRY*`, `step` "Change the CARRIER to SCDS and the SERVICE ID
+  to P-DRY on these loads in TMS, then continue"). `Get-ManualSteps`
+  (lib) matches the rule against the run's ADD cases (scenario id or test
+  name), `Format-ManualStepBanner` frames the result with every matching
+  case's test case, ship id and load id (status-results.csv). `Send-Payloads`
+  prints it yellow-on-dark-red at the end of the ADD phase, after the
+  pushes - the spot where the UI stops - whenever ADDs went out and a case
+  matches (single test and matrix alike; never in a dry run). The UI
+  (`Show-ManualSteps`, on `AddDone`) writes the same banner to the log,
+  shows a red Firebrick notice above the gate (the log pane gives up 30 px
+  for it), turns the gate checkbox red and bold and rewords it "I have done
+  the MANUAL STEP above and verified the shipments and their statuses";
+  `Hide-ManualSteps` on the next Start. A failed read never keeps the gate
+  shut (caught, one log line). The step is a config row - another row
+  needing hands at the gate is another entry, never code.
+- Tests: tests/16 (the seven PDRY rows carry the lane, no MODIFY moves it,
+  the default rule on a synthetic PDRY-named row, `-LaneRules @{}`, a
+  non-PDRY row untouched, the byte-for-byte sheet check still holds),
+  tests/01 (`Get-ManualSteps` / `Format-ManualStepBanner`, the shipped
+  config's PDRY step), tests/15 (the banner site in Send-Payloads),
+  tests/14 (the UI wiring). Docs: SCENARIOS.md (new section + the S22 / S23
+  rows), CLAUDE.md, CONTEXT.md. Untested live: the first S22 / S23 run shows
+  the banner and the BLDV loads.
+
+## 2026-09-30 (later) - the DD load-sequence row now gets a status after MODIFY; no wait changed
+
+The owner, after `run-20260930-060408`: "after modify - all steps done the
+last modify sent are related to dd_load sequence whose operational status
+is not getting observed, is it because there is not enough time at the end
+maybe then increase time at end". Checked against the run: **not a timing
+matter.** `S39_DD_LOAD_STOP_SEQUENCE` is the all-setup row
+(`setup_actions=MODIFY;MODIFY2` - both stop messages go out BEFORE the
+push, 06:08 / 06:10, pushes from 06:15), so it has no MODIFY phase and
+nothing ever put it in the after-MODIFY list: its `StatusAfterModify` /
+`CarrierAfterModify` / `LegsAfterModify` / `ChangesAfterModify` cells were
+blank in every regression CSV since 2026-09-24, while its push-time read
+was complete (all four statuses reached, `WENL T-DRY`, 4 stops, 3 legs).
+The regression run's last MODIFY5s (06:41) were S35 / S36, and every
+MODIFY-phase case was read 260 s later (06:46) - the wait worked.
+
+Fix in `Send-Payloads`: `Get-AllSetupClosers` finds, on the -Only-narrowed
+manifest before -MsgTypes narrows it, the closing setup row of every case
+that has setup messages and no MODIFY-phase message. In a MODIFY phase
+(no -MsgTypes, or any MODIFY kind) those cases join `$closedNow` after the
+rounds, provided their push verified (status-results.csv `Ok=True`, re-read
+so pushes made in this process count, and not `$statusBlocked`), and go
+through the same read: status, load facts, Changes, `status-after-modify.csv`
+(`LastMsgType` MODIFY2) and the regression CSV's after-MODIFY columns. A
+MODIFY phase with nothing to send but such cases (a run of S39 alone) no
+longer returns early: it reads them at once with no settle (their messages
+went out before the push, four minutes and the pushes ago); with MODIFY
+rounds in the run they are read after the usual 260 s. The ADD-only phase
+never reads them (the UI's gate comes first). Waits unchanged: 60 / 240 /
+150 / 260. tests/15 pins the shape; CLAUDE.md, CONTEXT.md, SCENARIOS.md
+say so. Untested live - the next regression run's S39 rows are the proof.
+
 ## 2026-09-30 - the single-test 60 s broke DD single tests; fixed (setup round keeps its four minutes)
 
 The owner: "all the dd cases are messed up, did you change these cases
@@ -59,6 +637,57 @@ Then (owner: "increase time after the whole regression testing is done,
 make it 260 secs"): `afterLastModifySettleSeconds` 150 -> 260 - the wait
 after the LAST MODIFY round before the status-after-MODIFY read; the
 150 s between rounds stays. tests/13 now pins 150 / 260 / 240.
+
+**The "Changes" cells (owner: "add new rows in result doc what changed - so
+we know in non alc test case alc will change from N to Y, origin the origin
+will change, pickup date and delivery will change ... commodity changes and
+service id, load sequence new destinations are added with a new leg ...
+double destination test cases will have two legs and each leg will have the
+change ... after add stage check these and add in one column, after modify
+check and add again in one cell with commas - dont add all fields for all
+test cases - do the ones that change only").** Built, after committing the
+day's work as `959745e`:
+
+- Mapping, from `SHPM_T` (242 columns) read next to five known cases of
+  `run-20260930-011113`: origin / destination = `FRM_SHPG_LOC_CD` /
+  `TO_SHPG_LOC_CD` per leg row; pickup window = `FRM_PKUP_DTT..TO_PKUP_DTT`
+  (S01 10:00 -> 09-29 10:00..09-30 10:00); delivery = `FRM_DLVY_DTT..TO_DLVY_DTT`
+  (the date of `TO_DLVY_DTT` is the delivery date, the time is shifted by
+  TMS: 04:00 -> 16:00, 06:00 -> 18:00); commodity = `CDTY_CD` (S08 -> REEFER,
+  with `LD_LEG_T.SRVC_CD` T-REEFER and `EQMT_TYP` 1LART); weight / pieces =
+  `BS_WGT` / `TOT_PCE` (S06 2400/1200/1200/2400 -> 2500/1600/1600/2900 units
+  moved 40320/2880 to 43540/3110); ALC flag = `RFRC_NUM3` (S01's MODIFY set
+  `NON_ALC_FLAG` N and the row reads Y; every non-alc load reads N).
+  `RFRC_NUM2` = the 4th char of `STATUS_122` (S08 `DTNY` -> Y),
+  `RFRC_NUM7` = `SECOND_NUM` without leading zeros, `RFRC_NUM6` = the pickup
+  window as text. **Finding for the owner: the pickup window TMS holds
+  follows the PULL date (`DATE_197` + `TIME_205`), not the pickup stamps at
+  49/63** - S03's pull-date MODIFY moved the two pickup dates +2 and left
+  `FRM_PKUP_DTT` at 09-29, while S02's date-and-time MODIFY (which moves
+  `DATE_197` too) moved it to 10-01. Recorded, not judged.
+- `config.loadDatabase.queries.legDetailsSql` (the whole `SHPM_T` row per
+  leg, `SHPM_NUM` first) and `config.loadDatabase.changeFacts` (seven
+  groups: alc, origin, dest, pickup, delivery, commodity + service, weight
+  - each with the record fields that mark it and the columns that show
+  it). A group is a config row, never code.
+- `New-LoadDbReaders` builds a `LegDetailsReader` (kind `LegDetails`,
+  same LIKE key and filter as `Legs`, rows sorted by leg);
+  `Read-LoadFacts -LegDetailsReader` carries the rows; `Get-CaseChangeGroups`
+  diffs a case's consecutive payload records field by field and returns
+  the groups that change (a MODIFY-only case compares with the baseline
+  when given); `Format-ChangeFacts` writes the cell - `alc=Y`,
+  `dest=L1:30500 L2:21200`, `pickup=<from>..<to>`, `commodity=DRY service
+  T-DRY`, `weight=29064..1211`, `-` for a NULL.
+- `Send-Payloads` reads a case's groups from its OWN payload files (whole
+  manifest, cached per case) and writes `Changes` to status-results.csv and
+  status-after-modify.csv and `ChangesAfterAdd` / `ChangesAfterModify` to
+  the regression CSV (before PassFail); `Publish-RunReport` shows them as
+  "Changes after ADD" / "Changes after MODIFY" next to the legs columns.
+  Console prints "TMS changes: ..." under each case.
+- Tests: tests/15 (reader, groups, formatter, columns, both call sites),
+  tests/12 (report headers). 297 + the 9 stub failures. Untested live:
+  the first run with the new cells is the proof; a failed detail read
+  lands in Notes like every other facts read.
 
 Also from the 01:11 run, not changed (owner asked for the reasons only):
 the two "failed" messages are S29_DD_WEIGHT@PLANNED's MODIFY2 / MODIFY3,

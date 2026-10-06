@@ -61,6 +61,7 @@ $cfg = Import-HarnessConfig -Path $ConfigPath
 $addIds = @()          # sent as an ADD (with or without a later MODIFY)
 $modifyOnlyIds = @()   # only ever on a MODIFY - the never-added scenario
 $expStatusById = @{}   # id -> PRESENT/ABSENT where a scenario declared one
+$queueById = @{}       # id -> the queue its messages went to (config.*.byQueue, 2026-09-30)
 $dir = ''
 
 if ($Ids.Count -gt 0) {
@@ -78,6 +79,8 @@ if ($Ids.Count -gt 0) {
         $id = [string]$row.LegacyShipNum
         $allSet[$id] = $true
         if ([string]$row.MsgType -eq 'ADD') { $addSet[$id] = $true }
+        $q = [string](Get-RowValue $row 'Queue')
+        if ($q) { $queueById[$id] = $q }
         # Get-RowValue: manifests written before the ExpectedStatus column read as ''.
         $es = (Get-RowValue $row 'ExpectedStatus').Trim().ToUpper()
         if ($es) {
@@ -103,13 +106,38 @@ if ($ResultsCsv) {
     Write-Host "  read-back: $($found.Count) distinct id(s) present in $ResultsCsv" -ForegroundColor DarkGray
 }
 elseif (Test-DbCheckAvailable -Config $cfg -HarnessRoot $PSScriptRoot) {
-    if (-not $PSBoundParameters.ContainsKey('DbPassword')) {
-        # env TMS_DB_PASSWORD -> Windows Credential Manager -> prompt (in memory only)
-        $DbPassword = Get-DbPassword -Config $cfg
-    }
+    # BY QUEUE (2026-09-30): a queue with its own database in
+    # config.database.byQueue (the WM payload queue's MySQL store) is checked
+    # THERE; every other id in the shipped PCS database. Ids given on the
+    # command line have no queue and use the shipped database. The password
+    # follows each database's credentialTarget (-DbPassword covers only the
+    # shipped one).
     $found = @{}
-    foreach ($r in @(Invoke-DbCheckJava -Config $cfg -HarnessRoot $PSScriptRoot -Ids $allIds -Password $DbPassword)) {
-        if ($r.Found) { $found[$r.Id] = $true }
+    $groups = @{ '' = @() }
+    foreach ($id in $allIds) {
+        $q = ''
+        if ($queueById.ContainsKey($id)) { $q = [string]$queueById[$id] }
+        if (-not (Test-QueueSectionOverride -Config $cfg -Queue $q -Section 'database')) { $q = '' }
+        if (-not $groups.ContainsKey($q)) { $groups[$q] = @() }
+        $groups[$q] += $id
+    }
+    foreach ($q in @($groups.Keys | Sort-Object)) {
+        $ids = @($groups[$q])
+        if ($ids.Count -eq 0) { continue }
+        $qcfg = $cfg
+        $pw = ''
+        if ($q) {
+            $qcfg = Resolve-HarnessConfigForQueue -Config $cfg -Queue $q
+            foreach ($n in @(Get-QueueDbNotes -Config $cfg -Queue $q | Where-Object { $_ -like 'database:*' })) { Write-Host "  $n" -ForegroundColor Cyan }
+            if (-not (Test-DbCheckAvailable -Config $qcfg -HarnessRoot $PSScriptRoot)) { throw "the message database for queue $q is configured (config.database.byQueue) but its driver jar is missing - set jdbcJar to the engine's JDBC driver" }
+            $pw = Get-DbPassword -Config $qcfg
+        } else {
+            if ($PSBoundParameters.ContainsKey('DbPassword')) { $pw = $DbPassword }
+            else { $pw = Get-DbPassword -Config $cfg }   # env <target>_PASSWORD -> Credential Manager -> prompt (in memory only)
+        }
+        foreach ($r in @(Invoke-DbCheckJava -Config $qcfg -HarnessRoot $PSScriptRoot -Ids $ids -Password $pw)) {
+            if ($r.Found) { $found[$r.Id] = $true }
+        }
     }
 }
 else {
@@ -201,15 +229,36 @@ foreach ($id in $modifyOnlyIds) {
 #              is informational (FOUND would mean a bare MODIFY created one)
 # When the TMS check runs, the PCS rows above are downgraded to informational
 # so an aged-out COMM_DTL row cannot fail a case that TMS proves succeeded.
-$ld = Get-LoadDbSettings -Config $cfg
-if ($ld -and (Test-DbQueryAvailable -Config $cfg -HarnessRoot $PSScriptRoot -Settings $ld)) {
+# BY QUEUE (2026-09-30): the WM payload queue's loads live in a DIFFERENT
+# TMS (Azure SQL, config.loadDatabase.byQueue) - today's WM runs found "no
+# load id" because the Oracle instance was asked. Each id is checked in the
+# TMS of the queue its messages went to; ids given on the command line use
+# the shipped section.
+$tmsGroups = [ordered]@{}
+foreach ($id in $allIds) {
+    $q = ''
+    if ($queueById.ContainsKey($id)) { $q = [string]$queueById[$id] }
+    if (-not (Test-QueueSectionOverride -Config $cfg -Queue $q -Section 'loadDatabase')) { $q = '' }
+    if (-not $tmsGroups.Contains($q)) { $tmsGroups[$q] = @() }
+    $tmsGroups[$q] += $id
+}
+foreach ($tq in @($tmsGroups.Keys)) {
+$tIds = @($tmsGroups[$tq])
+$tcfg = $cfg
+if ($tq) {
+    $tcfg = Resolve-HarnessConfigForQueue -Config $cfg -Queue $tq
+    Write-Host ''
+    foreach ($n in @(Get-QueueDbNotes -Config $cfg -Queue $tq | Where-Object { $_ -like 'loadDatabase:*' })) { Write-Host "  $n" -ForegroundColor Cyan }
+}
+$ld = Get-LoadDbSettings -Config $tcfg
+if ($ld -and (Test-DbQueryAvailable -Config $tcfg -HarnessRoot $PSScriptRoot -Settings $ld)) {
     Write-Host ''
     if ($Mode -eq 'PreFlight') { Write-Host "  TMS side ($($ld.User)@$($ld.JdbcUrl)): none of these may already be a shipment in SHPM_T" -ForegroundColor DarkGray }
     else                       { Write-Host "  TMS side ($($ld.User)@$($ld.JdbcUrl)): every ADDed id must now be a shipment in SHPM_T" -ForegroundColor DarkGray }
     try {
-        $present = Get-LoadDbShipmentPresence -Settings $ld -ShipmentNumbers $allIds -Config $cfg -HarnessRoot $PSScriptRoot
+        $present = Get-LoadDbShipmentPresence -Settings $ld -ShipmentNumbers $tIds -Config $tcfg -HarnessRoot $PSScriptRoot
         $tmsRan = $true
-        foreach ($id in $allIds) {
+        foreach ($id in $tIds) {
             $isThere = [bool]$present[$id]
             $state = 'MISSING'
             if ($isThere) { $state = 'FOUND' }
@@ -250,8 +299,9 @@ if ($ld -and (Test-DbQueryAvailable -Config $cfg -HarnessRoot $PSScriptRoot -Set
     }
 } else {
     Write-Host ''
-    Write-Host '  TMS side: NOT checked - config.json loadDatabase is not configured (or DbQuery is unavailable). Only the PCS log was checked, which does not see WM-route messages.' -ForegroundColor Yellow
+    Write-Host "  TMS side$(if ($tq) { " ($tq)" }): NOT checked - config.json loadDatabase is not configured (or DbQuery is unavailable). Only the PCS log was checked, which does not see WM-route messages." -ForegroundColor Yellow
 }
+}   # foreach TMS queue group
 
 if ($dir) {
     $resPath = Join-Path $dir ("verify-{0}-results.csv" -f $Mode.ToLower())

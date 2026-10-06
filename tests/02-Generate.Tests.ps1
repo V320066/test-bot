@@ -187,9 +187,13 @@ It 'the shipped registry: on the DD rows the second stop is a SETUP message befo
     Assert-Equal 'ADD;MODIFY;MODIFY;MODIFY' (@($s28 | ForEach-Object { Get-RowValue $_ 'EnvelopeAction' }) -join ';') 'with the sheet''s Action'
     $rec = Get-PayloadRecord -PayloadText ([System.IO.File]::ReadAllText((Join-Path $script:RunA $s28[1].File)))
     Assert-Equal '002' (Get-RecordField $rec $fm 'LOAD_SEQ_130') 'the first MODIFY is still the second stop'
-    # The DD load-sequence row S39 (owner, 2026-09-24 evening: "send all
-    # modify before operational status changes") sends EVERY MODIFY as
-    # setup - ADD, stop 2, stop 3, then the push - and has no MODIFY phase.
+    # The DD load-sequence row S39 sent EVERY MODIFY as setup from
+    # 2026-09-24 ("send all modify before operational status changes") to
+    # 2026-09-30 evening, when the owner moved it back to the NORMAL flow:
+    # "send add then do operational status change then send all the modify
+    # in modify stage after operational change phase together with other
+    # modify" - ADD, push, then MODIFY (stop 2) and MODIFY2 (stop 3) in the
+    # MODIFY rounds (import tool -NormalFlowOn, default '*LOAD*SEQUENCE*').
     # S27_LOAD_SEQUENCE is the owner's Sheet1 pair since 2026-09-29 (it
     # replaced the FILL IN HERE row of the same name): the NORMAL flow -
     # ADD, push, then ONE MODIFY adding stop 2 ("first send add then
@@ -201,11 +205,16 @@ It 'the shipped registry: on the DD rows the second stop is a SETUP message befo
     $rec27 = Get-PayloadRecord -PayloadText ([System.IO.File]::ReadAllText((Join-Path $script:RunA $s27[1].File)))
     Assert-Equal '002' (Get-RecordField $rec27 $fm 'LOAD_SEQ_130') 'S27: the MODIFY is the second stop'
     $s39 = @($m | Where-Object { $_.ScenarioId -eq 'S39_DD_LOAD_STOP_SEQUENCE' -and $_.Status -eq 'TENDERED' } | Sort-Object { [int]$_.Seq })
-    Assert-Equal 'ADD;SETUP;SETUP' (@($s39 | ForEach-Object { Get-RowValue $_ 'Phase' }) -join ';') 'S39: stop 2 and stop 3 are both setup'
+    Assert-Equal 'ADD;MODIFY;MODIFY2' (@($s39 | ForEach-Object { $_.MsgType }) -join ';') 'S39: ADD, stop 2, stop 3'
+    Assert-Equal 'ADD;MODIFY;MODIFY' (@($s39 | ForEach-Object { Get-RowValue $_ 'Phase' }) -join ';') 'S39: both stops are in the MODIFY phase, after the push - no setup (owner, 2026-09-30 evening)'
+    Assert-Equal 'ADD;MODIFY;MODIFY' (@($s39 | ForEach-Object { Get-RowValue $_ 'EnvelopeAction' }) -join ';') 'S39: the new stops go as MODIFYs'
+    $rec39 = Get-PayloadRecord -PayloadText ([System.IO.File]::ReadAllText((Join-Path $script:RunA $s39[2].File)))
+    Assert-Equal '003' (Get-RecordField $rec39 $fm 'LOAD_SEQ_130') 'S39: MODIFY2 is the third stop'
     $setups = @($m | Where-Object { (Get-RowValue $_ 'Phase') -eq 'SETUP' })
     Assert-True ($setups.Count -gt 0) 'the DD rows have setup messages'
-    Assert-Equal 0 @($setups | Where-Object { $_.ScenarioId -notlike 'S*_DD_*' -and $_.ScenarioId -notlike '*LOAD*SEQUENCE*' }).Count 'only DD and load-sequence rows carry a setup message'
-    Assert-Equal 0 @($setups | Where-Object { $_.MsgType -ne 'MODIFY' -and $_.ScenarioId -notlike '*LOAD*SEQUENCE*' }).Count 'outside the load-sequence rows the setup message is always the first MODIFY'
+    Assert-Equal 0 @($setups | Where-Object { $_.ScenarioId -notlike 'S*_DD_*' }).Count 'only DD rows carry a setup message'
+    Assert-Equal 0 @($setups | Where-Object { $_.ScenarioId -like '*LOAD*SEQUENCE*' }).Count 'no load-sequence row is setup any more (S27 since 2026-09-29, S39 since 2026-09-30 evening)'
+    Assert-Equal 0 @($setups | Where-Object { $_.MsgType -ne 'MODIFY' }).Count 'the setup message is always the first MODIFY (the second stop)'
     Assert-Equal 0 @($m | Where-Object { $_.MsgType -ne 'ADD' -and (Get-RowValue $_ 'EnvelopeAction') -eq 'ADD' }).Count 'no MODIFY kind travels as an ADD'
 }
 

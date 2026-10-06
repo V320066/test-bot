@@ -287,3 +287,157 @@ It 'Add-CsvRow writes a header once and quotes embedded newlines' {
     Assert-Equal $fault $rows[0].B 'newlines, commas and quotes all round-trip'
     Assert-Equal '' $rows[1].B 'a missing key writes blank, not a shifted column'
 }
+
+# ---------------------------------------------------------------- manual steps at the gate (owner, 2026-09-30)
+It 'Get-ManualSteps matches config.manualSteps.afterStatusPush against the run''s cases and Format-ManualStepBanner frames them' {
+    $cfgMs = [pscustomobject]@{ manualSteps = [pscustomobject]@{ afterStatusPush = @(
+        [pscustomobject]@{ match = '*PDRY*'; step = 'Change the CARRIER to SCDS and the SERVICE ID to P-DRY' },
+        [pscustomobject]@{ match = '*NOSUCH*'; step = 'never shown' },
+        [pscustomobject]@{ match = ''; step = 'ignored - no pattern' }) } }
+    $cases = @(
+        [pscustomobject]@{ ScenarioId = 'S01_NON_ALC'; Name = 'Non Alc'; TestCaseId = 'S01_NON_ALC@PLANNED'; LegacyShipNum = '95000001'; SystemLoadId = '111' },
+        [pscustomobject]@{ ScenarioId = 'S23_PDRY_SWAP_PDCN_DRY_REFER'; Name = 'PDRY Swap PDCN(DRY>>Refer)'; TestCaseId = 'S23_PDRY_SWAP_PDCN_DRY_REFER@TENDERED'; LegacyShipNum = '95000002'; SystemLoadId = '222' },
+        [pscustomobject]@{ ScenarioId = 'S22_X'; Name = 'PDRY mirror'; TestCaseId = 'S22_X@TENDER_ACCEPTED'; LegacyShipNum = '95000003'; SystemLoadId = '' })
+    $steps = @(Get-ManualSteps -Config $cfgMs -Cases $cases)
+    Assert-Equal 1 $steps.Count 'one step matched (the NOSUCH and blank entries drop out)'
+    Assert-Equal '*PDRY*' $steps[0].Match
+    Assert-Equal 2 @($steps[0].Cases).Count 'matched on the scenario id (S23) and on the test name (S22_X)'
+    Assert-Equal '95000002' ([string]$steps[0].Cases[0].LegacyShipNum) 'cases keep their order'
+    Assert-Equal 0 @(Get-ManualSteps -Config $cfgMs -Cases @($cases[0])).Count 'no PDRY case, no step'
+    Assert-Equal 0 @(Get-ManualSteps -Config ([pscustomobject]@{ mq = 1 }) -Cases $cases).Count 'no manualSteps block, no step'
+    $lines = @(Format-ManualStepBanner -Steps $steps)
+    Assert-True ($lines.Count -ge 6) 'bars, heading, step, two cases'
+    Assert-Match $lines[0] '^!{20,}$' 'framed'
+    Assert-Match $lines[1] 'MANUAL STEP BEFORE SEND MODIFY' 'says when'
+    Assert-Match ($lines -join "`n") 'CHANGE THE CARRIER TO SCDS AND THE SERVICE ID TO P-DRY' 'the step, upper-case'
+    Assert-Match ($lines -join "`n") 'S23_PDRY_SWAP_PDCN_DRY_REFER@TENDERED\s+ship 95000002\s+load 222' 'ship and load id per case'
+    Assert-Match ($lines -join "`n") 'ship 95000003\s+load \?' 'an unknown load id reads ?'
+    Assert-Equal 0 @(Format-ManualStepBanner -Steps @()).Count 'nothing to say, no lines'
+    # The shipped config carries the PDRY step.
+    $shipped = Import-HarnessConfig -Path (Join-Path $RepoRoot 'config.json')
+    $ms = @(Get-ManualSteps -Config $shipped -Cases @($cases[1]))
+    Assert-Equal 1 $ms.Count 'config.json: a PDRY case has a manual step'
+    Assert-Match $ms[0].Step '(?i)carrier.*SCDS.*service id.*P-DRY' 'carrier SCDS, service P-DRY'
+}
+
+# ---------------------------------------------------------------- databases by engine and by queue (owner, 2026-09-30)
+It 'Get-DbJdbcUrl spells Oracle by SID or service and MySQL by databaseName; Get-DbJdbcJar prefers jdbcJar' {
+    Assert-Equal 'jdbc:oracle:thin:@h:1521:SID1' (Get-DbJdbcUrl -Section ([pscustomobject]@{ host = 'h'; port = 1521; sid = 'SID1' })) 'oracle SID'
+    Assert-Equal 'jdbc:oracle:thin:@//h:3105/ORAT' (Get-DbJdbcUrl -Section ([pscustomobject]@{ type = 'oracle'; host = 'h'; port = 3105; serviceName = 'ORAT' })) 'oracle service'
+    Assert-Equal 'jdbc:mysql://mh:3306/pcs_wm' (Get-DbJdbcUrl -Section ([pscustomobject]@{ type = 'mysql'; host = 'mh'; databaseName = 'pcs_wm' })) 'mysql, port 3306 by default'
+    Assert-Equal 'jdbc:mysql://mh:3307/pcs_wm?useSSL=false' (Get-DbJdbcUrl -Section ([pscustomobject]@{ type = 'MySQL'; host = 'mh'; port = 3307; databaseName = 'pcs_wm'; jdbcParams = '?useSSL=false' })) 'mysql with params; type is case-insensitive'
+    Assert-Equal 'jdbc:mysql://mh:3306/pcs_wm' (Get-DbJdbcUrl -Section ([pscustomobject]@{ type = 'mysql'; host = 'mh'; databaseName = 'pcs_wm'; sid = 'LEFTOVER'; serviceName = 'X' })) 'mysql ignores sid / serviceName'
+    Assert-Throws { Get-DbJdbcUrl -Section ([pscustomobject]@{ type = 'mysql'; host = 'mh' }) } 'databaseName'
+    Assert-Throws { Get-DbJdbcUrl -Section ([pscustomobject]@{ host = 'h'; sid = 'A'; serviceName = 'B' }) } 'EITHER sid OR serviceName'
+    Assert-Throws { Get-DbJdbcUrl -Section ([pscustomobject]@{ host = 'h' }) } 'needs a sid or a serviceName'
+    Assert-Throws { Get-DbJdbcUrl -Section ([pscustomobject]@{ type = 'postgres'; host = 'h' }) } 'not supported'
+    Assert-Equal 'jdbc:sqlserver://sh:1433;databaseName=tmdb' (Get-DbJdbcUrl -Section ([pscustomobject]@{ type = 'sqlserver'; host = 'sh'; databaseName = 'tmdb' })) 'sqlserver, port 1433 by default'
+    Assert-Equal 'sqlserver' (Get-DbType ([pscustomobject]@{ type = 'MSSQL' })) 'mssql is an alias'
+    Assert-Throws { Get-DbJdbcUrl -Section ([pscustomobject]@{ type = 'sqlserver'; host = 'sh' }) } 'databaseName'
+    Assert-Match (Format-DbTarget ([pscustomobject]@{ type = 'sqlserver'; host = 'sh'; databaseName = 'tmdb'; user = 'ro' })) '^sqlserver ro@sh:1433/tmdb$' 'console target for SQL Server'
+    Assert-Equal 'X:\mysql-connector-j.jar' (Get-DbJdbcJar ([pscustomobject]@{ jdbcJar = 'X:\mysql-connector-j.jar'; oracleJdbcJar = 'Y:\ojdbc.jar' })) 'jdbcJar first'
+    Assert-Equal 'Y:\ojdbc.jar' (Get-DbJdbcJar ([pscustomobject]@{ oracleJdbcJar = 'Y:\ojdbc.jar' })) 'then the historical key'
+    Assert-Equal '' (Get-DbJdbcJar ([pscustomobject]@{ host = 'h' })) 'none'
+    Assert-Match (Format-DbTarget ([pscustomobject]@{ type = 'mysql'; host = 'mh'; databaseName = 'pcs_wm'; user = 'wm_ro' })) '^mysql wm_ro@mh:3306/pcs_wm$' 'a console-safe target, no password'
+}
+
+It 'Resolve-HarnessConfigForQueue: the shipped config gives PCS.WM.I2.PAYLOAD its own TMS (Azure SQL) and nothing else; a template is ignored; the original is untouched' {
+    $cfgQ = Get-Content -Path (Join-Path $RepoRoot 'config.json') -Raw | ConvertFrom-Json
+    # Owner, 2026-09-30: the WM route's loads live in the Azure SQL TMS
+    # (bg18ts2tmdb, SQL Server authentication) - today's WM single tests
+    # failed every push with "no load id" against the Oracle instance while
+    # the loads sat there. So loadDatabase moves for that queue; the PCS
+    # message log does not (no WM message store is known); the status API
+    # moves too since 2026-10-05 - the Azure APIM JSON endpoint (tests/13
+    # covers the transport; here only that it resolves).
+    $r = Resolve-HarnessConfigForQueue -Config $cfgQ -Queue 'PCS.WM.I2.PAYLOAD'
+    Assert-True (-not [object]::ReferenceEquals($cfgQ, $r)) 'a copy'
+    Assert-Equal 'PCS.WM.I2.PAYLOAD' ([string]$r._resolvedForQueue) 'stamped'
+    Assert-Equal 'sqlserver' (Get-DbType $r.loadDatabase) 'the WM TMS is SQL Server'
+    Assert-Equal 'otldgx8t2ubgijn8f437kd9x.database.windows.net' ([string]$r.loadDatabase.host)
+    Assert-Equal 'bg18ts2tmdb' ([string]$r.loadDatabase.databaseName)
+    Assert-Equal 'hu_ro_tmuser' ([string]$r.loadDatabase.user)
+    Assert-Equal 'TMS_WM_DB' ([string]$r.loadDatabase.credentialTarget) 'its own Credential Manager entry'
+    Assert-Equal 'jdbc:sqlserver://otldgx8t2ubgijn8f437kd9x.database.windows.net:1433;databaseName=bg18ts2tmdb' (Get-DbJdbcUrl -Section $r.loadDatabase) 'the identifier URL'
+    Assert-Equal '' ([string]$r.loadDatabase.sid) 'the Oracle SID is blanked so it cannot leak'
+    Assert-Equal ([string]$cfgQ.loadDatabase.queries.statusSql) ([string]$r.loadDatabase.queries.statusSql) 'the queries are inherited - same table names on both TMSs'
+    Assert-Equal ([string]$cfgQ.loadDatabase.shipmentKeyFormat) ([string]$r.loadDatabase.shipmentKeyFormat) 'and the key format'
+    Assert-True ($cfgQ.PSObject.Properties['_resolvedForQueue'] -eq $null) 'the original carries no stamp'
+    Assert-Equal 'ABIQATM' ([string]$cfgQ.loadDatabase.sid) 'the original is untouched - still the Oracle TMS'
+    Assert-True ([object]::ReferenceEquals($cfgQ.database, $r.database)) 'the PCS message log is the same object - no WM message store is configured'
+    Assert-True (-not [object]::ReferenceEquals($cfgQ.statusApi, $r.statusApi)) 'the status API moves for WM (2026-10-05: the APIM JSON endpoint)'
+    Assert-Equal 'json' ([string]$r.statusApi.protocol) 'as a JSON transport'
+    Assert-Equal 'TMS_APIM_KEY' ([string]$r.statusApi.credentialTarget) 'with its own secret'
+    Assert-Match ([string]$r.statusApi.baseUrl) '^https://apim-tms-non-prod\.azure-api\.net/v1/Post/dp%2Finteractive%2FtransportLoadUpdates%2Fv1$' 'the APIM route, %2F kept'
+    Assert-True ($null -eq $cfgQ.statusApi.PSObject.Properties['protocol']) 'the shipped section names no protocol - SOAP by default (ASB / LA; tests/13 proves the transport)'
+    Assert-True (Test-QueueSectionOverride -Config $cfgQ -Queue 'PCS.WM.I2.PAYLOAD' -Section 'statusApi') 'statusApi moves for WM'
+    Assert-True (Test-QueueSectionOverride -Config $cfgQ -Queue 'PCS.WM.I2.PAYLOAD' -Section 'loadDatabase') 'loadDatabase moves for WM'
+    Assert-True (-not (Test-QueueSectionOverride -Config $cfgQ -Queue 'PCS.WM.I2.PAYLOAD' -Section 'database')) 'database does not'
+    Assert-True (-not (Test-QueueSectionOverride -Config $cfgQ -Queue 'PCS.WM.I2.PAYLOAD_ASB' -Section 'loadDatabase')) 'ASB is a different queue'
+    Assert-True ([object]::ReferenceEquals($cfgQ, (Resolve-HarnessConfigForQueue -Config $cfgQ -Queue 'PCS.WM.I2.PAYLOAD_ASB'))) 'ASB: the ORIGINAL object'
+    Assert-True ([object]::ReferenceEquals($cfgQ, (Resolve-HarnessConfigForQueue -Config $cfgQ -Queue 'PCS.LA.I2.PAYLOAD'))) 'LA: untouched'
+    Assert-True ([object]::ReferenceEquals($cfgQ, (Resolve-HarnessConfigForQueue -Config $cfgQ -Queue ''))) 'no queue: untouched'
+    Assert-Equal 'PCS.WM.I2.PAYLOAD' ([string](Resolve-HarnessConfigForQueue -Config $cfgQ -Queue 'pcs.wm.i2.payload')._resolvedForQueue) 'matched case-insensitively, stamped as the entry spells it'
+    $notes = @(Get-QueueDbNotes -Config $cfgQ -Queue 'PCS.WM.I2.PAYLOAD')
+    Assert-Equal 2 $notes.Count 'two notes - the load side and the status API (2026-10-05); the message log stays'
+    Assert-Match $notes[0] '^loadDatabase: PCS\.WM\.I2\.PAYLOAD -> sqlserver hu_ro_tmuser@otldgx8t2ubgijn8f437kd9x\.database\.windows\.net:1433/bg18ts2tmdb \(config\.loadDatabase\.byQueue\)$'
+    Assert-Match $notes[1] '^statusApi: PCS\.WM\.I2\.PAYLOAD -> https://apim-tms-non-prod\.azure-api\.net/v1/Post/dp%2Finteractive%2FtransportLoadUpdates%2Fv1 \(config\.statusApi\.byQueue\)$'
+    # A template (blank host) is ignored; a filled-in entry on the message log would merge the same way.
+    $cfgT = Get-Content -Path (Join-Path $RepoRoot 'config.json') -Raw | ConvertFrom-Json
+    $cfgT.database.byQueue | Add-Member -NotePropertyName 'PCS.LA.I2.PAYLOAD' -NotePropertyValue ([pscustomobject]@{ type = 'mysql'; host = ''; port = 3306; databaseName = 'x'; user = 'u' })
+    Assert-True ([object]::ReferenceEquals($cfgT, (Resolve-HarnessConfigForQueue -Config $cfgT -Queue 'PCS.LA.I2.PAYLOAD'))) 'blank host = template = ignored'
+    $cfgT.database.byQueue.'PCS.LA.I2.PAYLOAD'.host = 'mh'
+    $rT = Resolve-HarnessConfigForQueue -Config $cfgT -Queue 'PCS.LA.I2.PAYLOAD'
+    Assert-Equal 'jdbc:mysql://mh:3306/x' (Get-DbJdbcUrl -Section $rT.database) 'filled in: merged, MySQL URL'
+    Assert-Equal '' ([string]$rT.database.serviceName) 'the Oracle service name blanked'
+    Assert-Equal ([string]$cfgT.database.javaExe) ([string]$rT.database.javaExe) 'an omitted key is inherited'
+    Assert-Equal 'ORAT' ([string]$cfgT.database.serviceName) 'original untouched'
+    # a statusApi entry counts as configured by its baseUrl (a queue of its own here - the WM entry is real now)
+    $cfgS = Get-Content -Path (Join-Path $RepoRoot 'config.json') -Raw | ConvertFrom-Json
+    $cfgS.statusApi.byQueue | Add-Member -NotePropertyName 'PCS.OTHER.QUEUE' -NotePropertyValue ([pscustomobject]@{ baseUrl = ''; environment = 'TS2' })
+    Assert-True (-not (Test-QueueSectionOverride -Config $cfgS -Queue 'PCS.OTHER.QUEUE' -Section 'statusApi')) 'blank baseUrl = template'
+    $cfgS.statusApi.byQueue.'PCS.OTHER.QUEUE'.baseUrl = 'https://ts2.example/ws'
+    $rS = Resolve-HarnessConfigForQueue -Config $cfgS -Queue 'PCS.OTHER.QUEUE'
+    Assert-Equal 'https://ts2.example/ws' ([string]$rS.statusApi.baseUrl) 'a filled-in status endpoint moves with the queue'
+    Assert-Equal 'TS2' ([string]$rS.statusApi.environment)
+    Assert-Equal ([string]$cfgS.statusApi.credentialTarget) ([string]$rS.statusApi.credentialTarget) 'the token target is inherited unless named'
+    Assert-True ($null -eq $rS.statusApi.PSObject.Properties['protocol']) 'and so is the protocol (none named = soap)'
+    Assert-Match (@(Get-QueueDbNotes -Config $cfgS -Queue 'PCS.OTHER.QUEUE') -join "`n") 'statusApi: PCS\.OTHER\.QUEUE -> https://ts2\.example/ws' 'and is announced'
+    # Get-DbPassword follows the merged section: env var <credentialTarget>_PASSWORD first.
+    $env:TMS_WM_DB_PASSWORD = 'from-env'
+    try { Assert-Equal 'from-env' (Get-DbPassword -Config ([pscustomobject]@{ database = $r.loadDatabase })) 'a TMS_WM_DB login reads TMS_WM_DB_PASSWORD' } finally { Remove-Item Env:TMS_WM_DB_PASSWORD -ErrorAction SilentlyContinue }
+    $env:TMS_DB_PASSWORD = 'pcs-env'
+    try { Assert-Equal 'pcs-env' (Get-DbPassword -Config $cfgQ) 'the PCS login still reads TMS_DB_PASSWORD' } finally { Remove-Item Env:TMS_DB_PASSWORD -ErrorAction SilentlyContinue }
+    # Get-ManifestQueues: distinct, first-seen order.
+    $rows = @([pscustomobject]@{ Queue = 'B' }, [pscustomobject]@{ Queue = 'A' }, [pscustomobject]@{ Queue = 'B' }, [pscustomobject]@{ Queue = '' })
+    Assert-Equal 'B;A' (@(Get-ManifestQueues -Rows $rows) -join ';')
+}
+
+It 'Verify-Ids checks each id in its queue''s database and Send-Payloads resolves the config once for the run''s queue' {
+    $v = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Verify-Ids.ps1'))
+    Assert-Match $v '\$queueById\[\$id\] = \$q' 'the manifest walk remembers each id''s queue'
+    Assert-Match $v 'Test-QueueSectionOverride -Config \$cfg -Queue \$q -Section ''database''' 'the PCS-side groups split only when the message log itself moves'
+    Assert-Match $v 'Test-QueueSectionOverride -Config \$cfg -Queue \$q -Section ''loadDatabase''' 'the TMS-side groups split only when the load side moves'
+    Assert-Match $v 'Get-LoadDbShipmentPresence -Settings \$ld -ShipmentNumbers \$tIds -Config \$tcfg' 'the TMS side asks the queue''s own TMS'
+    Assert-Match $v '\$qcfg = Resolve-HarnessConfigForQueue -Config \$cfg -Queue \$q' 'resolved per queue group'
+    Assert-Match $v 'Invoke-DbCheckJava -Config \$qcfg -HarnessRoot \$PSScriptRoot -Ids \$ids -Password \$pw' 'DbCheck runs against the queue''s database'
+    Assert-Match $v '\$pw = Get-DbPassword -Config \$qcfg' 'with that database''s own password chain'
+    Assert-Match $v 'set jdbcJar to the engine''s JDBC driver' 'a configured queue database without its driver is a clear error'
+    $t = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
+    Assert-Match $t '\$runQueues = @\(Get-ManifestQueues -Rows \$manifestAll\)' 'the run''s queues'
+    Assert-Match $t '\$cfg = \$resolved\[\$runQueues\[0\]\]' 'one queue: the resolved config replaces $cfg before any reader is built'
+    Assert-Match $t 'One run can use one database set - generate a run per queue' 'mixed queues with differing databases are refused with the remedy'
+    Assert-True ($t.IndexOf('$cfg = $resolved[$runQueues[0]]') -lt $t.IndexOf('New-LoadDbReaders -Config $cfg')) 'resolved before the readers'
+    # A queue with its own TMS but no status API of its own is called out (run-20260930-170417: three WM pushes, HTTP 200, nothing moved).
+    Assert-Match $t "Test-QueueSectionOverride -Config \`$cfg -Queue \`$runQueues\[0\] -Section 'loadDatabase'\) -and -not \(Test-QueueSectionOverride -Config \`$cfg -Queue \`$runQueues\[0\] -Section 'statusApi'\)" 'load side moved, status side did not'
+    Assert-Match $t 'STATUS PUSHES WILL NOT WORK ON THIS QUEUE' 'said under the header, highlighted'
+    Assert-Match $t 'pushed to a TMS that does not hold this load' 'and on every failed push'
+    # ... and such a push is not attempted at all (runs 170417 / 171821: 3 x 120 s of polling for a 2xx into the void)
+    Assert-Match $t "if \(\`$script:statusApiMismatch -and \`$required\.ToUpper\(\) -ne 'PLANNED'\) \{" 'fail fast for every status that needs a call'
+    Assert-Match $t "StatusReached = 'NOT PUSHED'; Ok = \`$false" 'recorded as NOT PUSHED, failed, with the load id'
+    Assert-True ($t.IndexOf("StatusReached = 'NOT PUSHED'") -lt $t.IndexOf('$sres = Set-ShipmentStatus -ShipmentNumber $ship -TargetStatus $required')) 'decided before the call'
+    Assert-True ($t.IndexOf('$cfg = $resolved[$runQueues[0]]') -lt $t.IndexOf('Get-StatusApiSettings -Config $cfg')) 'and before the status settings'
+    $lib = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'lib/Harness.Common.ps1'))
+    Assert-Match $lib '\$url = Get-DbJdbcUrl -Section \$db\s+\$cp  = @\(\$jar, \$classDir\)' 'DbCheck''s URL comes from the engine-aware builder'
+    Assert-True ($lib -notmatch 'jdbc:oracle:thin:@//\$\(\$db\.host\)') 'no hard-coded Oracle URL left on the DbCheck path'
+}

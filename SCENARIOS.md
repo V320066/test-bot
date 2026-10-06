@@ -65,14 +65,25 @@ promises):
   `setup_actions` - sent in the ADD phase as a round of their own after the
   ADD settle wait, **before the status push**, with the sheet's Action
   (MODIFY). That is every `DESTINATIONS` row (S28-S38, `setup_actions=
-  MODIFY`). The DD load-sequence row `S39_DD_LOAD_STOP_SEQUENCE` sends
-  EVERY MODIFY as setup (`-SetupAllOn`, default `*LOAD*SEQUENCE*`; owner,
-  2026-09-24 evening): ADD, stop 2, the setup gap, stop 3, then the push -
-  no MODIFY phase, the push and the facts after it are the result. The
-  sender sends the setups in rounds by kind with `timing.setupGapSeconds`
-  (60 since 2026-09-30; 30 before) between. The date policy lands where the sheet moves the pickup
-  pair, as before. (`S27_LOAD_SEQUENCE` had the same shape until
-  2026-09-29 - see "The Sheet1 sheet" below.)
+  MODIFY`) - **except the DD load-sequence row `S39_DD_LOAD_STOP_SEQUENCE`,
+  which is the NORMAL flow since 2026-09-30 evening** (owner: "send add
+  then do operational status change then send all the modify in modify
+  stage after operational change phase together with other modify"): ADD,
+  push, then MODIFY (stop 2, `LOAD_SEQ_130` 002) and MODIFY2 (stop 3, 003)
+  in the MODIFY rounds with the other cases, no setup message. The import
+  tool's `-NormalFlowOn` (default `*LOAD*SEQUENCE*`) gives a row that flow
+  by name on any sheet, whatever `-SetupWithAdd` / `-SetupAllOn` /
+  `-StopAddAction` say (NOTE in the report). From 2026-09-24 evening to
+  then it sent EVERY MODIFY as setup (`-SetupAllOn '*LOAD*SEQUENCE*'`,
+  now empty by default): ADD, stop 2, the setup gap, stop 3, then the push
+  - no MODIFY phase; the sender still sends setups in rounds by kind with
+  `timing.setupGapSeconds` (60 since 2026-09-30; 30 before) between, and
+  an all-setup case still gets its status after MODIFY at the end of the
+  MODIFY phase (2026-09-30). The date policy lands where the sheet moves
+  the pickup pair, as before. (`S27_LOAD_SEQUENCE` had the all-setup shape
+  until 2026-09-29 - see "The Sheet1 sheet" below.) What S39 tests at
+  TENDERED / TENDER_ACCEPTED is again "add stops to a tendered load" -
+  on 2026-09-22 and 2026-09-29 TMS never attached one; read, not judged.
   Without the switch you get the 2026-09-15 normal flow (second stop as an
   ordinary MODIFY after the push). `-StopAddAction ADD` stays off: it
   emits a new-stop MODIFY in `stop_add_actions` so the generator stamps
@@ -125,8 +136,8 @@ A full run is **87 test cases, 197 messages**.
 | 19 | `S19_PDRY_PULL_DATE` | pull-date policy (pickup dates today+2, times untouched) | TENDERED, TENDER_ACCEPTED | |
 | 20 | `S20_RDRY_PULL_DATE` | pull-date policy (pickup dates today+2, times untouched) | TENDERED, TENDER_ACCEPTED | |
 | 21 | `S21_PDRY_ADD_NEW_COMM_DRY_REFER` | adds reefer legs 3-4, commodity -> REEFER | TENDERED, TENDER_ACCEPTED | |
-| 22 | `S22_PDRY_SWAP_PDCN_REFER_DRY` (from sheet `Sheet1` since 2026-09-29, group `normal flow`) | **SYNTHETIC mirror of the new S23 pair**: single reefer PDCN ADD (commodity R / REEFER, `DPNY`); MODIFY: commodity D / DRY (`PPNN`), a dry leg added and the reefer leg cut to 1 unit; MODIFY2 empties the reefer leg | TENDERED, TENDER_ACCEPTED (inherited) | ADD, MODIFY, MODIFY2 - built by the harness from the S23 records at the owner's request ("is it possible to replicate this ... just tell how and then go") after the old real pair fell to OPEN; NOT a real export, replace it with one when there is one |
-| 23 | `S23_PDRY_SWAP_PDCN_DRY_REFER` (from sheet `Sheet1` since 2026-09-29, group `normal flow`) | single dry PDCN ADD; MODIFY: commodity D -> R (`REEFER`), two reefer legs; MODIFY2 empties the second | TENDERED, TENDER_ACCEPTED (inherited from the replaced row - the Sheet1 cell is `.`; owner: "i dont want pdry in open and planned") | ADD, MODIFY, MODIFY2 - the owner's replacement pair after the old one fell to OPEN at TENDERED / TENDER_ACCEPTED (TMS re-rated, carrier dropped, `run-20260929-134558`); the same TMS behaviour is the thing under test |
+| 22 | `S22_PDRY_SWAP_PDCN_REFER_DRY` (from sheet `Sheet1` since 2026-09-29, group `normal flow`) | **SYNTHETIC mirror of the new S23 pair**: single reefer PDCN ADD (commodity R / REEFER, `DPNY`); MODIFY: commodity D / DRY (`PPNN`), a dry leg added and the reefer leg cut to 1 unit; MODIFY2 empties the reefer leg; origin BLDV -> 21200 on every message (lane rule, 2026-09-30) | TENDERED, TENDER_ACCEPTED (inherited) | ADD, MODIFY, MODIFY2 - built by the harness from the S23 records at the owner's request ("is it possible to replicate this ... just tell how and then go") after the old real pair fell to OPEN; NOT a real export, replace it with one when there is one |
+| 23 | `S23_PDRY_SWAP_PDCN_DRY_REFER` (from sheet `Sheet1` since 2026-09-29, group `normal flow`) | single dry PDCN ADD; MODIFY: commodity D -> R (`REEFER`), two reefer legs; MODIFY2 empties the second; origin BLDV -> 21200 on every message (lane rule, 2026-09-30) | TENDERED, TENDER_ACCEPTED (inherited from the replaced row - the Sheet1 cell is `.`; owner: "i dont want pdry in open and planned") | ADD, MODIFY, MODIFY2 - the owner's replacement pair after the old one fell to OPEN at TENDERED / TENDER_ACCEPTED (TMS re-rated, carrier dropped, `run-20260929-134558`); the same TMS behaviour is the thing under test |
 | 24 | `S24_PDRY_DELETE_REFER_LEGS_COMM_DRY` | 4 legs -> 2 dry legs, REEFER -> DRY | TENDERED, TENDER_ACCEPTED | |
 | 25 | `S25_PDRY_DELETE_DRY_LEGS_COMM_REFER` | dry legs 3-4 emptied | TENDERED, TENDER_ACCEPTED | MODIFY from a different shipment |
 | 26 | `S26_ADD_USING_MODIFY` | **MODIFY only** for a never-added id | PLANNED | owner: the desired outcome is that the shipment gets created with NO load id; no status push, the after-MODIFY status read is the observation |
@@ -259,7 +270,9 @@ A third data sheet, `Sheet1`, same columns. The import tool reads it when
 the workbook has it (`-NormalFlowSheets`, default `Sheet1`, group `normal
 flow`) and its rows are ALWAYS the normal flow: ADD, status push, then the
 MODIFY(s) in the MODIFY phase - `-SetupWithAdd`, `-SetupAllOn` and
-`-StopAddAction` do not apply, and the report says so in a NOTE. Dates
+`-StopAddAction` do not apply, and the report says so in a NOTE (a row
+named `*LOAD*SEQUENCE*` on ANY sheet gets the same flow by name since
+2026-09-30 evening, `-NormalFlowOn`). Dates
 follow the FILL IN HERE rules (ADD dates kept, no sheet offsets). **A
 Sheet1 row whose `test_name` matches a row on an earlier sheet REPLACES
 that row** - same id, same position in the CSV, the earlier row dropped
@@ -339,3 +352,29 @@ registry does not (see above).
   reproduced as given.
 - **PDCN legs 3 and 4 are empty on some shipments**, so item count varies.
   The empty-slot shape is nine spaces, `000000000000.00000000`, one space.
+
+## The PDRY lane and the manual step at the gate (owner, 2026-09-30)
+
+"For S22 and S23 related to PDRY we need to make sure the origin is BLDV
+and destination is 21200 always - it needs that particular combination
+only." The import tool's `-LaneRules` (default `'*PDRY*'` -> `ORIGIN_1` /
+`ORIGIN_2` `BLDV`, `CODE_217` `BV`, `DESTINATION` `21200`) forces those
+fields onto EVERY message of a row whose test_name matches, before the
+diffs, so the ADD carries them and no MODIFY undoes them; a NOTE in the
+import report says so. The five other PDRY rows on `FILL IN HERE` (S17,
+S19, S21, S24, S25) already had that lane from the sheet - real PDRY
+traffic is `BLDV -> 21200` (CONTEXT.md) - so only the Sheet1 pair (S23) and
+its synthetic mirror (S22), which sat on the baseline origin FCL, changed.
+`-LaneRules @{}` turns it off.
+
+"If this test case is involved - single test or regression - put a note to
+change the carrier to SCDS and service id to P-DRY after the operational
+status change phase where you usually stop - make it highlighted."
+`config.manualSteps.afterStatusPush` holds the rule (`match` `*PDRY*`,
+`step` "Change the CARRIER to SCDS and the SERVICE ID to P-DRY on these
+loads in TMS, then continue"). At the end of the ADD phase - after the
+pushes, where the UI's gate stops - `Send-Payloads` prints the matched
+steps as a framed banner (yellow on dark red) listing every matching case
+with its shipment id and load id; the UI shows the same banner in the log,
+a red notice above the gate and a red gate checkbox reading "I have done
+the MANUAL STEP above ...". Nothing appears on a run without such a case.

@@ -13,7 +13,7 @@
 
 # Session-only cache for the interactively-prompted DB password (StrictMode
 # requires it to exist before first read). In memory only - never on disk.
-$script:HarnessDbPassword = $null
+$script:HarnessDbPasswords = $null   # credentialTarget -> password typed this process (Get-DbPassword)
 
 # ---------------------------------------------------------------- file run log
 # One line per MQ put (with the returned message id) and per DB query, under
@@ -880,6 +880,193 @@ function Send-MqPayload {
 }
 
 # ---------------------------------------------------------------- Oracle
+# ---------------------------------------------------------------- databases by engine and by queue (2026-09-30)
+# Two engines: Oracle (both shipped sections) and MySQL (owner, 2026-09-30:
+# "when we use PCS.WM.I2.PAYLOAD ... whenever i use this queue i want to use
+# this db ... its a mysql login"). A section - config.database or
+# config.loadDatabase - carries `type` (oracle, the default, or mysql) and a
+# `byQueue` map: queue NAME -> the keys that differ for that queue. Whoever
+# knows the run's queue resolves the config through
+# Resolve-HarnessConfigForQueue first; every reader below then sees a plain
+# section and never needs to know. The Java side needs no change: JDBC 4
+# drivers self-register from the jar on the classpath, and DbCheck /
+# DbQuery only ever run generic SQL through DriverManager.
+function Get-DbType {
+    # oracle (default) or mysql, lower-case; anything else is refused.
+    param($Db)
+    $t = ''
+    if ($Db) {
+        $p = $Db.PSObject.Properties['type']
+        if ($p -and $p.Value) { $t = ([string]$p.Value).Trim().ToLower() }
+    }
+    if (-not $t) { $t = 'oracle' }
+    if ($t -eq 'mssql') { $t = 'sqlserver' }
+    if (@('oracle', 'mysql', 'sqlserver') -notcontains $t) { throw "database type '$t' is not supported - oracle, sqlserver or mysql" }
+    return $t
+}
+
+function Get-DbJdbcUrl {
+    <#
+        The JDBC URL for a database section (config.database,
+        config.loadDatabase, or one of them with a byQueue override merged in):
+            oracle, SID       jdbc:oracle:thin:@host:port:SID
+            oracle, service   jdbc:oracle:thin:@//host:port/service
+            mysql             jdbc:mysql://host:port/databaseName[?jdbcParams]
+        Exactly one of sid / serviceName for Oracle; databaseName for MySQL
+        (port 3306 when absent). jdbcParams is appended verbatim after '?'
+        (e.g. useSSL=false&serverTimezone=UTC).
+    #>
+    param([Parameter(Mandatory = $true)]$Section)
+    function Get-P([string]$n, $d) {
+        $p = $Section.PSObject.Properties[$n]
+        if ($p -and $null -ne $p.Value -and "$($p.Value)" -ne '') { return $p.Value }
+        return $d
+    }
+    $type = Get-DbType $Section
+    $hostName = [string](Get-P 'host' '')
+    if (-not $hostName) { throw 'database host is empty' }
+    if ($type -eq 'sqlserver') {
+        # Reached through .NET SqlClient (no driver jar, no JVM); this URL
+        # names the target in logs and console lines the same way as the rest.
+        $port = [int](Get-P 'port' 1433)
+        $name = [string](Get-P 'databaseName' '')
+        if (-not $name) { throw "a sqlserver database needs databaseName for $hostName" }
+        return "jdbc:sqlserver://${hostName}:${port};databaseName=${name}"
+    }
+    if ($type -eq 'mysql') {
+        $port = [int](Get-P 'port' 3306)
+        $name = [string](Get-P 'databaseName' '')
+        if (-not $name) { throw "a mysql database needs databaseName (the schema the tables live in) for $hostName" }
+        $url = "jdbc:mysql://${hostName}:${port}/${name}"
+        $params = [string](Get-P 'jdbcParams' '')
+        if ($params) { $url += '?' + $params.TrimStart('?') }
+        return $url
+    }
+    $port = [int](Get-P 'port' 1521)
+    $sid  = [string](Get-P 'sid' '')
+    $svc  = [string](Get-P 'serviceName' '')
+    if ($sid -and $svc) { throw "set EITHER sid OR serviceName, not both (sid='$sid', serviceName='$svc')" }
+    if (-not $sid -and -not $svc) { throw "needs a sid or a serviceName for $hostName" }
+    if ($sid) { return "jdbc:oracle:thin:@${hostName}:${port}:${sid}" }
+    return "jdbc:oracle:thin:@//${hostName}:${port}/${svc}"
+}
+
+function Get-DbJdbcJar {
+    # The driver jar of a section: `jdbcJar` (any engine - MySQL Connector/J
+    # for a mysql section) first, then `oracleJdbcJar`, the historical key.
+    param($Db)
+    if (-not $Db) { return '' }
+    foreach ($n in 'jdbcJar', 'oracleJdbcJar') {
+        $p = $Db.PSObject.Properties[$n]
+        if ($p -and $p.Value) { return [string]$p.Value }
+    }
+    return ''
+}
+
+function Format-DbTarget {
+    # "mysql WM_RO@host:3306/pcs_wm" - for console lines, never with a password.
+    param($Db)
+    if (-not $Db) { return '' }
+    $type = 'oracle'; try { $type = Get-DbType $Db } catch { }
+    $u = ''; $p = $Db.PSObject.Properties['user']; if ($p) { $u = [string]$p.Value }
+    $url = ''; try { $url = Get-DbJdbcUrl -Section $Db } catch { $url = '(incomplete)' }
+    return ('{0} {1}@{2}' -f $type, $u, ($url -replace '^jdbc:(oracle:thin:@(//)?|mysql://|sqlserver://)', '' -replace ';databaseName=', '/'))
+}
+
+function Resolve-HarnessConfigForQueue {
+    <#
+        The config as it applies to ONE queue. For each of config.database and
+        config.loadDatabase, a `byQueue` entry whose name is the queue (exact,
+        case-insensitive) and whose `host` is filled in is merged over the
+        section - every non-underscore key of the entry replaces the
+        section's; when the entry names a `type`, the other engine's
+        addressing keys (sid / serviceName / databaseName) it does not name
+        are blanked so an Oracle SID never leaks into a MySQL URL. An entry
+        with a blank host is a template, not a configuration, and is
+        ignored. Returns the ORIGINAL object when nothing applies, else a
+        shallow copy whose overridden sections are copies too, stamped
+        `_resolvedForQueue`. Callers that know the run's queue (Send-Payloads,
+        Verify-Ids) call this once; everything downstream sees a plain section.
+    #>
+    param([Parameter(Mandatory = $true)]$Config, [string]$Queue)
+    if (-not $Queue) { return $Config }
+    $clone = $null
+    $matchedName = $Queue   # stamped as the entry spells it, whatever case the caller used
+    foreach ($section in 'database', 'loadDatabase', 'statusApi') {
+        $sp = $Config.PSObject.Properties[$section]
+        if (-not $sp -or -not $sp.Value) { continue }
+        $bq = $sp.Value.PSObject.Properties['byQueue']
+        if (-not $bq -or -not $bq.Value) { continue }
+        foreach ($entry in $bq.Value.PSObject.Properties) {
+            if ($entry.Name -like '_*') { continue }
+            if ([string]$entry.Name -ne $Queue) { continue }
+            $ov = $entry.Value
+            if (-not $ov) { continue }
+            # configured = a host (a database) or a baseUrl (the status API); else a template
+            $hp = $ov.PSObject.Properties['host']
+            if (-not ($hp -and "$($hp.Value)".Trim())) { $hp = $ov.PSObject.Properties['baseUrl'] }
+            if (-not ($hp -and "$($hp.Value)".Trim())) { continue }
+            if ($null -eq $clone) { $clone = $Config.PSObject.Copy() }
+            $matchedName = [string]$entry.Name
+            $sec = $sp.Value.PSObject.Copy()
+            foreach ($prop in $ov.PSObject.Properties) {
+                if ($prop.Name -like '_*') { continue }
+                if ($sec.PSObject.Properties[$prop.Name]) { $sec.PSObject.Properties[$prop.Name].Value = $prop.Value }
+                else { $sec | Add-Member -NotePropertyName $prop.Name -NotePropertyValue $prop.Value }
+            }
+            if ($ov.PSObject.Properties['type']) {
+                foreach ($k in 'sid', 'serviceName', 'databaseName') {
+                    if (-not $ov.PSObject.Properties[$k] -and $sec.PSObject.Properties[$k]) { $sec.PSObject.Properties[$k].Value = '' }
+                }
+            }
+            $clone.PSObject.Properties[$section].Value = $sec
+        }
+    }
+    if ($null -eq $clone) { return $Config }
+    $clone | Add-Member -NotePropertyName '_resolvedForQueue' -NotePropertyValue $matchedName -Force
+    return $clone
+}
+
+function Get-QueueDbNotes {
+    # One console line per section a queue overrides: "database: PCS.WM.I2.PAYLOAD -> mysql u@h:p/db (config.database.byQueue)". Empty when none.
+    param([Parameter(Mandatory = $true)]$Config, [string]$Queue)
+    $r = Resolve-HarnessConfigForQueue -Config $Config -Queue $Queue
+    if (-not $r.PSObject.Properties['_resolvedForQueue']) { return @() }
+    $out = @()
+    foreach ($section in 'database', 'loadDatabase', 'statusApi') {
+        $before = $Config.PSObject.Properties[$section]; $after = $r.PSObject.Properties[$section]
+        if ($before -and $after -and -not [object]::ReferenceEquals($before.Value, $after.Value)) {
+            $target = ''
+            if ($section -eq 'statusApi') { $bp = $after.Value.PSObject.Properties['baseUrl']; if ($bp) { $target = [string]$bp.Value } }
+            else { $target = Format-DbTarget $after.Value }
+            $out += ('{0}: {1} -> {2} (config.{0}.byQueue)' -f $section, $Queue, $target)
+        }
+    }
+    return @($out)
+}
+
+function Test-QueueSectionOverride {
+    # Does THIS section (database / loadDatabase / statusApi) change for the
+    # queue? Verify-Ids groups its PCS-side ids by this for `database` and its
+    # TMS-side ids by this for `loadDatabase`, so a queue whose load side
+    # moved does not needlessly split the message-log check.
+    param([Parameter(Mandatory = $true)]$Config, [string]$Queue, [Parameter(Mandatory = $true)][string]$Section)
+    if (-not $Queue) { return $false }
+    $r = Resolve-HarnessConfigForQueue -Config $Config -Queue $Queue
+    if (-not $r.PSObject.Properties['_resolvedForQueue']) { return $false }
+    $b = $Config.PSObject.Properties[$Section]; $a = $r.PSObject.Properties[$Section]
+    if (-not $b -or -not $a) { return $false }
+    return (-not [object]::ReferenceEquals($b.Value, $a.Value))
+}
+
+function Get-ManifestQueues {
+    # The distinct queue names of a run's manifest rows, in first-seen order.
+    param([object[]]$Rows = @())
+    $seen = @{}; $out = @()
+    foreach ($r in @($Rows)) { $q = [string](Get-RowValue $r 'Queue'); if ($q -and -not $seen.ContainsKey($q)) { $seen[$q] = $true; $out += $q } }
+    return @($out)
+}
+
 function Get-OracleTableRef {
     param($Config)
     $db = $Config.database
@@ -925,7 +1112,7 @@ function Get-OfflineIdSql {
 function Test-DbCheckAvailable {
     # True when the JDBC path is fully wired: driver jar + DbCheck.class.
     param($Config, [string]$HarnessRoot)
-    $jar = [string]$Config.database.oracleJdbcJar
+    $jar = Get-DbJdbcJar $Config.database
     if (-not $jar) { return $false }
     if (-not (Test-Path $jar)) { return $false }
     $classDir = Resolve-HarnessPath -HarnessRoot $HarnessRoot -Path ([string]$Config.transportPaths.javaClassDir)
@@ -937,15 +1124,15 @@ function Invoke-DbCheckJava {
     # The password travels via stdin, never the command line.
     param($Config, [string]$HarnessRoot, [string[]]$Ids, [string]$Password)
     $db = $Config.database
-    $jar = [string]$db.oracleJdbcJar
-    if (-not (Test-Path $jar)) { throw "database.oracleJdbcJar not found: $jar" }
+    $jar = Get-DbJdbcJar $db
+    if (-not $jar -or -not (Test-Path $jar)) { throw "database.jdbcJar / oracleJdbcJar not found: '$jar'" }
     $javaExe = [string]$Config.transportPaths.javaExe
     if ($db.javaExe) { $javaExe = [string]$db.javaExe }   # ojdbc8+ needs Java 8+
     $classDir = Resolve-HarnessPath -HarnessRoot $HarnessRoot -Path ([string]$Config.transportPaths.javaClassDir)
     if (-not (Test-Path (Join-Path $classDir 'DbCheck.class'))) {
         throw "DbCheck.class missing from $classDir - run .\Install-DbCheck.ps1"
     }
-    $url = "jdbc:oracle:thin:@//$($db.host):$($db.port)/$($db.serviceName)"
+    $url = Get-DbJdbcUrl -Section $db
     $cp  = @($jar, $classDir) -join [System.IO.Path]::PathSeparator
     $table  = Get-OracleTableRef -Config $Config
     $column = [string]$db.legacyIdColumn
@@ -1140,7 +1327,12 @@ $HarnessStatusResultColumns = @('TimestampUtc', 'RunId', 'ScenarioId', 'TestCase
                                 # the carrier, the service it was rated to (SRVC_CD, the 'service
                                 # id' the owner reads in TMS), NUM_STOP, and the shipment's legs
                                 # (SHPM_T rows). Read, never judged; blank when not configured.
-                                'CarrierCode', 'ServiceCode', 'Stops', 'Legs')
+                                'CarrierCode', 'ServiceCode', 'Stops', 'Legs',
+                                # 2026-09-30 (owner): what the case CHANGES, as TMS holds it - only
+                                # the groups this scenario touches (alc flag, origin, destination
+                                # per leg, pickup / delivery windows, commodity + service, weight),
+                                # one cell, comma-separated. See config.loadDatabase.changeFacts.
+                                'Changes')
 
 # status-after-modify.csv, written per test case by Send-Payloads once the
 # case's LAST MODIFY has gone out, read by Publish-RunReport. An OBSERVATION:
@@ -1153,7 +1345,9 @@ $HarnessAfterModifyColumns = @('TimestampUtc', 'RunId', 'ScenarioId', 'TestCaseI
                                'Ok', 'ObservedMs', 'Polls', 'Error',
                                # Same four facts as status-results.csv, read after the MODIFYs:
                                # this is where 'the second leg was not created' shows as Legs=1.
-                               'CarrierCode', 'ServiceCode', 'Stops', 'Legs')
+                               'CarrierCode', 'ServiceCode', 'Stops', 'Legs',
+                               # and the same "what changed" groups, read after the MODIFYs.
+                               'Changes')
 
 # The REGRESSION CSV the owner reviews (owner spec 2026-09-03): one file per
 # run under reporting.regressionCsvDir, named by the date and time the ADD
@@ -1168,7 +1362,14 @@ $HarnessRegressionCsvColumns = @('TestCase', 'TestName', 'ShipmentId', 'LoadId',
                                  # again after the MODIFYs - the owner's "which service id" and "was
                                  # the second leg created" questions, answered from the database.
                                  'CarrierAfterAdd', 'ServiceAfterAdd', 'LegsAfterAdd',
+                                 # 2026-09-30 (owner): "so we know in non alc test case alc will
+                                 # change from N to Y, origin the origin will change ..." - the
+                                 # fields this case changes, read from TMS after the push and
+                                 # again after the MODIFYs, one cell each, only the groups the
+                                 # scenario touches (config.loadDatabase.changeFacts).
+                                 'ChangesAfterAdd',
                                  'StatusAfterModify', 'CarrierAfterModify', 'ServiceAfterModify', 'LegsAfterModify',
+                                 'ChangesAfterModify',
                                  'PassFail', 'Notes')
 
 function Write-CsvFile {
@@ -1194,6 +1395,60 @@ function Write-CsvFile {
     [System.IO.File]::WriteAllText($tmp, (($lines -join [Environment]::NewLine) + [Environment]::NewLine), $utf8)
     if (Test-Path $Path) { Remove-Item -Path $Path -Force }
     Move-Item -Path $tmp -Destination $Path -Force
+}
+
+# ---------------------------------------------------------------- manual steps at the gate
+function Get-ManualSteps {
+    <#
+        The steps the OPERATOR must do by hand after the status pushes and
+        before the MODIFYs - config.manualSteps.afterStatusPush (owner,
+        2026-09-30: the PDRY rows need the carrier set to SCDS and the
+        service id to P-DRY in TMS once the operational status is in). Each
+        entry has a wildcard `match` (tried against the scenario id and the
+        test name) and a `step`. Returns one record per step that at least one
+        of $Cases matches, with those cases; $Cases carry ScenarioId, Name,
+        TestCaseId, LegacyShipNum, SystemLoadId. Empty when nothing is
+        configured or nothing matches - the common run.
+    #>
+    param([Parameter(Mandatory = $true)]$Config, [object[]]$Cases = @())
+    $out = @()
+    $ms = $Config.PSObject.Properties['manualSteps']
+    if (-not ($ms -and $ms.Value -and $ms.Value.PSObject.Properties['afterStatusPush'])) { return @() }
+    foreach ($entry in @($ms.Value.afterStatusPush)) {
+        if ($null -eq $entry) { continue }
+        $pat = (Get-RowValue $entry 'match').Trim()
+        $step = (Get-RowValue $entry 'step').Trim()
+        if (-not $pat -or -not $step) { continue }
+        $hits = @()
+        foreach ($c in @($Cases)) {
+            if ($null -eq $c) { continue }
+            if ((Get-RowValue $c 'ScenarioId') -like $pat -or (Get-RowValue $c 'Name') -like $pat) { $hits += $c }
+        }
+        if ($hits.Count -gt 0) { $out += [pscustomobject]@{ Match = $pat; Step = $step; Cases = @($hits) } }
+    }
+    return @($out)
+}
+
+function Format-ManualStepBanner {
+    <#
+        The gate banner for Get-ManualSteps' result, as lines: a framed,
+        upper-case block naming each step and every case it applies to (test
+        case, shipment id, load id). Plain text, so it reads the same in the
+        console (Send-Payloads colours it) and in the UI's log pane.
+    #>
+    param([object[]]$Steps = @())
+    if (@($Steps).Count -eq 0) { return @() }
+    $bar = '!' * 78
+    $lines = @($bar, '!!  MANUAL STEP BEFORE SEND MODIFY - DO THIS IN TMS NOW, THEN CONTINUE', $bar)
+    foreach ($st in @($Steps)) {
+        $lines += ('!!  ' + ([string]$st.Step).ToUpperInvariant())
+        foreach ($c in @($st.Cases)) {
+            $load = (Get-RowValue $c 'SystemLoadId'); if (-not $load) { $load = '?' }
+            $lines += ('!!    {0,-40} ship {1}  load {2}' -f (Get-RowValue $c 'TestCaseId'), (Get-RowValue $c 'LegacyShipNum'), $load)
+        }
+    }
+    $lines += $bar
+    return @($lines)
 }
 
 function Update-RegressionCsv {
@@ -1405,20 +1660,27 @@ function Get-DbPassword {
     #   3. Interactive prompt, cached in memory for this process only
     # The password is never written to disk and never logged. Explicit
     # -DbPassword parameters bypass this entirely (call sites check first).
+    # Since 2026-09-30 a byQueue override may name its own credentialTarget
+    # (the WM queue's MySQL login): the environment variable is then
+    # <credentialTarget>_PASSWORD (TMS_DB -> TMS_DB_PASSWORD, as ever) and
+    # the in-memory prompt cache is per target, so two logins in one
+    # process are never confused.
     param($Config)
-    $envPw = [Environment]::GetEnvironmentVariable('TMS_DB_PASSWORD')
-    if ($envPw) { return $envPw }
     $target = 'TMS_DB'
     if ($Config) {
         $p = $Config.database.PSObject.Properties['credentialTarget']
         if ($p -and $p.Value) { $target = [string]$p.Value }
     }
+    $envPw = [Environment]::GetEnvironmentVariable("${target}_PASSWORD")
+    if ($envPw) { return $envPw }
     $credPw = Get-CredManPassword -Target $target
     if ($credPw) { return $credPw }
-    if ($null -eq $script:HarnessDbPassword) {
-        $script:HarnessDbPassword = Get-DbPasswordInteractive -User ([string]$Config.database.user)
+    if ($null -eq $script:HarnessDbPasswords) { $script:HarnessDbPasswords = @{} }
+    if (-not $script:HarnessDbPasswords.ContainsKey($target)) {
+        $who = ''; if ($Config) { $who = [string]$Config.database.user }
+        $script:HarnessDbPasswords[$target] = Get-DbPasswordInteractive -User ("$who ($target, $(Format-DbTarget $Config.database))")
     }
-    return $script:HarnessDbPassword
+    return $script:HarnessDbPasswords[$target]
 }
 
 # ---------------------------------------------------------------- load database (TMS)
@@ -1466,21 +1728,22 @@ function Get-LoadDbSettings {
 
     $hostName = [string](Get-LdProp $s 'host' '')
     if (-not $hostName) { return $null }
-    $port = [int](Get-LdProp $s 'port' 1521)
+    $type = Get-DbType $s
+    $port = [int](Get-LdProp $s 'port' $(if ($type -eq 'mysql') { 3306 } elseif ($type -eq 'sqlserver') { 1433 } else { 1521 }))
+    $dbName = [string](Get-LdProp $s 'databaseName' '')
     $sid  = [string](Get-LdProp $s 'sid' '')
     $svc  = [string](Get-LdProp $s 'serviceName' '')
-    if ($sid -and $svc) { throw "config.${Section}: set EITHER sid OR serviceName, not both (sid='$sid', serviceName='$svc')" }
-    if (-not $sid -and -not $svc) { throw "config.${Section}: needs a sid or a serviceName for $hostName" }
     $user = [string](Get-LdProp $s 'user' '')
     if (-not $user) { throw "config.$Section.user is empty" }
-    if ($sid) { $url = "jdbc:oracle:thin:@${hostName}:${port}:${sid}" }
-    else      { $url = "jdbc:oracle:thin:@//${hostName}:${port}/${svc}" }
+    # oracle by SID or service, mysql by databaseName (Get-DbJdbcUrl, 2026-09-30)
+    try { $url = Get-DbJdbcUrl -Section $s } catch { throw "config.${Section}: $($_.Exception.Message)" }
 
-    $jar     = [string](Get-LdProp $s 'oracleJdbcJar' '')
+    $jar     = Get-DbJdbcJar $s
     $javaExe = [string](Get-LdProp $s 'javaExe' '')
     $pcs = $Config.PSObject.Properties['database']
     if ($pcs -and $pcs.Value) {
-        if (-not $jar)     { $jar     = [string](Get-LdProp $pcs.Value 'oracleJdbcJar' '') }
+        # the PCS section's driver only fits the same engine
+        if (-not $jar -and (Get-DbType $pcs.Value) -eq $type) { $jar = Get-DbJdbcJar $pcs.Value }
         if (-not $javaExe) { $javaExe = [string](Get-LdProp $pcs.Value 'javaExe' '') }
     }
     $tp = $Config.PSObject.Properties['transportPaths']
@@ -1515,25 +1778,52 @@ function Get-LoadDbSettings {
     $factsSql = [string](Get-LdProp $q 'loadFactsSql' '')
     $legsSql  = [string](Get-LdProp $q 'legsSql' '')
     $legsFmt  = [string](Get-LdProp $s 'legsKeyFormat' '')
+    # The per-leg DETAILS (2026-09-30, owner: "add rows in the result doc
+    # of what changed"): one SHPM_T row per leg with the columns the
+    # changeFacts groups name (origin, destination, pickup / delivery
+    # windows, commodity, weight, alc flag ...). Same LIKE key as legsSql.
+    $legDetailsSql = [string](Get-LdProp $q 'legDetailsSql' '')
     if ($legsSql -and -not $legsFmt) { throw "config.$Section.legsKeyFormat is needed with queries.legsSql (e.g. S{SHIPMENT_ID}_%)" }
+    if ($legDetailsSql -and -not $legsFmt) { throw "config.$Section.legsKeyFormat is needed with queries.legDetailsSql (e.g. S{SHIPMENT_ID}_%)" }
     if ($legsFmt -and $legsFmt -notmatch '\{SHIPMENT_ID\}') { throw "config.$Section.legsKeyFormat must contain {SHIPMENT_ID} - got '$legsFmt'" }
     foreach ($pair in @(@('loadIdSql', $loadIdSql), @('statusSql', $statusSql), @('carrierSql', $carrierSql),
-                        @('loadFactsSql', $factsSql), @('legsSql', $legsSql))) {
+                        @('loadFactsSql', $factsSql), @('legsSql', $legsSql), @('legDetailsSql', $legDetailsSql))) {
         if ($pair[1] -and (([regex]::Matches($pair[1], '\?')).Count -ne 1)) {
             throw "config.$Section.queries.$($pair[0]) must contain exactly one '?' bind - got: $($pair[1])"
+        }
+    }
+    # changeFacts: the groups of harness record fields and the TMS columns
+    # that show them - what the "Changes" cells are built from. Each entry:
+    # label, fields (record field names), legColumns (columns of a
+    # legDetailsSql row), loadFacts (Carrier / Service / Stops of the load).
+    $changeFacts = @()
+    if ($s.PSObject.Properties['changeFacts'] -and $s.changeFacts) {
+        foreach ($g in @($s.changeFacts)) {
+            if ($null -eq $g) { continue }
+            $label = [string](Get-LdProp $g 'label' '')
+            if (-not $label) { throw "config.$Section.changeFacts: every group needs a label" }
+            $fields = @(); if ($g.PSObject.Properties['fields']) { $fields = @($g.fields | ForEach-Object { [string]$_ } | Where-Object { $_ }) }
+            if ($fields.Count -eq 0) { throw "config.$Section.changeFacts '$label' names no fields" }
+            $legCols = @(); if ($g.PSObject.Properties['legColumns']) { $legCols = @($g.legColumns | ForEach-Object { [string]$_ } | Where-Object { $_ }) }
+            $loadFacts = @(); if ($g.PSObject.Properties['loadFacts']) { $loadFacts = @($g.loadFacts | ForEach-Object { [string]$_ } | Where-Object { $_ }) }
+            foreach ($lf in $loadFacts) { if (@('Carrier', 'Service', 'Stops') -notcontains $lf) { throw "config.$Section.changeFacts '$label': loadFacts must be Carrier / Service / Stops - got '$lf'" } }
+            if ($legCols.Count -eq 0 -and $loadFacts.Count -eq 0) { throw "config.$Section.changeFacts '$label' names neither legColumns nor loadFacts" }
+            $changeFacts += [pscustomobject]@{ Label = $label; Fields = $fields; LegColumns = $legCols; LoadFacts = $loadFacts }
         }
     }
 
     return [pscustomobject]@{
         Section           = $Section
+        Type              = $type
         Host              = $hostName
         Port              = $port
         Sid               = $sid
         ServiceName       = $svc
+        DatabaseName      = $dbName
         User              = $user
         JdbcUrl           = $url
         CredentialTarget  = [string](Get-LdProp $s 'credentialTarget' 'TMS_LOAD_DB')
-        EnvVar            = 'TMS_LOAD_DB_PASSWORD'
+        EnvVar            = ([string](Get-LdProp $s 'credentialTarget' 'TMS_LOAD_DB') + '_PASSWORD')
         OracleJdbcJar     = $jar
         JavaExe           = $javaExe
         LoadObject        = $obj
@@ -1548,6 +1838,8 @@ function Get-LoadDbSettings {
         LoadFactsSql      = $factsSql
         LegsSql           = $legsSql
         LegsKeyFormat     = $legsFmt
+        LegDetailsSql     = $legDetailsSql
+        ChangeFacts       = $changeFacts
         # Enough is known to build the two queries every status push needs.
         SchemaKnown       = [bool]($loadIdSql -and $statusSql)
     }
@@ -1616,10 +1908,121 @@ function Resolve-DbQueryProgram {
     return $null
 }
 
+# ---------------------------------------------------------------- SQL Server through .NET SqlClient (2026-09-30)
+# The WM route's TMS is Azure SQL Database (owner, 2026-09-30: the
+# bg18ts2tmdb login - "i am using microsoft sql server to access this -
+# authentication using SQL SERVER Authentication"). PowerShell 5.1 already
+# carries System.Data.SqlClient, so a `type: sqlserver` section needs no
+# driver jar and no JVM: the same COLS / ROW / END protocol DbQuery speaks is
+# produced here and parsed by ConvertFrom-DbQueryOutput, the "server" is one
+# open SqlConnection for the run, and every reader above is unchanged.
+$script:HarnessSqlClientMaxRows = 5000   # DbQuery.MAX_ROWS - same cap, same TRUNCATED line
+
+function Get-SettingsDbType {
+    # The engine of a Get-LoadDbSettings result (older callers' objects may lack Type).
+    param($Settings)
+    if ($Settings -and $Settings.PSObject.Properties['Type'] -and $Settings.Type) { return [string]$Settings.Type }
+    return 'oracle'
+}
+
+function Get-SqlClientConnectionString {
+    # Encrypted, read-only intent, SQL Server authentication. The password is
+    # inside the string, which is why the string itself is never logged.
+    param([Parameter(Mandatory = $true)] $Settings, [Parameter(Mandatory = $true)][string] $Password)
+    $b = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+    $b['Data Source'] = ('tcp:{0},{1}' -f $Settings.Host, $Settings.Port)
+    $b['Initial Catalog'] = [string]$Settings.DatabaseName
+    $b['User ID'] = [string]$Settings.User
+    $b['Password'] = $Password
+    $b['Encrypt'] = $true
+    $b['TrustServerCertificate'] = $false
+    $b['Connect Timeout'] = 30
+    $b['ApplicationIntent'] = 'ReadOnly'
+    $b['Application Name'] = 'MQ regression harness (read-only)'
+    return $b.ConnectionString
+}
+
+function New-SqlServerConnection {
+    param([Parameter(Mandatory = $true)] $Settings, [string] $Password = '')
+    $pw = Get-LoadDbPassword -Settings $Settings -Password $Password
+    $c = New-Object System.Data.SqlClient.SqlConnection (Get-SqlClientConnectionString -Settings $Settings -Password $pw)
+    $c.Open()
+    return $c
+}
+
+function ConvertTo-SqlServerParameterSql {
+    # DbQuery binds '?' by position; SqlClient wants named parameters. Each
+    # '?' becomes @p0, @p1, ... in order. The shipped queries carry no '?'
+    # inside a literal, so a plain left-to-right walk is exact.
+    param([Parameter(Mandatory = $true)][string] $Sql)
+    $sb = New-Object System.Text.StringBuilder
+    $n = 0
+    foreach ($ch in $Sql.ToCharArray()) {
+        if ($ch -eq '?') { [void]$sb.Append('@p').Append($n); $n++ } else { [void]$sb.Append($ch) }
+    }
+    return [pscustomobject]@{ Sql = $sb.ToString(); Count = $n }
+}
+
+function ConvertTo-DbQueryLines {
+    <#
+        An open IDataReader -> the DbQuery wire protocol: COLS<TAB>labels,
+        one ROW<TAB>values per row (NULL as \N, tabs / newlines / backslashes
+        escaped exactly as DbQuery.escape() does, dates as yyyy-MM-dd
+        HH:mm:ss, numbers invariant), TRUNCATED<TAB>max past the cap, then
+        END<TAB>rows. Pure - a DataTable's reader tests it.
+    #>
+    param([Parameter(Mandatory = $true)] $Reader, [int] $MaxRows = $script:HarnessSqlClientMaxRows)
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $n = $Reader.FieldCount
+    $head = 'COLS'
+    for ($i = 0; $i -lt $n; $i++) { $head += "`t" + (ConvertTo-DbQueryEscaped -Value ([string]$Reader.GetName($i))) }
+    $lines = @($head)
+    $rows = 0; $truncated = $false
+    while ($Reader.Read()) {
+        if ($rows -ge $MaxRows) { $truncated = $true; break }
+        $line = 'ROW'
+        for ($i = 0; $i -lt $n; $i++) {
+            $v = $Reader.GetValue($i)
+            $text = '\N'
+            if ($null -ne $v -and -not ($v -is [System.DBNull])) {
+                if ($v -is [datetime]) { $text = $v.ToString('yyyy-MM-dd HH:mm:ss', $inv) }
+                elseif ($v -is [System.IFormattable]) { $text = $v.ToString($null, $inv) }
+                else { $text = [string]$v }
+                $text = ConvertTo-DbQueryEscaped -Value $text
+            }
+            $line += "`t" + $text
+        }
+        $lines += $line
+        $rows++
+    }
+    if ($truncated) { $lines += "TRUNCATED`t$MaxRows" }
+    $lines += "END`t$rows"
+    return @($lines)
+}
+
+function Invoke-SqlServerQuery {
+    # One read-only statement over an open SqlConnection, as protocol lines.
+    # Binds are strings, as DbQuery's are; SQL Server converts them to the
+    # column's type (an nvarchar '23707009' compares fine to a numeric id).
+    param([Parameter(Mandatory = $true)] $Connection, [Parameter(Mandatory = $true)][string] $Sql, [string[]] $Binds = @())
+    $binds = @($Binds | ForEach-Object { [string]$_ })
+    $p = ConvertTo-SqlServerParameterSql -Sql $Sql
+    if ($p.Count -ne $binds.Count) { throw "query has $($p.Count) bind marker(s) but $($binds.Count) value(s) were given" }
+    $cmd = $Connection.CreateCommand()
+    try {
+        $cmd.CommandText = $p.Sql
+        $cmd.CommandTimeout = 60
+        for ($i = 0; $i -lt $binds.Count; $i++) { [void]$cmd.Parameters.AddWithValue("@p$i", $binds[$i]) }
+        $rd = $cmd.ExecuteReader()
+        try { return @(ConvertTo-DbQueryLines -Reader $rd) } finally { $rd.Close() }
+    } finally { $cmd.Dispose() }
+}
+
 function Test-DbQueryAvailable {
     # Driver jar + JRE + (class or source): everything a live query needs
-    # except the password.
+    # except the password. A sqlserver section needs none of it (SqlClient).
     param($Config, [string]$HarnessRoot, [Parameter(Mandatory = $true)] $Settings)
+    if ((Get-SettingsDbType $Settings) -eq 'sqlserver') { return $true }
     if (-not $Settings.OracleJdbcJar -or -not (Test-Path $Settings.OracleJdbcJar)) { return $false }
     if (-not $Settings.JavaExe -or -not (Test-Path $Settings.JavaExe)) { return $false }
     return [bool](Resolve-DbQueryProgram -Config $Config -HarnessRoot $HarnessRoot -OracleJdbcJar $Settings.OracleJdbcJar)
@@ -1680,6 +2083,15 @@ function Start-DbQueryServer {
         [string] $HarnessRoot = '',
         [string] $Password = ''
     )
+    if ((Get-SettingsDbType $Settings) -eq 'sqlserver') {
+        # SqlClient: the "server" is one open connection for the run.
+        $conn = New-SqlServerConnection -Settings $Settings -Password $Password
+        if ($Config) { Write-HarnessLog -Config $Config -Message ("LOADDB SERVER started mode=sqlclient url=$($Settings.JdbcUrl) user=$($Settings.User)") }
+        return [pscustomobject]@{
+            Type = 'sqlserver'; Connection = $conn; Process = $null; ErrTask = $null
+            JdbcUrl = [string]$Settings.JdbcUrl; User = [string]$Settings.User; Queries = 0; Closed = $false
+        }
+    }
     if (-not $Settings.OracleJdbcJar -or -not (Test-Path $Settings.OracleJdbcJar)) { throw "load database: oracleJdbcJar not found: '$($Settings.OracleJdbcJar)'" }
     if (-not $Settings.JavaExe -or -not (Test-Path $Settings.JavaExe)) { throw "load database: javaExe not found: '$($Settings.JavaExe)'" }
     $prog = Resolve-DbQueryProgram -Config $Config -HarnessRoot $HarnessRoot -OracleJdbcJar $Settings.OracleJdbcJar
@@ -1743,7 +2155,12 @@ function Start-DbQueryServer {
 
 function Test-DbQueryServerAlive {
     param($Server)
-    if (-not $Server -or -not $Server.Process) { return $false }
+    if (-not $Server) { return $false }
+    if ($Server.PSObject.Properties['Type'] -and $Server.Type -eq 'sqlserver') {
+        if ($Server.PSObject.Properties['Closed'] -and $Server.Closed) { return $false }
+        try { return ($Server.Connection -and $Server.Connection.State -eq [System.Data.ConnectionState]::Open) } catch { return $false }
+    }
+    if (-not $Server.Process) { return $false }
     if ($Server.PSObject.Properties['Closed'] -and $Server.Closed) { return $false }
     try { return (-not $Server.Process.HasExited) } catch { return $false }
 }
@@ -1753,6 +2170,12 @@ function Invoke-DbQueryServerRequest {
     # and including END. ERR throws with the message verbatim; a reply cut
     # short (the JVM died) throws too - never a silent zero rows.
     param([Parameter(Mandatory = $true)] $Server, [Parameter(Mandatory = $true)][string] $Sql, [string[]] $Binds = @())
+    if ($Server.PSObject.Properties['Type'] -and $Server.Type -eq 'sqlserver') {
+        if (-not (Test-DbQueryServerAlive $Server)) { throw "the SQL Server connection to $($Server.User)@$($Server.JdbcUrl) is closed" }
+        $Server.Queries++
+        try { return @(Invoke-SqlServerQuery -Connection $Server.Connection -Sql $Sql -Binds $Binds) }
+        catch { throw ("query failed against $($Server.User)@$($Server.JdbcUrl): " + $_.Exception.Message) }
+    }
     if (-not (Test-DbQueryServerAlive $Server)) { throw "DbQuery server is not running (exit $($Server.Process.ExitCode))" }
     $req = 'Q' + "`t" + (ConvertTo-DbQueryEscaped -Value $Sql)
     foreach ($b in @($Binds)) { $req += "`t" + (ConvertTo-DbQueryEscaped -Value ([string]$b)) }
@@ -1777,7 +2200,14 @@ function Invoke-DbQueryServerRequest {
 
 function Stop-DbQueryServer {
     param($Server, $Config)
-    if (-not $Server -or -not $Server.Process) { return }
+    if (-not $Server) { return }
+    if ($Server.PSObject.Properties['Type'] -and $Server.Type -eq 'sqlserver') {
+        try { if ($Server.Connection) { $Server.Connection.Close(); $Server.Connection.Dispose() } } catch { }
+        $Server.Closed = $true
+        if ($Config) { Write-HarnessLog -Config $Config -Message ("LOADDB SERVER stopped mode=sqlclient queries=$($Server.Queries)") }
+        return
+    }
+    if (-not $Server.Process) { return }
     $p = $Server.Process
     try {
         if (-not $p.HasExited) {
@@ -1872,6 +2302,17 @@ function Invoke-DbQuery {
             if ($Config) { Write-HarnessLog -Config $Config -Message ("LOADDB QUERY FAIL mode=server detail=" + (Get-LogTruncated -Config $Config -Text $_.Exception.Message)) }
             throw
         }
+    } elseif ((Get-SettingsDbType $Settings) -eq 'sqlserver') {
+        # One connection for this one statement (the readers use a shared one).
+        if ($Config) {
+            Write-HarnessLog -Config $Config -Message ("LOADDB QUERY url=$($Settings.JdbcUrl) user=$($Settings.User) mode=sqlclient binds=$($binds.Count) sql=" + (Get-LogTruncated -Config $Config -Text $Sql))
+        }
+        $conn = New-SqlServerConnection -Settings $Settings -Password $Password
+        try { $lines = @(Invoke-SqlServerQuery -Connection $conn -Sql $Sql -Binds $binds) }
+        catch {
+            if ($Config) { Write-HarnessLog -Config $Config -Message ("LOADDB QUERY FAIL mode=sqlclient detail=" + (Get-LogTruncated -Config $Config -Text $_.Exception.Message)) }
+            throw "query failed against $($Settings.User)@$($Settings.JdbcUrl): $($_.Exception.Message)"
+        } finally { try { $conn.Close(); $conn.Dispose() } catch { } }
     } else {
         if (-not $Settings.OracleJdbcJar -or -not (Test-Path $Settings.OracleJdbcJar)) { throw "load database: oracleJdbcJar not found: '$($Settings.OracleJdbcJar)'" }
         if (-not $Settings.JavaExe -or -not (Test-Path $Settings.JavaExe)) { throw "load database: javaExe not found: '$($Settings.JavaExe)'" }

@@ -29,6 +29,20 @@
 #
 # 3. Nothing here EVER logs the Authorization header, and no error text is
 #    ever shortened - a SOAP fault body is the entire diagnostic.
+#
+# 4. TWO TRANSPORTS since 2026-10-05. The shipped statusApi section is the
+#    TS1 TransportationManager2 SOAP service (protocol 'soap', the default).
+#    A queue whose loads live in another TMS names that TMS's status API
+#    under statusApi.byQueue; the WM queue's is an Azure APIM JSON endpoint
+#    (protocol 'json') with one request template per operation in config
+#    (statusApi.byQueue.<queue>.json.templates), the subscription key in an
+#    Ocp-Apim-Subscription-Key header and NO Basic auth. The transition map,
+#    the carrier-from-the-load rule, SystemPlanID and the CUR_OPTLSTAT_ID
+#    poll are shared; only the body and the headers differ
+#    (New-StatusApiJsonBody / Invoke-StatusApiRequest -Protocol). Whoever
+#    knows the run's queue resolves the config first
+#    (Resolve-HarnessConfigForQueue); Get-StatusApiSettings then sees a
+#    plain section.
 
 # No Set-StrictMode here: like the other libs, scope policy belongs to the
 # script that dot-sources this one.
@@ -82,7 +96,30 @@ function Get-StatusApiSettings {
     $verify = Get-Prop $s 'verify' $null
     $defs   = Get-Prop $s 'defaults' $null
     $ops    = Get-Prop $s 'operations' $null
+
+    # The transport (warning 4 at the top): 'soap' (default, the TS1
+    # TransportationManager2 service) or 'json' (an APIM endpoint with its
+    # request templates under `json.templates`). A json section with no
+    # templates is refused here, before any call, with the keys it needs.
+    $protocol = ([string](Get-Prop $s 'protocol' 'soap')).Trim().ToLower()
+    if (@('soap', 'json') -notcontains $protocol) { throw "config.statusApi.protocol '$protocol' is not supported - soap or json" }
+    $jsonSec = Get-Prop $s 'json' $null
+    $jsonTemplates = $null
+    $keyHeader = 'Ocp-Apim-Subscription-Key'
+    if ($protocol -eq 'json') {
+        if ($jsonSec) {
+            $jsonTemplates = Get-Prop $jsonSec 'templates' $null
+            $keyHeader = [string](Get-Prop $jsonSec 'subscriptionKeyHeader' $keyHeader)
+        }
+        if (-not $jsonTemplates) { throw "config.statusApi.protocol is json but json.templates is missing - it needs returnToOpen, tender and tenderAccept request templates" }
+        foreach ($need in 'returnToOpen', 'tender', 'tenderAccept') {
+            if (-not $jsonTemplates.PSObject.Properties[$need]) { throw "config.statusApi.json.templates has no '$need' template (needed by the transition map)" }
+        }
+    }
     return [pscustomobject]@{
+        Protocol            = $protocol
+        JsonTemplates       = $jsonTemplates
+        SubscriptionKeyHeader = $keyHeader
         BaseUrl             = $baseUrl
         Environment         = [string](Get-Prop $s 'environment' 'UNKNOWN')
         CredentialTarget    = [string](Get-Prop $s 'credentialTarget' 'TMS_STATUS_API')
@@ -137,31 +174,67 @@ function Get-StatusApiToken {
     #>
     param($Settings, [string]$Token = '')
     if ($Token) { return $Token }
-    $envTok = [Environment]::GetEnvironmentVariable('TMS_STATUS_API_TOKEN')
+    $target = Get-StatusApiCredentialTarget -Settings $Settings
+    $envTok = Get-StatusApiEnvToken -Target $target
     if ($envTok) { return $envTok }
-    $target = 'TMS_STATUS_API'
-    if ($Settings -and $Settings.CredentialTarget) { $target = [string]$Settings.CredentialTarget }
     $cred = Get-CredManPassword -Target $target
     if ($cred) { return $cred }
-    if ($null -eq $script:StatusApiToken) {
-        $sec = Read-Host "Basic auth token for the status API (credential '$target')" -AsSecureString
+    # The prompt cache is PER TARGET (2026-10-05): a process that drives the
+    # TS1 SOAP service and the WM APIM endpoint must never hand one's secret
+    # to the other.
+    # Test-Path, not "$null -eq": the runner sets StrictMode, under which
+    # reading a never-set variable throws (run-20261005, the first WM run
+    # that reached this line because no APIM key was stored).
+    if (-not (Test-Path 'variable:script:StatusApiTokens')) { $script:StatusApiTokens = @{} }
+    if (-not $script:StatusApiTokens.ContainsKey($target)) {
+        $what = 'Basic auth token'
+        if ($Settings -and $Settings.PSObject.Properties['Protocol'] -and [string]$Settings.Protocol -eq 'json') { $what = 'subscription key' }
+        $sec = Read-Host "$what for the status API (credential '$target')" -AsSecureString
         $b   = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
         $plain = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($b)
         [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b)
         if ($null -eq $plain) { $plain = '' }
-        $script:StatusApiToken = $plain
+        $script:StatusApiTokens[$target] = $plain
     }
-    return $script:StatusApiToken
+    return $script:StatusApiTokens[$target]
+}
+
+function Get-StatusApiCredentialTarget {
+    # The Credential Manager name of a settings object's secret: TMS_STATUS_API
+    # for the shipped SOAP service unless the section (or its byQueue entry)
+    # names another - the WM APIM entry names TMS_APIM_KEY.
+    param($Settings)
+    $target = 'TMS_STATUS_API'
+    if ($Settings -and $Settings.PSObject.Properties['CredentialTarget'] -and $Settings.CredentialTarget) { $target = [string]$Settings.CredentialTarget }
+    return $target
+}
+
+function Get-StatusApiEnvToken {
+    <#
+        The environment-variable form of a status API secret. The shipped
+        target keeps its historical name, TMS_STATUS_API_TOKEN; any other
+        target is read as <target>_TOKEN and then as the bare <target> -
+        so the WM APIM key is TMS_APIM_KEY, the same variable tools/tms_load.py
+        reads. Returns '' when none is set.
+    #>
+    param([string]$Target)
+    if (-not $Target) { $Target = 'TMS_STATUS_API' }
+    $names = @("${Target}_TOKEN")
+    if ($Target -ne 'TMS_STATUS_API') { $names += $Target }
+    foreach ($n in $names) {
+        $v = [Environment]::GetEnvironmentVariable($n)
+        if ($v) { return [string]$v }
+    }
+    return ''
 }
 
 function Test-StatusApiTokenAvailable {
     # Is a token resolvable WITHOUT prompting? The UI asks this at startup so
     # it can decide whether to show a credential prompt.
     param($Settings)
-    if ([Environment]::GetEnvironmentVariable('TMS_STATUS_API_TOKEN')) { return $true }
-    if ($script:StatusApiToken) { return $true }
-    $target = 'TMS_STATUS_API'
-    if ($Settings -and $Settings.CredentialTarget) { $target = [string]$Settings.CredentialTarget }
+    $target = Get-StatusApiCredentialTarget -Settings $Settings
+    if (Get-StatusApiEnvToken -Target $target) { return $true }
+    if ((Test-Path 'variable:script:StatusApiTokens') -and $script:StatusApiTokens.ContainsKey($target) -and $script:StatusApiTokens[$target]) { return $true }
     return [bool](Get-CredManPassword -Target $target)
 }
 
@@ -285,6 +358,177 @@ function New-StatusApiEnvelope {
 }
 
 # ------------------------------------------------------------------ faults
+# ------------------------------------------------------------------ json bodies
+# The JSON transport's request per operation comes from config
+# (statusApi.byQueue.<queue>.json.templates), copied from the owner's brief
+# for the WM APIM endpoint. Placeholders are WHOLE string values and are
+# replaced by walking the parsed structure - never by editing JSON text, so
+# a value can never break out of its string and the brief's shapes (arrays
+# for returnToOpen / setLoadToPlanned, objects for tender / tenderAccept)
+# survive untouched. Anything left unfilled is an error, not a request.
+$script:StatusApiJsonTemplateByOperation = @{
+    'processTender'           = 'tender'
+    'processTenderAccept'     = 'tenderAccept'
+    'ProcessLoadReturnToOpen' = 'returnToOpen'
+}
+
+function Get-StatusApiJsonTemplateName {
+    param([Parameter(Mandatory = $true)][string]$Operation)
+    if (-not $script:StatusApiJsonTemplateByOperation.ContainsKey($Operation)) {
+        throw "no JSON template is mapped for operation '$Operation'"
+    }
+    return [string]$script:StatusApiJsonTemplateByOperation[$Operation]
+}
+
+function Copy-StatusApiJsonNode {
+    # Deep copy with substitution. Hashtables and PSCustomObjects become
+    # ordered hashtables (key order kept, as ConvertTo-Json writes them);
+    # arrays stay arrays; a string equal to a placeholder becomes its value.
+    param($Node, [hashtable]$Values)
+    if ($null -eq $Node) { return $null }
+    if ($Node -is [string]) {
+        if ($Values.ContainsKey($Node)) { return [string]$Values[$Node] }
+        return $Node
+    }
+    if ($Node -is [System.Collections.IDictionary]) {
+        $o = [ordered]@{}
+        foreach ($k in $Node.Keys) { $o[[string]$k] = Copy-StatusApiJsonNode -Node $Node[$k] -Values $Values }
+        return $o
+    }
+    if ($Node -is [System.Array] -or ($Node -is [System.Collections.IList] -and -not ($Node -is [string]))) {
+        $arr = New-Object System.Collections.ArrayList
+        foreach ($item in $Node) { $null = $arr.Add((Copy-StatusApiJsonNode -Node $item -Values $Values)) }
+        return ,$arr.ToArray()
+    }
+    if ($Node.PSObject.BaseObject -is [System.Management.Automation.PSCustomObject]) {
+        $o = [ordered]@{}
+        foreach ($p in $Node.PSObject.Properties) { $o[[string]$p.Name] = Copy-StatusApiJsonNode -Node $p.Value -Values $Values }
+        return $o
+    }
+    return $Node     # bool, number, null: as is
+}
+
+function Find-StatusApiJsonPlaceholders {
+    param($Node)
+    $found = @()
+    if ($null -eq $Node) { return @() }
+    if ($Node -is [string]) {
+        if ($Node -match '^\{\{[A-Za-z0-9_]+\}\}$') { $found += $Node }
+    } elseif ($Node -is [System.Collections.IDictionary]) {
+        foreach ($k in $Node.Keys) { $found += @(Find-StatusApiJsonPlaceholders -Node $Node[$k]) }
+    } elseif ($Node -is [System.Collections.IList]) {
+        foreach ($item in $Node) { $found += @(Find-StatusApiJsonPlaceholders -Node $item) }
+    } elseif ($Node.PSObject.BaseObject -is [System.Management.Automation.PSCustomObject]) {
+        foreach ($p in $Node.PSObject.Properties) { $found += @(Find-StatusApiJsonPlaceholders -Node $p.Value) }
+    }
+    return @($found | Select-Object -Unique)
+}
+
+function New-StatusApiJsonBody {
+    <#
+        The request body for $Operation from the settings' JSON templates:
+        {{loadId}} -> SystemLoadId, {{planId}} -> SystemPlanId, {{carrierId}}
+        -> CarrierCode (only ever the value read from the load). The accept
+        template has no carrier default for the same reason the SOAP one has
+        none: a blank carrier is refused here, before the call. Returns the
+        compact JSON text, an array staying an array (ConvertTo-Json
+        -InputObject; piping would unwrap a one-element array).
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string] $Operation,
+        [Parameter(Mandatory = $true)][string] $SystemLoadId,
+        [Parameter(Mandatory = $true)] $Settings,
+        [string] $SystemPlanId = '',
+        [string] $CarrierCode = ''
+    )
+    if (-not $Settings.PSObject.Properties['JsonTemplates'] -or -not $Settings.JsonTemplates) {
+        throw 'the status API settings carry no JSON templates (config.statusApi.json.templates) - is protocol json?'
+    }
+    $name = Get-StatusApiJsonTemplateName -Operation $Operation
+    $tp = $Settings.JsonTemplates.PSObject.Properties[$name]
+    if (-not $tp -or $null -eq $tp.Value) { throw "config.statusApi.json.templates has no '$name' template (operation $Operation)" }
+    if (-not $SystemLoadId.Trim()) { throw "operation $Operation needs a SystemLoadId" }
+    $values = @{ '{{loadId}}' = $SystemLoadId.Trim() }
+    if ($SystemPlanId.Trim()) { $values['{{planId}}'] = $SystemPlanId.Trim() }
+    if ($CarrierCode.Trim())  { $values['{{carrierId}}'] = $CarrierCode.Trim() }
+    $body = Copy-StatusApiJsonNode -Node $tp.Value -Values $values
+    $left = @(Find-StatusApiJsonPlaceholders -Node $body)
+    if ($left.Count -gt 0) {
+        throw "operation $Operation ($name template) still has unfilled placeholders: $($left -join ', ') - nothing sent"
+    }
+    return (ConvertTo-Json -InputObject $body -Depth 20 -Compress)
+}
+
+function Get-StatusApiJsonBodyError {
+    <#
+        The APIM service answers HTTP 200 whether or not TMS accepted the
+        update (seen 2026-10-05 evening: a tender for a load TMS would not
+        tender came back 200 with
+        applicationResponseMessageHeaderLevel.applicationResponseStatusCode
+        = "ERROR" and the reason under applicationResponseErrorOrWarning[].
+        errorOrWarningCodeDescription[].value). So, exactly like a SOAP fault
+        inside a 200, the body is read: returns the rejection text - every
+        message, verbatim, joined with ' | ' - when the body says ERROR, else
+        ''. A body that is not JSON, or has no such status, is not a
+        rejection (the poll still decides). Nothing is ever summarised.
+    #>
+    param([AllowEmptyString()][string]$Body)
+    if ([string]::IsNullOrWhiteSpace($Body)) { return '' }
+    $doc = $null
+    try { $doc = $Body | ConvertFrom-Json } catch { $doc = $null }
+    if ($null -eq $doc) {
+        # Not parseable: fall back to the status token itself, verbatim body as the text.
+        if ($Body -match '"applicationResponseStatusCode"\s*:\s*"ERROR"') { return $Body }
+        return ''
+    }
+    $isError = $false
+    $msgs = @()
+    foreach ($level in @($doc.PSObject.Properties['applicationResponseMessageHeaderLevel'], $doc.PSObject.Properties['applicationResponseDocumentLevel'])) {
+        if (-not $level -or $null -eq $level.Value) { continue }
+        foreach ($node in @($level.Value)) {
+            if ($null -eq $node) { continue }
+            foreach ($k in 'applicationResponseStatusCode', 'detailedResponseStatusCode') {
+                $sp = $node.PSObject.Properties[$k]
+                if ($sp -and ([string]$sp.Value).Trim().ToUpper() -eq 'ERROR') { $isError = $true }
+            }
+            $ew = $node.PSObject.Properties['applicationResponseErrorOrWarning']
+            if ($ew -and $ew.Value) {
+                foreach ($e in @($ew.Value)) {
+                    $dp = $e.PSObject.Properties['errorOrWarningCodeDescription']
+                    if ($dp -and $dp.Value) {
+                        foreach ($d in @($dp.Value)) {
+                            $vp = $d.PSObject.Properties['value']
+                            if ($vp -and "$($vp.Value)".Trim()) { $msgs += [string]$vp.Value }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (-not $isError) { return '' }
+    if ($msgs.Count -gt 0) { return (($msgs | Select-Object -Unique) -join ' | ') }
+    return $Body     # ERROR with no message: the whole body is the diagnostic
+}
+
+function Get-StatusApiJsonErrorText {
+    <#
+        What a JSON response says when it is NOT a success: a non-2xx code
+        is a failure and its body, verbatim, is the diagnostic; a 2xx whose
+        BODY says ERROR (Get-StatusApiJsonBodyError) is a rejection and its
+        messages are the diagnostic; a clean 2xx is taken at the HTTP level
+        only - the CUR_OPTLSTAT_ID poll remains the proof, exactly as for SOAP.
+    #>
+    param([int]$StatusCode, [AllowEmptyString()][string]$Body, [AllowEmptyString()][string]$Transport)
+    if ($StatusCode -ge 200 -and $StatusCode -lt 300) {
+        $rej = Get-StatusApiJsonBodyError -Body $Body
+        if ($rej) { return "rejected (HTTP $StatusCode, applicationResponseStatusCode ERROR): $rej" }
+        return ''
+    }
+    if (-not [string]::IsNullOrEmpty($Body)) { return "HTTP $StatusCode`: $Body" }
+    if ($Transport) { return $Transport }
+    return "HTTP $StatusCode with an empty body"
+}
+
 function Get-SoapFaultText {
     <#
         Returns the fault text when $Body carries a SOAP fault, else ''.
@@ -336,24 +580,39 @@ function Invoke-StatusApiRequest {
         [Parameter(Mandatory = $true)][string] $Body,
         [Parameter(Mandatory = $true)][string] $Token,
         [int] $TimeoutSec = 60,
-        [scriptblock] $HttpInvoker
+        [scriptblock] $HttpInvoker,
+        # 'soap' (Basic auth + SOAPAction, application/xml) or 'json' (the
+        # secret as a subscription-key header, application/json, no Basic
+        # auth). The fake transport receives the protocol as a 4th argument
+        # so a test can assert which wire shape was chosen.
+        [string] $Protocol = 'soap',
+        [string] $KeyHeader = 'Ocp-Apim-Subscription-Key'
     )
     if ($HttpInvoker) {
         # The fake never sees the token: tests must not depend on it, and a
         # captured transcript must never contain it.
-        return (& $HttpInvoker $Url $Body $TimeoutSec)
+        return (& $HttpInvoker $Url $Body $TimeoutSec $Protocol)
     }
 
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($Body)
-    $headers = @{
-        'Authorization' = "Basic $Token"
-        'SOAPAction'    = '""'          # present, but empty
+    if ($Protocol -eq 'json') {
+        if (-not $KeyHeader) { $KeyHeader = 'Ocp-Apim-Subscription-Key' }
+        $headers = @{ $KeyHeader = $Token }
+        $contentType = 'application/json'
+    } else {
+        $headers = @{
+            'Authorization' = "Basic $Token"
+            'SOAPAction'    = '""'          # present, but empty
+        }
+        $contentType = 'application/xml'
     }
     try {
-        $resp = Invoke-WebRequest -Uri $Url -Method Post -Body $bytes `
-                    -ContentType 'application/xml' -Headers $headers `
+        # -Uri as a [uri]: .NET 4.x keeps an escaped slash (%2F) in the path
+        # exactly as written, which the APIM route depends on (tests/13).
+        $resp = Invoke-WebRequest -Uri ([uri]$Url) -Method Post -Body $bytes `
+                    -ContentType $contentType -Headers $headers `
                     -TimeoutSec $TimeoutSec -UseBasicParsing
         return [pscustomobject]@{
             StatusCode = [int]$resp.StatusCode
@@ -454,10 +713,41 @@ function Invoke-StatusApiOperation {
     if ($Settings.PSObject.Properties['ReturnToOpenOperationName']) { $rtoOp = [string]$Settings.ReturnToOpenOperationName }
     $autoAccept = ''
     if ($Settings.PSObject.Properties['TenderAutoAcceptControl']) { $autoAccept = [string]$Settings.TenderAutoAcceptControl }
-    $body = New-StatusApiEnvelope -Operation $Operation -SystemLoadId $SystemLoadId `
-                -SystemPlanId $plan -CarrierCode $carrier -TenderAcceptedBy $by `
-                -ReturnToOpenElement $rtoEl -ReturnToOpenOperationName $rtoOp `
-                -AutoAcceptControl $autoAccept
+    $protocol = 'soap'
+    if ($Settings.PSObject.Properties['Protocol'] -and $Settings.Protocol) { $protocol = [string]$Settings.Protocol }
+    $keyHeader = ''
+    if ($Settings.PSObject.Properties['SubscriptionKeyHeader']) { $keyHeader = [string]$Settings.SubscriptionKeyHeader }
+    if ($protocol -eq 'json') {
+        # The JSON template's own placeholders decide what it needs; an
+        # unfilled one is a failed RESULT (same contract as the carrier above).
+        try {
+            $body = New-StatusApiJsonBody -Operation $Operation -SystemLoadId $SystemLoadId `
+                        -Settings $Settings -SystemPlanId $plan -CarrierCode $carrier
+        } catch {
+            $failed = [pscustomobject]@{
+                Operation       = $Operation
+                ShipmentNumber  = $ShipmentNumber
+                SystemLoadId    = $SystemLoadId
+                Attempt         = 0
+                StatusCode      = 0
+                Ok              = $false
+                IsUserException = $false
+                ElapsedMs       = 0
+                Error           = "$($_.Exception.Message)"
+                Body            = ''
+            }
+            if ($Logger) { & $Logger $failed }
+            elseif ($Config) {
+                Write-HarnessLog -Config $Config -Message ("statusapi op=$Operation ship=$ShipmentNumber loadId=$SystemLoadId json-body error=$($failed.Error)")
+            }
+            return $failed
+        }
+    } else {
+        $body = New-StatusApiEnvelope -Operation $Operation -SystemLoadId $SystemLoadId `
+                    -SystemPlanId $plan -CarrierCode $carrier -TenderAcceptedBy $by `
+                    -ReturnToOpenElement $rtoEl -ReturnToOpenOperationName $rtoOp `
+                    -AutoAcceptControl $autoAccept
+    }
 
     # Resolve the token once, and only when a real call is about to happen.
     $tok = $Token
@@ -471,19 +761,34 @@ function Invoke-StatusApiOperation {
         $attempt++
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         $resp = Invoke-StatusApiRequest -Url $Settings.BaseUrl -Body $body -Token $tok `
-                    -TimeoutSec $Settings.TimeoutSeconds -HttpInvoker $HttpInvoker
+                    -TimeoutSec $Settings.TimeoutSeconds -HttpInvoker $HttpInvoker `
+                    -Protocol $protocol -KeyHeader $keyHeader
         $sw.Stop()
 
-        $fault = Get-SoapFaultText -Body $resp.Body
-        $isUserEx = Test-SoapUserException -Body $resp.Body
-        # A 200 with a fault in it is still a failure.
-        $ok = ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 300 -and -not $fault)
+        if ($protocol -eq 'json') {
+            # No fault envelope and no userException concept: a non-2xx is
+            # the failure and its body, verbatim, the diagnostic. A 4xx is
+            # the request being understood and rejected, so it is not
+            # retried (the transient test below only retries 0 / 5xx).
+            # A 200 whose body says ERROR is a rejection (the request was
+            # understood and refused - the SOAP userException of this API),
+            # so it is a failure and never retried.
+            $errText = Get-StatusApiJsonErrorText -StatusCode $resp.StatusCode -Body $resp.Body -Transport $resp.Transport
+            $fault = ''
+            $isUserEx = [bool]($errText -like 'rejected (HTTP *')
+            $ok = ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 300 -and -not $errText)
+        } else {
+            $fault = Get-SoapFaultText -Body $resp.Body
+            $isUserEx = Test-SoapUserException -Body $resp.Body
+            # A 200 with a fault in it is still a failure.
+            $ok = ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 300 -and -not $fault)
 
-        $errText = ''
-        if (-not $ok) {
-            if ($fault) { $errText = $fault }          # verbatim, never trimmed
-            elseif ($resp.Transport) { $errText = $resp.Transport }
-            else { $errText = "HTTP $($resp.StatusCode) with no fault body" }
+            $errText = ''
+            if (-not $ok) {
+                if ($fault) { $errText = $fault }          # verbatim, never trimmed
+                elseif ($resp.Transport) { $errText = $resp.Transport }
+                else { $errText = "HTTP $($resp.StatusCode) with no fault body" }
+            }
         }
 
         $last = [pscustomobject]@{
@@ -730,6 +1035,14 @@ function New-LoadDbReaders {
     if ($s.LegsSql) {
         $legsReader = [scriptblock]::Create("param([string]`$ShipmentNumber) Invoke-LoadDbReader -Id '$id' -Kind Legs -Arg `$ShipmentNumber")
     }
+    # The per-leg details (2026-09-30): LegDetailsReader (shipment number)
+    # -> the SHPM_T rows of the shipment WITH the changeFacts columns, so
+    # "what changed" (origin, destination, windows, commodity, weight, alc)
+    # can be read per leg. Absent without legDetailsSql.
+    $legDetailsReader = $null
+    if ($s.LegDetailsSql) {
+        $legDetailsReader = [scriptblock]::Create("param([string]`$ShipmentNumber) Invoke-LoadDbReader -Id '$id' -Kind LegDetails -Arg `$ShipmentNumber")
+    }
 
     $what = $s.LoadObject
     if (-not $what) { $what = 'explicit queries' }
@@ -740,6 +1053,7 @@ function New-LoadDbReaders {
         CarrierReader = $carrierReader
         FactsReader   = $factsReader
         LegsReader    = $legsReader
+        LegDetailsReader = $legDetailsReader
         Description   = "$($s.User)@$($s.JdbcUrl) via $what, key $($s.ShipmentKeyFormat)"
         Id            = $id
     }
@@ -764,9 +1078,12 @@ function Read-LoadFacts {
         [string] $ShipmentNumber = '',
         [string] $SystemLoadId = '',
         [scriptblock] $FactsReader,
-        [scriptblock] $LegsReader
+        [scriptblock] $LegsReader,
+        # 2026-09-30: the per-leg detail rows (origin, destination, windows,
+        # commodity, weight, alc flag ...) for the "Changes" cells.
+        [scriptblock] $LegDetailsReader
     )
-    $out = [pscustomobject]@{ Carrier = ''; Service = ''; Stops = ''; Legs = ''; LegRows = @(); Error = '' }
+    $out = [pscustomobject]@{ Carrier = ''; Service = ''; Stops = ''; Legs = ''; LegRows = @(); LegDetails = @(); Error = '' }
     $errors = @()
     if ($FactsReader -and $SystemLoadId.Trim() -ne '') {
         try {
@@ -785,8 +1102,100 @@ function Read-LoadFacts {
             $out.Legs = [string]$rows.Count
         } catch { $errors += "legs read failed for shipment ${ShipmentNumber}: $($_.Exception.Message)" }
     }
+    if ($LegDetailsReader -and $ShipmentNumber.Trim() -ne '') {
+        try {
+            $out.LegDetails = @(& $LegDetailsReader $ShipmentNumber.Trim())
+        } catch { $errors += "leg details read failed for shipment ${ShipmentNumber}: $($_.Exception.Message)" }
+    }
     $out.Error = ($errors -join ' | ')
     return $out
+}
+
+function Get-CaseChangeGroups {
+    <#
+        Which changeFacts groups a test case CHANGES: a group is in when any
+        of its record fields differs between two consecutive messages of the
+        case (ADD -> MODIFY -> MODIFY2 ...). A one-message case (the
+        MODIFY-only row) is compared with -Baseline when one is given, else
+        it changes nothing. Order = config order. This is what keeps the
+        Changes cells to "the ones that change only" (owner, 2026-09-30).
+    #>
+    param(
+        [string[]] $Records = @(),
+        [Parameter(Mandatory = $true)] $FieldMap,
+        $ChangeFacts = @(),
+        [string] $Baseline = ''
+    )
+    $recs = @($Records | Where-Object { $_ })
+    if ($recs.Count -eq 1 -and $Baseline) { $recs = @($Baseline) + $recs }
+    if ($recs.Count -lt 2) { return @() }
+    $labels = @()
+    foreach ($g in @($ChangeFacts)) {
+        if ($null -eq $g) { continue }
+        $hit = $false
+        foreach ($f in @($g.Fields)) {
+            if ($hit) { break }
+            if (-not $FieldMap.ContainsKey($f)) { continue }
+            for ($i = 1; $i -lt $recs.Count; $i++) {
+                $a = Get-RecordField -Record $recs[$i - 1] -FieldMap $FieldMap -Name $f
+                $b = Get-RecordField -Record $recs[$i] -FieldMap $FieldMap -Name $f
+                if ($a -cne $b) { $hit = $true; break }
+            }
+        }
+        if ($hit) { $labels += [string]$g.Label }
+    }
+    return $labels
+}
+
+function Format-ChangeFacts {
+    <#
+        One cell: "alc=Y, origin=STL, dest=L1:30500 L2:21200, pickup=..."
+        - the groups in -Groups only, each from the leg detail rows (per leg
+        when there is more than one, prefixed L<n> from the SHPM_NUM _n_)
+        and / or the load facts (Service, Carrier, Stops). A column the row
+        does not carry, or a NULL, reads '-'. Blank when nothing applies -
+        a run without legDetailsSql prints exactly as before.
+    #>
+    param($Facts, [string[]] $Groups = @(), $ChangeFacts = @())
+    if (-not $Facts) { return '' }
+    $wanted = @($Groups | Where-Object { $_ })
+    if ($wanted.Count -eq 0) { return '' }
+    $legs = @(); if ($Facts.PSObject.Properties['LegDetails']) { $legs = @($Facts.LegDetails) }
+    $parts = @()
+    foreach ($g in @($ChangeFacts)) {
+        if ($null -eq $g -or $wanted -notcontains [string]$g.Label) { continue }
+        $vals = @()
+        if (@($g.LegColumns).Count -gt 0 -and $legs.Count -gt 0) {
+            $legTexts = @()
+            foreach ($leg in $legs) {
+                $cols = @()
+                foreach ($c in @($g.LegColumns)) {
+                    $v = [string](Get-RowValue $leg $c)
+                    if ($v -eq '') { $v = '-' }
+                    $cols += $v
+                }
+                $t = ($cols -join '..')
+                if ($legs.Count -gt 1) {
+                    $num = [string](Get-RowValue $leg (@($leg.PSObject.Properties)[0].Name))
+                    $n = ''
+                    if ($num -match '_(\d+)_\d+$') { $n = $Matches[1] }
+                    if ($n) { $t = "L${n}:" + $t }
+                }
+                $legTexts += $t
+            }
+            $vals += ($legTexts -join ' ')
+        } elseif (@($g.LegColumns).Count -gt 0) {
+            $vals += '-'
+        }
+        foreach ($lf in @($g.LoadFacts)) {
+            $v = ''
+            if ($Facts.PSObject.Properties[$lf]) { $v = [string]$Facts.$lf }
+            if ($v -eq '') { $v = '-' }
+            $vals += ('{0} {1}' -f $lf.ToLower(), $v)
+        }
+        if ($vals.Count -gt 0) { $parts += ('{0}={1}' -f $g.Label, ($vals -join ' ')) }
+    }
+    return ($parts -join ', ')
 }
 
 function Format-LoadFacts {
@@ -899,7 +1308,7 @@ function Invoke-LoadDbReader {
     #>
     param(
         [Parameter(Mandatory = $true)][string] $Id,
-        [Parameter(Mandatory = $true)][ValidateSet('LoadId', 'Status', 'Carrier', 'Facts', 'Legs')][string] $Kind,
+        [Parameter(Mandatory = $true)][ValidateSet('LoadId', 'Status', 'Carrier', 'Facts', 'Legs', 'LegDetails')][string] $Kind,
         [Parameter(Mandatory = $true)][string] $Arg
     )
     $st = $script:HarnessLoadDbReaderSets[$Id]
@@ -974,6 +1383,25 @@ function Invoke-LoadDbReader {
                 if ($v.StartsWith($prefix) -and $v.Substring($prefix.Length) -match '^\d+_\d+$') { $legs += $v }
             }
             return @($legs | Sort-Object)
+        }
+        'LegDetails' {
+            # The same rows as Legs, whole - every column legDetailsSql
+            # names, the first one being SHPM_NUM - filtered the same way and
+            # sorted by leg number, so "L1 / L2" in a Changes cell is stable.
+            if (-not $s.LegDetailsSql) { throw 'no leg details query is configured (config.json loadDatabase.queries.legDetailsSql)' }
+            $digits = $Arg.Trim()
+            $key = ([string]$s.LegsKeyFormat).Replace('{SHIPMENT_ID}', $digits)
+            $res = Invoke-LoadDbReaderQuery -Set $st -Sql $s.LegDetailsSql -Binds @($key)
+            $prefix = $key
+            $cut = $prefix.IndexOf('%')
+            if ($cut -ge 0) { $prefix = $prefix.Substring(0, $cut) }
+            $rows = @()
+            foreach ($row in $res.Rows) {
+                $v = (Get-FirstValue $row)
+                if ($v -eq '') { continue }
+                if ($v.StartsWith($prefix) -and $v.Substring($prefix.Length) -match '^\d+_\d+$') { $rows += $row }
+            }
+            return @($rows | Sort-Object { Get-FirstValue $_ })
         }
     }
 }
@@ -1384,6 +1812,24 @@ function Set-ShipmentStatus {
         } catch { $seenNow = '' }     # the walk's own verification reports a broken reader
         $idx = [array]::IndexOf($ladder, $seenNow)
         if ($idx -gt 0) { $reachedIdx = $idx }
+        # A load that is OFF this walk's ladder (OPEN when a tender is wanted;
+        # TENDERED when a return-to-open is; any read-only status) is failed
+        # BY NAME here, before any call. run-20261005-193738: five DD loads
+        # that TMS had dropped to OPEN after their second stop were tendered
+        # anyway and reported "reached OPEN instead of TENDERED" - true, but
+        # the wrong story. The status is reported, never corrected (the
+        # statusIdMap rule); re-planning an OPEN load is a decision for the
+        # owner, not something a push does on its own.
+        if ($idx -lt 0 -and $seenNow) {
+            $sw.Stop()
+            $result.StatusReached = $seenNow
+            $result.Error = ("shipment $ShipmentNumber was already at $seenNow before any call - not on the " +
+                             "$($ladder -join ' -> ') ladder, so $target cannot be reached from there by " +
+                             "$($plan -join ' then '). Nothing sent. TMS moved the load there after its ADD " +
+                             "(or its setup message); see 'after ADD' and the load facts for this case.")
+            $result.ElapsedMs = [int]$sw.ElapsedMilliseconds
+            return $result
+        }
     }
 
     $calls = @()

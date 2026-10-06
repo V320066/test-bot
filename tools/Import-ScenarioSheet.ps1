@@ -68,11 +68,18 @@
         one MODIFY is left for the test - become SETUP messages
         (setup_actions) sent with the ADD, BEFORE the status push, and the
         date policy moves to the first non-setup MODIFY. ON since
-        2026-09-24 (owner). With it, -SetupAllOn (default '*LOAD*SEQUENCE*')
-        names the rows whose EVERY MODIFY is setup - S27 (second destination
-        as its last message) and S39 (a third stop): ADD, stop 2, gap, stop
-        3, push, no MODIFY phase. The sender sends the setups in rounds by
-        kind with timing.setupGapSeconds between. LIVE RESULT 2026-09-15: a
+        2026-09-24 (owner). With it, -SetupAllOn names rows whose EVERY
+        MODIFY is setup (ADD, stop 2, gap, stop 3, push, no MODIFY phase) -
+        it held '*LOAD*SEQUENCE*' from 2026-09-24 to 2026-09-30 (S27, then
+        S39 alone) and is EMPTY since 2026-09-30 evening: the owner moved
+        the DD load-sequence row back to the normal flow ("send add then do
+        operational status change then send all the modify in modify stage
+        together with other modify"). -NormalFlowOn (default
+        '*LOAD*SEQUENCE*') is how: a row whose test_name matches is the
+        normal flow BY NAME, on any sheet - no setup message, the sheet's
+        Action - exactly as a -NormalFlowSheets row is (but without the
+        replace rule). The sender sends any setups in rounds by kind with
+        timing.setupGapSeconds between. LIVE RESULT 2026-09-15: a
         second ADD-action message right behind the first drops the load to
         OPEN (300) instead of PLANNED, so every DD case at PLANNED /
         TENDERED / TENDER_ACCEPTED failed (36 of 135), and the pushes that
@@ -87,6 +94,16 @@
         to its replacement on every message of such a row; the default swaps
         21200 -> 30500 and the DD pair 10275 / 10261 -> 30500 / 21200 (the
         config.domain known-good list). @{} disables it.
+
+    LANE RULES (owner, 2026-09-30): "for s22 and s23 test cases related to
+    PDRY we need to make sure the origin is BLDV and destination is 21200
+    always because it needs that particular combination only". -LaneRules
+    maps a test_name wildcard to field values forced onto EVERY message of
+    the row (ADD and each MODIFY), whatever the sheet says; the default is
+    '*PDRY*' -> ORIGIN_1 / ORIGIN_2 BLDV, CODE_217 BV (the two-letter origin
+    code the owner's BLDV exports carry), DESTINATION 21200. Applied to the
+    records before the diffs, so the ADD's fields carry them and no MODIFY
+    diff undoes them. A NOTE in the report says so. @{} disables it.
 
     NORMAL-FLOW SHEETS (owner, 2026-09-29): a row on a -NormalFlowSheets
     sheet (default 'Sheet1') is ALWAYS the normal flow - ADD, status push,
@@ -158,11 +175,24 @@ param(
     # With -SetupWithAdd: rows whose test_name matches one of these wildcards
     # send EVERY MODIFY as setup - ADD, stop 2, (gap), stop 3, then the push,
     # no MODIFY phase (owner, 2026-09-24: "for dd_load sequence we need to
-    # send all modify before operational status changes"). @() = none.
-    [string[]] $SetupAllOn = @('*LOAD*SEQUENCE*'),
+    # send all modify before operational status changes"). '*LOAD*SEQUENCE*'
+    # until 2026-09-30 evening; @() (none) since - see -NormalFlowOn.
+    [string[]] $SetupAllOn = @(),
+    # Rows whose test_name matches one of these wildcards are the NORMAL FLOW
+    # by name, whatever sheet they sit on and whatever -SetupWithAdd /
+    # -SetupAllOn / -StopAddAction say: ADD, status push, then every MODIFY
+    # in the MODIFY phase with the sheet's Action (owner, 2026-09-30 evening,
+    # the DD load-sequence row S39: "send add then do operational status
+    # change then send all the modify in modify stage after operational
+    # change phase together with other modify"). @() = none.
+    [string[]] $NormalFlowOn = @('*LOAD*SEQUENCE*'),
     # destination -> replacement, applied to every message of an origin-change
     # row (owner, 2026-09-14). @{} turns it off.
     [hashtable] $OriginTestDestinations = @{ '21200' = '30500'; '10275' = '30500'; '10261' = '21200' },
+    # test_name wildcard -> field values forced onto EVERY message of the row
+    # (owner, 2026-09-30: the PDRY rows need origin BLDV and destination
+    # 21200 "always"). CODE_217 is the origin's two-letter code (BLDV = BV).
+    [hashtable] $LaneRules = @{ '*PDRY*' = @{ ORIGIN_1 = 'BLDV'; ORIGIN_2 = 'BLDV'; CODE_217 = 'BV'; DESTINATION = '21200' } },
     [switch] $Force
 )
 
@@ -181,6 +211,12 @@ foreach ($t in @($PullDatePickupTime, $DateChangePickupTime, $DateChangeDelivery
     if ($t -ne '' -and $t -notmatch '^([01]\d|2[0-3])[0-5]\d[0-5]\d$') { throw "'$t' is not a valid HHMMSS time" }
 }
 if ($null -eq $OriginTestDestinations) { $OriginTestDestinations = @{} }
+if ($null -eq $LaneRules) { $LaneRules = @{} }
+foreach ($k in @($LaneRules.Keys)) {
+    if (-not ("$k".Trim()) -or -not ($LaneRules[$k] -is [hashtable]) -or $LaneRules[$k].Count -eq 0) {
+        throw "-LaneRules maps a test_name wildcard to a hashtable of field values - got '$k' -> '$($LaneRules[$k])'"
+    }
+}
 foreach ($k in @($OriginTestDestinations.Keys)) {
     if ("$k" -notmatch '^\d{5}$' -or "$($OriginTestDestinations[$k])" -notmatch '^\d{5}$') {
         throw "-OriginTestDestinations maps 5-digit destinations to 5-digit destinations - got '$k' -> '$($OriginTestDestinations[$k])'"
@@ -571,6 +607,25 @@ for ($r = 1; $r -lt $rows.Count; $r++) {
             if ($destSwaps.Count -gt 0) { $warnings += "origin-change row: destination replaced ($($destSwaps -join ', ')) - owner request 2026-09-14 (-OriginTestDestinations)" }
         }
 
+        # Lane rules (owner, 2026-09-30): a row whose test_name matches gets
+        # the named fields forced on EVERY message - the ADD and each MODIFY
+        # - before the diffs, so the ADD's fields carry them and no MODIFY
+        # diff undoes them. The PDRY rows: origin BLDV (code BV), destination
+        # 21200 - "that particular combination only".
+        foreach ($pat in @($LaneRules.Keys | Sort-Object)) {
+            if (-not ("$pat" -and $testName -like $pat)) { continue }
+            $rule = $LaneRules[$pat]
+            $forced = @()
+            foreach ($fname in @($rule.Keys | Sort-Object)) {
+                $fval = [string]$rule[$fname]
+                foreach ($part in (@($add) + @($mods))) {
+                    $part.Record = Set-RecordField -Record $part.Record -FieldMap $fieldMap -Name $fname -Value $fval
+                }
+                $forced += "$fname=$fval"
+            }
+            $warnings += "lane rule '$pat': $($forced -join ', ') forced on every message - owner request 2026-09-30 (-LaneRules)"
+        }
+
         # Stop-adds and setup messages (two-stop rows). A MODIFY whose
         # LOAD_SEQ_130 is new to the row introduces a stop; the leading ones
         # are setup as long as a test MODIFY remains after them. Both are
@@ -601,11 +656,20 @@ for ($r = 1; $r -lt $rows.Count; $r++) {
         }
         # A normal-flow sheet (owner, 2026-09-29): ADD, push, then the
         # MODIFY(s) - no setup message and the sheet's Action, whatever the
-        # switches say.
+        # switches say. $isNormalFlow (the SHEET) also drives the replace
+        # rule below; a row that is normal flow BY NAME (-NormalFlowOn,
+        # owner 2026-09-30 evening - the DD load-sequence row) gets the same
+        # flow and nothing else.
         $isNormalFlow = (@($NormalFlowSheets) -contains $curSheet)
-        if ($isNormalFlow) {
+        $normalByName = $false
+        foreach ($pat in @($NormalFlowOn)) {
+            if ($pat -and $testName -like $pat) { $normalByName = $true; break }
+        }
+        if ($isNormalFlow -or $normalByName) {
             if ($setupCount -gt 0 -or ($StopAddAction -eq 'ADD' -and $stopAddKinds.Count -gt 0)) {
-                $warnings += 'normal-flow sheet: ADD, status push, then the MODIFY(s) - the setup / stop-add switches do not apply here'
+                $why = 'normal-flow sheet'
+                if (-not $isNormalFlow) { $why = 'normal-flow row by name (-NormalFlowOn)' }
+                $warnings += "${why}: ADD, status push, then the MODIFY(s) - the setup / stop-add switches do not apply here"
             }
             $setupCount = 0
             $stopAddKinds = @()

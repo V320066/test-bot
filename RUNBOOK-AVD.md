@@ -100,6 +100,55 @@ prints differs, change `loadDatabase.shipmentKeyFormat` to match. Nothing
 else needs configuring: `Set-ShipmentStatus.ps1` and `Send-Payloads.ps1` pick
 the readers up from config.
 
+### c3. The WM queue's own TMS - PCS.WM.I2.PAYLOAD lands in Azure SQL
+
+Loads sent to `PCS.WM.I2.PAYLOAD` are processed by a DIFFERENT TMS from the
+Oracle instance in step c2: an Azure SQL Database (SQL Server,
+`bg18ts2tmdb`, read-only login `hu_ro_tmuser`, SQL Server authentication).
+Proved 2026-09-30: WM single tests failed every status push with "no load
+id found" while the loads sat in that database with load ids and status
+305. `config.json loadDatabase.byQueue."PCS.WM.I2.PAYLOAD"` names it, and
+everything that knows the run's queue reads it instead of the Oracle TMS:
+`Send-Payloads` (load ids, status polls, load facts, one connection per
+run), `Verify-Ids` (the TMS side, per id's queue), `Probe-LoadDb -Queue`.
+It is reached through .NET's SqlClient - no driver jar, no JVM, encrypted,
+read-only intent. Only the password is outside the file, once:
+
+```powershell
+cmdkey /generic:TMS_WM_DB /user:hu_ro_tmuser /pass     # stored 2026-09-30; or $env:TMS_WM_DB_PASSWORD for a session
+.\tools\Probe-LoadDb.ps1 -Queue PCS.WM.I2.PAYLOAD -ShipmentNumber <an 8-digit shipment sent to WM>
+.\Verify-Ids.ps1 -Mode PostRun -RunId <a WM run>         # "loadDatabase: PCS.WM.I2.PAYLOAD -> sqlserver ..." then FOUND
+```
+
+The tables (`dbo.SHPM_T`, `LD_LEG_T`, `LD_LEG_DETL_T`, `ELMT_T`, `CARR_T`)
+carry the same names as the Oracle TMS, so the queries, key formats and
+columns are inherited unchanged.
+
+**The status API of THAT TMS is JSON** (owner, 2026-10-05): the non-prod
+Azure APIM `transportLoadUpdates` endpoint, under
+`statusApi.byQueue."PCS.WM.I2.PAYLOAD"` with `protocol: json` and the
+owner's request templates. It needs ONE secret outside the file, the APIM
+subscription key, stored once (never pasted into chat or a file):
+
+```powershell
+cmdkey /generic:TMS_APIM_KEY /user:apim /pass                 # or $env:TMS_APIM_KEY for a session
+.\Set-ShipmentStatus.ps1 -ShipmentNumber <ship> -TargetStatus OPEN -Queue PCS.WM.I2.PAYLOAD -WhatIfEnvelope   # prints the JSON bodies, sends nothing
+.\Set-ShipmentStatus.ps1 -ShipmentNumber <ship> -TargetStatus OPEN -Queue PCS.WM.I2.PAYLOAD                   # one real push, verified in the WM database
+```
+
+A WM run then prints `status : pushing to required_status via APIM-NONPROD
+[json] (https://apim-tms-non-prod...)` under its header and the pushes are
+verified by the `CUR_OPTLSTAT_ID` poll exactly as on TS1. A non-2xx answer
+is recorded with its body verbatim in `status-results.csv`. **Verified live
+2026-10-05 evening:** OPEN, TENDERED and TENDER_ACCEPTED each reached on a
+WM load through this path and confirmed by the database poll (TODO has the
+loads and timings). If the key is missing, a run stops BEFORE its first
+ADD with the `cmdkey` line above - nothing is sent. `tools/tms_load.py` is
+a standalone Python CLI for the same four calls (Python 3 + `requests`,
+not on the AVD).
+
+The same `byQueue` shape exists on `database` (the PCS message log) for a
+queue with its own message store - none is known for WM today.
 ### d. Smoke test, in order
 
 ```powershell

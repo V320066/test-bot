@@ -49,7 +49,11 @@ param(
     [string[]] $ShipmentNumber = @(),
     # A load id to display in full (23354896 is the only one ever observed).
     [string]   $LoadId = '',
-    [int]      $SampleRows = 8
+    [int]      $SampleRows = 8,
+    # Probe the load database of THIS queue (config.loadDatabase.byQueue,
+    # 2026-09-30) - e.g. PCS.WM.I2.PAYLOAD, the Azure SQL TMS. Blank = the
+    # shipped section.
+    [string]   $Queue = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -63,6 +67,12 @@ if (-not $ConfigPath) { $ConfigPath = Join-Path $repoRoot 'config.json' }
 . (Join-Path $repoRoot 'lib/StatusApi.Common.ps1')
 
 $cfg = Import-HarnessConfig -Path $ConfigPath
+if ($Queue) {
+    $qcfg = Resolve-HarnessConfigForQueue -Config $cfg -Queue $Queue
+    if (-not $qcfg.PSObject.Properties['_resolvedForQueue']) { throw "queue '$Queue' has no entry of its own under config.loadDatabase.byQueue (or its host is blank) - the shipped section would be probed; drop -Queue for that" }
+    foreach ($n in @(Get-QueueDbNotes -Config $cfg -Queue $Queue)) { Write-Host "  $n" -ForegroundColor Cyan }
+    $cfg = $qcfg
+}
 $s = Get-LoadDbSettings -Config $cfg
 if (-not $s) { throw 'config.json has no usable loadDatabase section (host is blank) - nothing to probe' }
 $statusSettings = Get-StatusApiSettings -Config $cfg
@@ -110,10 +120,16 @@ Write-Host ''
 Write-Host "Probe-LoadDb  $($s.User)@$($s.JdbcUrl)" -ForegroundColor White
 Write-Host '  read-only: every statement goes through DbQuery, which accepts only a single SELECT' -ForegroundColor DarkGray
 Write-Host ''
+# The harness's own queries are plain ANSI and run on both engines; the
+# probe's diagnostics below are not (SYS_CONTEXT / DUAL / ALL_TAB_COLUMNS /
+# ROWNUM), so each has a SQL Server spelling (2026-09-30, the WM route's
+# Azure SQL TMS).
+$isSqlServer = ((Get-SettingsDbType $s) -eq 'sqlserver')
 
 # ---- 1. identity -----------------------------------------------------------
 Write-Host '(1) connected as / to' -ForegroundColor White
-$id = Q "SELECT USER AS CONNECTED_AS, SYS_CONTEXT('USERENV','DB_NAME') AS DB_NAME, SYS_CONTEXT('USERENV','INSTANCE_NAME') AS INSTANCE_NAME, SYS_CONTEXT('USERENV','SERVER_HOST') AS SERVER_HOST FROM DUAL"
+if ($isSqlServer) { $id = Q "SELECT SUSER_SNAME() AS CONNECTED_AS, DB_NAME() AS DB_NAME, @@SERVERNAME AS INSTANCE_NAME, SERVERPROPERTY('MachineName') AS SERVER_HOST" }
+else { $id = Q "SELECT USER AS CONNECTED_AS, SYS_CONTEXT('USERENV','DB_NAME') AS DB_NAME, SYS_CONTEXT('USERENV','INSTANCE_NAME') AS INSTANCE_NAME, SYS_CONTEXT('USERENV','SERVER_HOST') AS SERVER_HOST FROM DUAL" }
 Show-Rows $id
 Write-Host ''
 
@@ -127,7 +143,8 @@ $need = @(
 $missing = @()
 foreach ($pair in $need) {
     $tab = $pair[0]; $cols = $pair[1]
-    $r = Q "SELECT OWNER, COLUMN_NAME, DATA_TYPE, DATA_LENGTH FROM ALL_TAB_COLUMNS WHERE TABLE_NAME = ? ORDER BY OWNER, COLUMN_ID" @($tab)
+    if ($isSqlServer) { $r = Q "SELECT TABLE_SCHEMA AS OWNER, COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH AS DATA_LENGTH FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = ? ORDER BY TABLE_SCHEMA, ORDINAL_POSITION" @($tab) }
+    else { $r = Q "SELECT OWNER, COLUMN_NAME, DATA_TYPE, DATA_LENGTH FROM ALL_TAB_COLUMNS WHERE TABLE_NAME = ? ORDER BY OWNER, COLUMN_ID" @($tab) }
     if ($r.RowCount -eq 0) {
         Write-Host "  $tab : NOT VISIBLE to $($s.User)" -ForegroundColor Red
         $missing += $tab
@@ -154,7 +171,8 @@ if ($missing.Count -gt 0) {
 
 # ---- 3. what does SHPM_NUM look like? --------------------------------------
 Write-Host "(3) recent SHPM_NUM values - the configured key format is '$($s.ShipmentKeyFormat)'" -ForegroundColor White
-$sample = Q "SELECT SHPM_NUM, SHPM_ID FROM (SELECT SHPM_NUM, SHPM_ID FROM SHPM_T ORDER BY SHPM_ID DESC) WHERE ROWNUM <= ?" @([string]$SampleRows)
+if ($isSqlServer) { $sample = Q ("SELECT TOP {0} SHPM_NUM, SHPM_ID FROM SHPM_T ORDER BY SHPM_ID DESC" -f [int]$SampleRows) }
+else { $sample = Q "SELECT SHPM_NUM, SHPM_ID FROM (SELECT SHPM_NUM, SHPM_ID FROM SHPM_T ORDER BY SHPM_ID DESC) WHERE ROWNUM <= ?" @([string]$SampleRows) }
 Show-Rows $sample
 $parts = [string]$s.ShipmentKeyFormat -split '\{SHIPMENT_ID\}', 2
 $pattern = '^' + [regex]::Escape($parts[0]) + '\d{8}' + [regex]::Escape($parts[1]) + '$'
@@ -172,7 +190,8 @@ foreach ($ship in @($ShipmentNumber)) {
     $hit = Q "SELECT SHPM_ID, SHPM_NUM FROM SHPM_T WHERE SHPM_NUM = ?" @($key)
     if ($hit.RowCount -eq 0) {
         Write-Host "      no SHPM_T row has SHPM_NUM = '$key'. Looking for the 8 digits anywhere in SHPM_NUM:" -ForegroundColor Yellow
-        $like = Q "SELECT SHPM_ID, SHPM_NUM FROM SHPM_T WHERE SHPM_NUM LIKE ? AND ROWNUM <= 10" @("%$ship%")
+        if ($isSqlServer) { $like = Q "SELECT TOP 10 SHPM_ID, SHPM_NUM FROM SHPM_T WHERE SHPM_NUM LIKE ?" @("%$ship%") }
+        else { $like = Q "SELECT SHPM_ID, SHPM_NUM FROM SHPM_T WHERE SHPM_NUM LIKE ? AND ROWNUM <= 10" @("%$ship%") }
         Show-Rows $like
         if ($like.RowCount -gt 0) {
             Write-Host '      -> adjust config.loadDatabase.shipmentKeyFormat to match the stored form above.' -ForegroundColor Yellow
@@ -233,7 +252,8 @@ Write-Host ''
 # ---- 6. safe candidates for a first real tender ----------------------------
 Write-Host '(6) loads at PLANNED (305) with a carrier - candidates for a first real processTender' -ForegroundColor White
 Write-Host '    (tendering one CHANGES REAL STATE on TS1 - pick one nobody minds, and a human says go)' -ForegroundColor DarkGray
-$cand = Q "SELECT C.LD_LEG_ID, C.CARR_CD, C.LD_DESC, (SELECT MIN(A.SHPM_NUM) FROM SHPM_T A JOIN LD_LEG_DETL_T B ON A.SHPM_ID = B.SHPM_ID WHERE B.LD_LEG_ID = C.LD_LEG_ID) AS A_SHPM_NUM FROM LD_LEG_T C WHERE C.CUR_OPTLSTAT_ID = 305 AND C.CARR_CD IS NOT NULL AND ROWNUM <= 5"
+if ($isSqlServer) { $cand = Q "SELECT TOP 5 C.LD_LEG_ID, C.CARR_CD, C.LD_DESC, (SELECT MIN(A.SHPM_NUM) FROM SHPM_T A JOIN LD_LEG_DETL_T B ON A.SHPM_ID = B.SHPM_ID WHERE B.LD_LEG_ID = C.LD_LEG_ID) AS A_SHPM_NUM FROM LD_LEG_T C WHERE C.CUR_OPTLSTAT_ID = 305 AND C.CARR_CD IS NOT NULL" }
+else { $cand = Q "SELECT C.LD_LEG_ID, C.CARR_CD, C.LD_DESC, (SELECT MIN(A.SHPM_NUM) FROM SHPM_T A JOIN LD_LEG_DETL_T B ON A.SHPM_ID = B.SHPM_ID WHERE B.LD_LEG_ID = C.LD_LEG_ID) AS A_SHPM_NUM FROM LD_LEG_T C WHERE C.CUR_OPTLSTAT_ID = 305 AND C.CARR_CD IS NOT NULL AND ROWNUM <= 5" }
 Show-Rows $cand
 Write-Host ''
 

@@ -34,10 +34,17 @@
     Credential Manager (statusApi.credentialTarget), then a prompt. It is
     never written to disk and never logged.
 
+    A queue with its own TMS and status API (config.*.byQueue) is resolved
+    with -Queue, exactly as Send-Payloads resolves a run: for
+    PCS.WM.I2.PAYLOAD that is the Azure SQL TMS and the APIM JSON endpoint
+    (subscription key from TMS_APIM_KEY / Credential Manager TMS_APIM_KEY),
+    and -WhatIfEnvelope then prints the JSON bodies instead of envelopes.
+
     Examples
       .\Set-ShipmentStatus.ps1 -ShipmentNumber 10450003 -TargetStatus TENDERED
       .\Set-ShipmentStatus.ps1 -ShipmentNumber 10450003 -TargetStatus TENDERED -SystemLoadId 23354896
       .\Set-ShipmentStatus.ps1 -ShipmentNumber 10450003 -TargetStatus TENDER_ACCEPTED -SystemLoadId 23354896 -WhatIfEnvelope
+      .\Set-ShipmentStatus.ps1 -ShipmentNumber 95004764 -TargetStatus OPEN -Queue PCS.WM.I2.PAYLOAD
 #>
 [CmdletBinding()]
 param(
@@ -50,6 +57,11 @@ param(
     [string] $CarrierCode  = '',
     [string] $Token        = '',
     [string] $LoadDbPassword = '',
+    # The queue the shipment was sent to. A queue with its own TMS and status
+    # API (config.*.byQueue - PCS.WM.I2.PAYLOAD since 2026-10-05) is resolved
+    # here exactly as Send-Payloads resolves it for a run; blank = the
+    # shipped sections (the Oracle TMS and the TS1 SOAP service).
+    [string] $Queue = '',
     # Print the exact request bodies and send nothing. The offline path, and
     # the way to eyeball an envelope before it goes anywhere near TS1.
     [switch] $WhatIfEnvelope
@@ -66,12 +78,18 @@ if (-not $ConfigPath) { $ConfigPath = Join-Path $PSScriptRoot 'config.json' }
 . (Join-Path $PSScriptRoot 'lib/StatusApi.Common.ps1')
 
 $cfg = Import-HarnessConfig -Path $ConfigPath
+$queueNotes = @()
+if ($Queue) {
+    $queueNotes = @(Get-QueueDbNotes -Config $cfg -Queue $Queue)
+    $cfg = Resolve-HarnessConfigForQueue -Config $cfg -Queue $Queue
+}
 $settings = Get-StatusApiSettings -Config $cfg
 $plan = @(Get-StatusTransitionPlan -TargetStatus $TargetStatus)
 
 Write-Host ''
 Write-Host "Set-ShipmentStatus  $ShipmentNumber -> $TargetStatus" -ForegroundColor White
-Write-Host "  environment: $($settings.Environment)  $($settings.BaseUrl)" -ForegroundColor DarkGray
+Write-Host "  environment: $($settings.Environment) [$($settings.Protocol)]  $($settings.BaseUrl)" -ForegroundColor DarkGray
+foreach ($n in $queueNotes) { Write-Host "  $n" -ForegroundColor DarkGray }
 
 # The load database readers. Not configured is a legitimate state (everything
 # reports UNVERIFIED); configured-but-incomplete is reported and the run goes
@@ -114,10 +132,15 @@ if ($WhatIfEnvelope) {
         $carrier = $CarrierCode
         if (-not $carrier) { $carrier = '{CARRIER_FROM_LOAD}' }
         # Same names the real send uses, so the preview IS what would go out.
-        Write-Host (New-StatusApiEnvelope -Operation $op -SystemLoadId $loadId -SystemPlanId $planId `
-                        -CarrierCode $carrier -TenderAcceptedBy $settings.TenderAcceptedBy `
-                        -ReturnToOpenElement $settings.ReturnToOpenElement `
-                        -ReturnToOpenOperationName $settings.ReturnToOpenOperationName)
+        if ($settings.Protocol -eq 'json') {
+            Write-Host (New-StatusApiJsonBody -Operation $op -SystemLoadId $loadId -Settings $settings `
+                            -SystemPlanId $planId -CarrierCode $carrier)
+        } else {
+            Write-Host (New-StatusApiEnvelope -Operation $op -SystemLoadId $loadId -SystemPlanId $planId `
+                            -CarrierCode $carrier -TenderAcceptedBy $settings.TenderAcceptedBy `
+                            -ReturnToOpenElement $settings.ReturnToOpenElement `
+                            -ReturnToOpenOperationName $settings.ReturnToOpenOperationName)
+        }
     }
     Write-Host ''
     Write-Host 'Nothing sent (-WhatIfEnvelope).' -ForegroundColor Yellow

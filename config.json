@@ -95,6 +95,9 @@
     "oracleJdbcJar": "C:\\Users\\V320066\\Desktop\\sqldeveloper-24.3.1.347.1826-x64\\sqldeveloper\\jdbc\\lib\\ojdbc11.jar",
     "javaExe": "C:\\Users\\V320066\\Desktop\\sqldeveloper-24.3.1.347.1826-x64\\sqldeveloper\\jdk\\jre\\bin\\java.exe",
     "_jdbcNote": "oracleJdbcJar: path to ojdbc*.jar - SQL Developer ships one. javaExe: leave blank to reuse the MQ Explorer JRE (Java 6); set it to SQL Developer's own java.exe if the driver is ojdbc8 or newer, which needs Java 8+.",
+    "byQueue": {
+      "_comment": "A queue with its OWN message-log database, should one turn up: key = the exact queue name, value = the keys that differ from the section above (type oracle / sqlserver / mysql, host, port, databaseName or sid / serviceName, user, credentialTarget, jdbcJar for a JDBC engine, shipmentTable, legacyIdColumn, legacyIdPrefix, schema), merged over it by Resolve-HarnessConfigForQueue whenever a run or a Verify-Ids call knows its queue. An entry whose host is blank is a template and is ignored. NOTHING HERE TODAY: the WM route's messages are not logged in PCS and no message store for them is known - the database the owner gave on 2026-09-30 is the WM route's TMS, see loadDatabase.byQueue."
+    },
     "odpNetDllPath": "",
     "_odpNote": "Optional path to Oracle.ManagedDataAccess.dll. If blank or not found, the scripts run in offline mode: they emit a .sql file for you to run in SQL Developer and read the results back from an exported CSV. Offline mode needs no driver and is the expected path on a locked-down image."
   },
@@ -113,6 +116,17 @@
     "oracleJdbcJar": "",
     "javaExe": "",
     "_jdbcNote": "Blank = reuse database.oracleJdbcJar and database.javaExe (same ojdbc11, same SQL Developer Java 17). Name them only if this instance needs a different driver.",
+    "byQueue": {
+      "_comment": "THE LOAD DATABASE BY QUEUE (owner, 2026-09-30: 'whenever i use PCS.WM.I2.PAYLOAD i want to use this db' - 'i am using microsoft sql server to access this - authentication using SQL SERVER Authentication'). A queue's ADDs land in the TMS its route feeds; this entry is merged over the section above for that queue (Resolve-HarnessConfigForQueue: Send-Payloads once per run - readers, status polls, load facts; Verify-Ids' TMS side per id; Probe-LoadDb -Queue). PROVED 2026-09-30: today's WM single tests (S27, ids 95004332-95004336) failed every push with 'no load id found' because the Oracle instance below was polled, while all five sit in this database with load ids and status 305. type sqlserver is reached through .NET SqlClient - no driver jar, no JVM (Get-SqlClientConnectionString: encrypted, ApplicationIntent ReadOnly, SQL Server authentication). Password: NOT here - Windows Credential Manager under credentialTarget (cmdkey /generic:TMS_WM_DB /user:hu_ro_tmuser /pass, stored 2026-09-30) or the environment variable TMS_WM_DB_PASSWORD. Tables: dbo.SHPM_T, LD_LEG_T, LD_LEG_DETL_T, ELMT_T, CARR_T - the same names as the Oracle TMS, so the queries, key formats and columns above are inherited unchanged (loadIdSql and statusSql verified there 2026-09-30). sid / serviceName are blanked by the resolver because type is named. Every key present replaces the section's; a key omitted is inherited.",
+      "PCS.WM.I2.PAYLOAD": {
+        "type": "sqlserver",
+        "host": "otldgx8t2ubgijn8f437kd9x.database.windows.net",
+        "port": 1433,
+        "databaseName": "bg18ts2tmdb",
+        "user": "hu_ro_tmuser",
+        "credentialTarget": "TMS_WM_DB"
+      }
+    },
     "shipmentKeyFormat": "S{SHIPMENT_ID}_1_1",
     "_keyNote": "How SHPM_T.SHPM_NUM stores one of our 8-digit shipment numbers: S + the 8 digits + _1_1, with NO underscore after the S. CONFIRMED against a real row 2026-09-03 (shipment 45675641 is stored as S45675641_1_1). {SHIPMENT_ID} is replaced by the bare 8-digit number before it is bound. _1_1 is the first leg: multi-leg shipments carry _1_2, _1_3... as separate SHPM_T rows, so matching _1_1 exactly is deterministic. The harness still refuses to guess when a key resolves to more than one load.",
     "loadObject": "",
@@ -129,9 +143,21 @@
       "_factsNote": "What TMS made of the load, read after the status push and again after the MODIFY phase (2026-09-22, from the owner's errors.csv): the carrier, the SERVICE (SRVC_CD - what TMS shows as the 'service id', e.g. T-DRY / T-REEFER / P-DRY / T-SSM; the harness never sets it, TMS rates the load to one) and the stop count. Recorded in status-results.csv, status-after-modify.csv, the regression CSV and the report; never judged. One bind: the load id. Blank = not read.",
       "loadFactsSql": "SELECT C.CARR_CD, C.SRVC_CD, C.NUM_STOP FROM LD_LEG_T C WHERE C.LD_LEG_ID = ?",
       "_legsNote": "The LEGS of a shipment on the TMS side: a second destination is a SEPARATE SHPM_T row, S<8 digits>_2_1 next to the first stop's S<8 digits>_1_1 (proven 2026-09-22 on run-20260922-130256: every DD case at PLANNED and OPEN had the _2_1 row, none at TENDERED / TENDER_ACCEPTED). One bind: legsKeyFormat with the 8 digits inside it, matched with LIKE; the harness then keeps only rows of the form S<the digits>_<n>_<m>. Legs after ADD and after MODIFY go into the regression CSV and the report, so 'the second leg was not created' is read from the database rather than guessed. Blank = not read.",
-      "legsSql": "SELECT A.SHPM_NUM FROM SHPM_T A WHERE A.SHPM_NUM LIKE ?"
+      "legsSql": "SELECT A.SHPM_NUM FROM SHPM_T A WHERE A.SHPM_NUM LIKE ?",
+      "_legDetailsNote": "The same SHPM_T rows as legsSql, WHOLE (2026-09-30, owner: 'add rows in the result doc of what changed'): the first column must be SHPM_NUM (it is how the rows are filtered to this shipment and ordered L1, L2 ...); the rest are the columns changeFacts below names. Mapping proven on run-20260930-011113 by reading five known cases next to their payloads: FRM_SHPG_LOC_CD / TO_SHPG_LOC_CD = origin / destination of the leg; FRM_PKUP_DTT..TO_PKUP_DTT = the pickup window TMS holds (it follows the pull date DATE_197 + TIME_205, NOT the pickup stamps at 49/63 - S03's +2-day pickup move left it unchanged, S02's move of both did move it); FRM_DLVY_DTT..TO_DLVY_DTT = the delivery window (TO_DLVY_DTT date = the delivery date); CDTY_CD = commodity (DRY / REEFER); BS_WGT / TOT_PCE = weight / pieces (S06's units change moved both); RFRC_NUM3 = the ALCOHOL flag (Y when the record's NON_ALC_FLAG is N - S01 after its Y->N MODIFY reads Y, every non-alc load reads N). One bind, legsKeyFormat.",
+      "legDetailsSql": "SELECT A.SHPM_NUM, A.FRM_SHPG_LOC_CD, A.TO_SHPG_LOC_CD, A.FRM_PKUP_DTT, A.TO_PKUP_DTT, A.FRM_DLVY_DTT, A.TO_DLVY_DTT, A.CDTY_CD, A.BS_WGT, A.TOT_PCE, A.RFRC_NUM3 FROM SHPM_T A WHERE A.SHPM_NUM LIKE ?"
     },
-    "legsKeyFormat": "S{SHIPMENT_ID}_%"
+    "legsKeyFormat": "S{SHIPMENT_ID}_%",
+    "_changeFactsNote": "The 'Changes' cells (status-results.csv, status-after-modify.csv, the regression CSV's ChangesAfterAdd / ChangesAfterModify, the report's 'Changes after ADD / MODIFY'). Each group: label, the RECORD fields that mark it, the legDetailsSql columns that show it (per leg, L1 / L2 when the shipment has several) and / or the load facts (Carrier / Service / Stops). A case gets ONLY the groups whose fields differ between two consecutive messages of its own payloads (owner: 'dont add all fields for all test cases - do the ones that change only'), read after the push and again after the MODIFYs, comma-separated in one cell. Two DATE columns are joined with '..' (a window). Add a group here to show another field; never a code change.",
+    "changeFacts": [
+      { "label": "alc",       "fields": ["NON_ALC_FLAG"],                                                                                     "legColumns": ["RFRC_NUM3"] },
+      { "label": "origin",    "fields": ["ORIGIN_1", "ORIGIN_2"],                                                                             "legColumns": ["FRM_SHPG_LOC_CD"] },
+      { "label": "dest",      "fields": ["DESTINATION", "LOAD_SEQ_130", "SECOND_NUM"],                                                        "legColumns": ["TO_SHPG_LOC_CD"] },
+      { "label": "pickup",    "fields": ["PICKUP_DATE_1", "PICKUP_DATE_2", "PICKUP_TIME_1", "PICKUP_TIME_2", "DATE_197", "TIME_205"],          "legColumns": ["FRM_PKUP_DTT", "TO_PKUP_DTT"] },
+      { "label": "delivery",  "fields": ["DELIVERY_DATE_1", "DELIVERY_DATE_2", "DELIVERY_TIME_1", "DELIVERY_TIME_2"],                         "legColumns": ["FRM_DLVY_DTT", "TO_DLVY_DTT"] },
+      { "label": "commodity", "fields": ["COMMODITY_CODE", "COMMODITY_TEXT", "STATUS_122", "SHIP_MODE_1", "SHIP_MODE_2"],                    "legColumns": ["CDTY_CD"], "loadFacts": ["Service"] },
+      { "label": "weight",    "fields": ["PDCN1_SLOT", "PDCN2_SLOT", "PDCN3_SLOT", "PDCN4_SLOT", "PDCN5_SLOT"],                               "legColumns": ["BS_WGT", "TOT_PCE"] }
+    ]
   },
 
   "statusApi": {
@@ -140,6 +166,73 @@
     "baseUrl": "https://abus-tms-mulews-ts1.jdadelivers.com/webservices/services/TransportationManager2",
     "environment": "TS1",
     "credentialTarget": "TMS_STATUS_API",
+    "byQueue": {
+      "_comment": "A queue whose loads live in ANOTHER TMS names that TMS's status API here (2026-10-05). The WM route's loads sit in the Azure TMS under loadDatabase.byQueue, and that TMS is driven through an Azure APIM JSON endpoint (the owner's brief, 2026-10-05), NOT the TransportationManager2 SOAP service above - so the entry carries protocol 'json' and its own request templates, and the three SOAP envelopes are never used for it. The resolver merges every non-underscore key here over the section for that queue (Resolve-HarnessConfigForQueue); the transition map, the carrier-from-the-load rule, SystemPlanID 9999 and the CUR_OPTLSTAT_ID poll as the only proof are unchanged. An entry with a blank baseUrl is a template and is ignored.",
+      "PCS.WM.I2.PAYLOAD": {
+        "_comment": "Non-prod Azure APIM transportLoadUpdates endpoint. The %2F in the path is part of the route and goes out EXACTLY as written (.NET keeps it; tests/13 pins it). The key is the APIM subscription key, read from the TMS_APIM_KEY environment variable or the Credential Manager generic credential TMS_APIM_KEY (cmdkey /generic:TMS_APIM_KEY /user:apim /pass) and sent as the Ocp-Apim-Subscription-Key header - never Basic auth, never logged.",
+        "baseUrl": "https://apim-tms-non-prod.azure-api.net/v1/Post/dp%2Finteractive%2FtransportLoadUpdates%2Fv1",
+        "environment": "APIM-NONPROD",
+        "credentialTarget": "TMS_APIM_KEY",
+        "protocol": "json",
+        "pushGapSeconds": 2,
+        "_pushGapSecondsNote": "The pause between one case's status push and the next ON THIS QUEUE (owner, 2026-10-05, after the 17-minute status phase of run-20261005-193738 where the shipped 5 s pause was 65% of the time): 2 s, merged over statusApi.pushGapSeconds (5, kept for the TS1 SOAP route where back-to-back pushes caused TMS errors on 2026-09-14). The pause is only taken after a case that actually called the API; PLANNED and refused cases leave nothing to space out. Raise it back if the Error column shows TMS refusing fast pushes.",
+        "json": {
+          "_comment": "One request template per operation of the transition map (returnToOpen = OPEN, tender = TENDERED, tenderAccept = the second step of TENDER_ACCEPTED), copied from the owner's brief byte for byte. Placeholders are WHOLE string values and are substituted by walking the structure, never by editing JSON text: {{loadId}} the load's LD_LEG_ID, {{planId}} statusApi.systemPlanId, {{carrierId}} the carrier read from the load (never defaulted). returnToOpen and setLoadToPlanned are JSON ARRAYS, tender and tenderAccept single OBJECTS - sent as given. autoAcceptControlCode is AUTOACCEPTCTRL_FALSE - NOT the brief's AUTOACCEPTCTRL_NULL: run-20261005-193738 sent NULL and every NAFL / HJCS load (8 of 38 TENDERED cases) was accepted the moment it was tendered, while FALSE is what has held TENDERED on the SOAP side since 2026-09-07; verified live on a NAFL load the same evening. setLoadToPlanned is carried for completeness; PLANNED needs no call after an ADD and the harness never sends it.",
+          "subscriptionKeyHeader": "Ocp-Apim-Subscription-Key",
+          "templates": {
+            "returnToOpen": [
+              {
+                "documentActionCode": "CHANGE_BY_REFRESH",
+                "transportLoadUpdateId": "{{loadId}}",
+                "updateTypeCode": "LoadReturnToOpen",
+                "loadReturnToOpen": [
+                  {
+                    "transportLoadId": "{{loadId}}",
+                    "planId": "{{planId}}"
+                  }
+                ]
+              }
+            ],
+            "setLoadToPlanned": [
+              {
+                "documentActionCode": "CHANGE_BY_REFRESH",
+                "transportLoadUpdateId": "{{loadId}}",
+                "updateTypeCode": "SetLoadToPlanned",
+                "setLoadToPlanned": {
+                  "transportLoadId": [
+                    "{{loadId}}"
+                  ],
+                  "autoTenderLoad": false
+                }
+              }
+            ],
+            "tender": {
+              "documentActionCode": "CHANGE_BY_REFRESH",
+              "transportLoadUpdateId": "{{loadId}}",
+              "updateTypeCode": "Tender",
+              "tenderMaintain": {
+                "autoAcceptControlCode": "AUTOACCEPTCTRL_FALSE",
+                "loadTenderData": {
+                  "transportLoadId": "{{loadId}}"
+                }
+              }
+            },
+            "tenderAccept": {
+              "documentActionCode": "CHANGE_BY_REFRESH",
+              "transportLoadUpdateId": "{{loadId}}",
+              "updateTypeCode": "TenderAccept",
+              "tenderMaintain": {
+                "loadTenderData": {
+                  "transportLoadId": "{{loadId}}",
+                  "carrierId": "{{carrierId}}",
+                  "tenderAcceptedBy": "EDI"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "_credentialNote": "NO TOKEN LIVES IN THIS FILE. Resolution order matches the DB password: 1) TMS_STATUS_API_TOKEN environment variable, 2) Windows Credential Manager generic credential named by credentialTarget (cmdkey /generic:TMS_STATUS_API /user:api /pass), 3) interactive prompt, held in memory for the session only. The value is the base64 blob that follows 'Basic '. Never written to disk, never logged, never committed - the Authorization header is excluded from every log line.",
     "timeoutSeconds": 60,
     "retry": {
@@ -215,6 +308,12 @@
     "max": 99999999
   },
 
+  "manualSteps": {
+    "_comment": "Steps the OPERATOR does by hand at the gate - after the operational status pushes, before Send MODIFY (owner, 2026-09-30: 'if this test case is involved put a note to change the carrier to SCDS and service id to P-DRY after the operational status change phase where you usually stop - make it highlighted'). Each afterStatusPush entry names the scenarios by a wildcard over the scenario id / test name and gives the step. Send-Payloads prints the matched steps as a framed banner (yellow on red) at the end of the ADD phase with every matching case's ship id and load id; the UI shows the same lines, a red notice above the gate and a red gate checkbox. In a single test and in the regression matrix alike - whenever such a case is in the run. Only rows a case matches are shown; an empty list switches it off.",
+    "afterStatusPush": [
+      { "match": "*PDRY*", "step": "Change the CARRIER to SCDS and the SERVICE ID to P-DRY on these loads in TMS, then continue" }
+    ]
+  },
   "timing": {
     "_comment": "THE SEND FLOW IS BATCHED (owner, 2026-09-03: 'needs to be fast'). Send-Payloads puts every ADD on the queue back to back, waits ONCE - addSettleSeconds after a single ADD, batchSettleSeconds after several; both 120 since 2026-09-14 evening, the owner wants the full two minutes before any status is touched - then pushes every case to its status (one at a time, pushGapSeconds apart, see statusApi); the MODIFY phase does the same (send all, one settle wait, one status read per case). addToModifyDelaySeconds and scenarioGapSeconds are still written into the manifest's DelayAfterSeconds for the record but Send-Payloads no longer waits on them; the delay_seconds scenario column is likewise recorded, not honoured.",
     "addSettleSeconds": 120,
@@ -227,6 +326,20 @@
     "setupSettleSeconds": 240,
     "_modifyWaits150Note": "modifyRoundGapSeconds and afterLastModifySettleSeconds were 240 from 2026-09-24 to 2026-09-30 (owner: four minutes after any MODIFY); 150 since 2026-09-30 (owner: 'reduce time from 240 secs to 150 secs after each modify phase in regression testing'). setupSettleSeconds stays 240: it is the wait BEFORE the push after a DD row's second-stop message, and shortening it is what left the pushes with one leg on 2026-09-30.",
     "singleTestSettleSeconds": 60,
+    "regressionMinimumSeconds": 150,
+    "_regressionMinimumNote": "REGRESSION RUNS (more than one test case) keep no STAGE wait under this many seconds (owner, 2026-09-30: 'even in the normal scenario in regression testing keep all timings which are less than 150 secs as 150 secs'). Applied by Get-RegressionFloorSeconds in Send-Payloads to the settle after the ADDs (120 -> 150), the setup gap (60 -> 150, between the ADDs and the setup round and between setup rounds), the setup settle (240, unchanged), the MODIFY round gap (150, unchanged) and the after-last-MODIFY settle (260, unchanged). NOT applied to statusApi.pushGapSeconds - the 5 s pause between one push and the next is not a stage wait (150 s there would add hours to a run). A SINGLE TEST is not a regression run: it keeps singleTestSettleSeconds (60) and its 60 s setup gap, subject only to addSettleMinimumByQueue. Remove the key to switch it off.",
+    "addSettleMinimumByQueue": {
+      "_comment": "The LEAST the wait after the ADDs (before any status push) may be, by queue NAME, when an ADD of the run went to that queue (owner, 2026-09-30: 'when in PCS.WM.I2.PAYLOAD after ADD we need to have 160 secs wait even in single test, this is the minimum'; later that day: 'after add for wm queue can u increase wait time in single and regression tests to 180 secs'; 2026-10-05: 'for this queue after add u will need to keep it to 300 secs', then 'actually make it 400 secs'; later that day, after the owner raised the Azure ingestion's processing capacity: 'the azure was the problem i increased processing time you can now decrease it to 200 secs', then 'actually make it 140 secs'). NOTE: 140 is under the 150 s regression floor (timing.regressionMinimumSeconds), so in a matrix run the WM waits stay at 150 s; the 140 bites in a SINGLE test (60 -> 140). Since 2026-10-05 it also governs the wait before the setup round. Applied last, so it raises the single test's 60 and the matrix's 120 (150 with the regression floor) to 180 on the WM queue and never lowers anything; the setup settle (240) is already above it. Only the queues listed here are affected - PCS.WM.I2.PAYLOAD_ASB is a different queue and keeps the ordinary waits. Remove a queue to drop its minimum.",
+      "PCS.WM.I2.PAYLOAD": 140
+    },
+    "afterLastModifySettleByQueue": {
+      "_comment": "A queue's OWN wait after the last MODIFY round before the status read (owner, 2026-10-05: 'after modify i need to only wait 150 secs' - 'this is for pcs.wm.i2.payload queue only'): queue NAME -> seconds, REPLACING afterLastModifySettleSeconds (260) for a run whose closed cases went to that queue. ASB / LA are not listed and keep 260. The single-test rule (60) and the floors (regressionMinimumSeconds 150, modifySettleMinimumByQueue) still apply after it: a WM matrix waits 150, a WM single test 140.",
+      "PCS.WM.I2.PAYLOAD": 150
+    },
+    "modifySettleMinimumByQueue": {
+      "_comment": "(2026-10-05, owner: '140 secs after each after modify phases' - 240 -> 140; NOTE 140 is under the 150 s regression floor and the 260 s after-last settle, so in a MATRIX the WM MODIFY waits are 150 / 260 and the 140 shows in a SINGLE test, 60 -> 140.) The LEAST a MODIFY-stage wait may be, by queue NAME - the gap between MODIFY rounds and the settle after the last round before the status read - when a MODIFY of the run went to that queue (owner, 2026-09-30: 'after modify keep at least 240 secs only for this queue', the WM payload queue; the same message raised the after-ADD minimum above from 160 to 180). Applied last, single test and regression alike, only ever raising: on WM the single test's 60 becomes 240 for both waits, the matrix's round gap 150 becomes 240 and its after-last settle stays 260. Other queues keep the ordinary waits. Remove a queue to drop its minimum.",
+      "PCS.WM.I2.PAYLOAD": 140
+    },
     "_singleTestSettleNote": "A SINGLE TEST is a run holding exactly one test case (one scenario at one status - the UI's Single test mode). Owner, 2026-09-29: 'wait 60 secs in single tests after each stage - after all adds 60 secs and 1 stage of modify again wait 60 secs'. In such a run this value replaces the stage waits of the plain flow: the settle after the ADDs before the push, the gap between MODIFY rounds and the settle after the last MODIFY before the status read. It NEVER replaces the wait after a setup round (setupSettleSeconds, 240): on 2026-09-30 five DD single tests pushed a minute after the second-stop message and every one found ONE leg - TMS needs the four minutes to attach the stop before the push. Any run with more than one case keeps the regression waits above. Remove the key to switch it off. Quick-Test -CheckAfterSeconds defaults to 60 for the same reason.",
     "_setupSettleNote": "The wait after the LAST setup round (a MODIFY-kind message) before any status is pushed - owner, 2026-09-24: four minutes after a MODIFY goes out, in a single test and in regression testing alike. Absent = batchSettleSeconds. The same four minutes are modifyRoundGapSeconds (between MODIFY rounds) and afterLastModifySettleSeconds (before the status-after-MODIFY read); Quick-Test -CheckAfterSeconds defaults to 240 too.",
     "_afterLastModifySettleNote": "How long Send-Payloads waits after the LAST MODIFY round has gone out before reading the status after MODIFY (owner, 2026-09-15: 'after the last modify is sent you might have to wait for some more time'). Ten minutes, the most TMS has been seen to take over a MODIFY. Absent = the batch settle (120). The status-after-MODIFY observation window (statusApi.verify.afterModifyObserveSeconds) starts AFTER this wait.",

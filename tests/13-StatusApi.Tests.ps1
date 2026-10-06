@@ -454,13 +454,17 @@ It 'TENDER_ACCEPTED walks both calls in order, verifying after each' {
 It 'a tender rejection between the two calls stops the accept from being sent' {
     # processTender succeeds at HTTP level but the load lands on 315. The
     # accept must never go out against a rejected tender.
-    $state = [pscustomobject]@{ Bodies = @() }
+    # The fake DB moves like the real one: PLANNED until the tender goes out,
+    # then 315 (since 2026-10-05 a load ALREADY at 315 before any call is
+    # refused by name up front - the second half of this test).
+    $state = [pscustomobject]@{ Bodies = @(); Status = '305' }
     $invoker = {
         param($Url, $Body, $TimeoutSec)
         $state.Bodies += $Body
+        $state.Status = '315'
         return [pscustomobject]@{ StatusCode = 200; Body = $script:OkBody; Transport = '' }
     }.GetNewClosure()
-    $rejected = { param($Ship) return '315' }
+    $rejected = { param($Ship) return $state.Status }.GetNewClosure()
     $res = Set-ShipmentStatus -ShipmentNumber '10000001' -TargetStatus 'TENDER_ACCEPTED' -Settings $script:Set `
                 -SystemLoadId '23354896' -HttpInvoker $invoker -StatusReader $rejected `
                 -CarrierReader { param($L) return 'ABCD' } -Sleeper $script:NoSleep
@@ -468,6 +472,14 @@ It 'a tender rejection between the two calls stops the accept from being sent' {
     Assert-Equal 1 $state.Bodies.Count 'only the tender was sent'
     Assert-Equal 'TENDER_REJECTED' $res.StatusReached
     Assert-Match $res.Error 'TENDER REJECTED'
+    # Already rejected before the walk: refused by name, nothing sent at all.
+    $res = Set-ShipmentStatus -ShipmentNumber '10000001' -TargetStatus 'TENDER_ACCEPTED' -Settings $script:Set `
+                -SystemLoadId '23354896' -HttpInvoker $invoker -StatusReader $rejected `
+                -CarrierReader { param($L) return 'ABCD' } -Sleeper $script:NoSleep
+    Assert-True (-not $res.Ok)
+    Assert-Equal 1 $state.Bodies.Count 'nothing more was sent'
+    Assert-Equal 'TENDER_REJECTED' $res.StatusReached
+    Assert-Match $res.Error 'already at TENDER_REJECTED before any call'
 }
 
 It 'an unresolvable carrier holds back the TENDER, so no load is stranded' {
@@ -752,4 +764,430 @@ It 'the shipped config says Do not Auto-Accept, the settings loader reads it, an
     $cfgNo.statusApi.PSObject.Properties.Remove('tender')
     $setNo = Get-StatusApiSettings -Config $cfgNo
     Assert-Equal '' $setNo.TenderAutoAcceptControl 'no section = blank'
+}
+
+# ---------------------------------------------------------------- the per-queue minimum after the ADDs (owner, 2026-09-30)
+It 'an ADD to PCS.WM.I2.PAYLOAD gets at least 140 s before any push - single test and matrix alike, never less, never lowering anything' {
+    # Owner, 2026-09-30: "when in PCS.WM.I2.PAYLOAD after ADD we need to
+    # have 160 secs wait even in single test, this is the minimum" - then,
+    # later that day: "after add for wm queue can u increase wait time in
+    # single and regression tests to 180 secs"; 2026-10-05: "for this queue after
+    # add u will need to keep it to 300 secs", then "actually make it 400 secs", then, after raising the Azure
+    # ingestion's capacity: "you can now decrease it to 200 secs", then "actually make it 140 secs".
+    $min = $script:Cfg.timing.addSettleMinimumByQueue
+    Assert-Equal 140 ([int]$min.'PCS.WM.I2.PAYLOAD') 'config.json: 140 s on the WM payload queue (160 then 180 on 2026-09-30; 300, 400, 200 earlier on 2026-10-05)'
+    Assert-True (-not $min.PSObject.Properties['PCS.WM.I2.PAYLOAD_ASB']) 'the ASB queue is not listed - it keeps the ordinary waits'
+    Assert-True (-not $min.PSObject.Properties['PCS.LA.I2.PAYLOAD']) 'nor LA'
+    # The function, lifted from Send-Payloads and run against the shipped config.
+    $t = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
+    foreach ($name in 'Get-QueueSettleFloor', 'Get-AddSettleFloor', 'Get-ModifySettleFloor') {
+        $m = [regex]::Match($t, "(?ms)^function $name \{.*?^\}")
+        Assert-True $m.Success "$name exists"
+        Invoke-Expression $m.Value
+    }
+    $cfg = $script:Cfg
+    $f = Get-AddSettleFloor -Queues @('PCS.WM.I2.PAYLOAD')
+    Assert-Equal 140 ([int]$f.Seconds) 'WM: 140'
+    Assert-Equal 'PCS.WM.I2.PAYLOAD' $f.Queue 'and says which queue'
+    Assert-Equal 140 ([int](Get-AddSettleFloor -Queues @('pcs.wm.i2.payload')).Seconds) 'exact name, case-insensitive'
+    Assert-Equal 0 ([int](Get-AddSettleFloor -Queues @('PCS.WM.I2.PAYLOAD_ASB')).Seconds) 'ASB: no minimum (a different queue)'
+    Assert-Equal 0 ([int](Get-AddSettleFloor -Queues @('PCS.LA.I2.PAYLOAD')).Seconds) 'LA: none'
+    Assert-Equal 140 ([int](Get-AddSettleFloor -Queues @('PCS.WM.I2.PAYLOAD_ASB', 'PCS.WM.I2.PAYLOAD')).Seconds) 'a mixed run takes the largest minimum'
+    Assert-Equal 0 ([int](Get-AddSettleFloor -Queues @()).Seconds) 'no ADDs, no minimum'
+    $cfg = [pscustomobject]@{ timing = [pscustomobject]@{ addSettleSeconds = 120 } }
+    Assert-Equal 0 ([int](Get-AddSettleFloor -Queues @('PCS.WM.I2.PAYLOAD')).Seconds) 'no addSettleMinimumByQueue block: nothing raised'
+    # Applied LAST at the ADD settle, after the single-test replacement, and only ever raising.
+    Assert-Match $t 'if \(\$oneCase -ge 0\) \{ \$settle = \$oneCase; \$settleKey = ''timing\.singleTestSettleSeconds - this run is a single test case'' \}\s+\}\s+#[\s\S]{0,2000}\$floor = Get-AddSettleFloor -Queues @\(\$addsSentNow \| ForEach-Object \{ \[string\]\$_\.Queue \}\)\s+if \(\$floor\.Seconds -gt \$settle\) \{' 'the minimum is applied after the single-test 60 s and only when it is larger'
+    Assert-True ($t.IndexOf('$floor = Get-AddSettleFloor') -lt $t.IndexOf('Waiting ${settle}s ($settleKey) for TMS to absorb them')) 'before the wait itself'
+    # The test config switches it off, like every other wait.
+    $r = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'tests/Run-Tests.ps1'))
+    Assert-Match $r 'addSettleMinimumByQueue = \[pscustomobject\]@\{\}' 'Run-Tests zeroes it'
+}
+
+# ---------------------------------------------------------------- no regression stage wait under 150 s (owner, 2026-09-30)
+It 'a regression run keeps every stage wait at 150 s or more; a single test keeps its own waits; the push gap is untouched' {
+    # Owner, 2026-09-30: "even in the normal scenario in regression testing
+    # keep all timings which are less than 150 secs as 150 secs".
+    Assert-Equal 150 ([int]$script:Cfg.timing.regressionMinimumSeconds) 'config.json: the regression floor is 150 s'
+    Assert-Equal 5 ([int]$script:Cfg.statusApi.pushGapSeconds) 'the 5 s pause between pushes is not a stage wait and stays'
+    Assert-Equal 60 ([int]$script:Cfg.timing.setupGapSeconds) 'the setup gap value itself stays 60 (a single test still uses it)'
+    Assert-Equal 120 ([int]$script:Cfg.timing.batchSettleSeconds) 'the batch settle value stays 120 - the floor raises it at run time'
+    # The helpers, lifted from Send-Payloads: two cases = regression (150), one case = single test (0).
+    $t = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
+    foreach ($name in 'Test-SingleTestRun', 'Get-RegressionFloorSeconds') {
+        $m = [regex]::Match($t, "(?ms)^function $name \{.*?^\}")
+        Assert-True $m.Success "$name exists"
+        Invoke-Expression $m.Value
+    }
+    $cfg = $script:Cfg
+    $manifestAll = @([pscustomobject]@{ ScenarioId = 'S01'; Status = 'PLANNED'; Queue = 'Q' }, [pscustomobject]@{ ScenarioId = 'S01'; Status = 'OPEN'; Queue = 'Q' })
+    Assert-True (-not (Test-SingleTestRun)) 'two cases: a regression run'
+    Assert-Equal 150 (Get-RegressionFloorSeconds) 'regression: the floor is 150'
+    $manifestAll = @([pscustomobject]@{ ScenarioId = 'S01'; Status = 'PLANNED'; Queue = 'Q' }, [pscustomobject]@{ ScenarioId = 'S01'; Status = 'PLANNED'; Queue = 'Q' })
+    Assert-True (Test-SingleTestRun) 'one case, two messages: a single test'
+    Assert-Equal 0 (Get-RegressionFloorSeconds) 'single test: no floor - its own 60 s stand'
+    $cfg = [pscustomobject]@{ timing = [pscustomobject]@{ addSettleSeconds = 120 } }
+    $manifestAll = @([pscustomobject]@{ ScenarioId = 'S01'; Status = 'PLANNED'; Queue = 'Q' }, [pscustomobject]@{ ScenarioId = 'S02'; Status = 'PLANNED'; Queue = 'Q' })
+    Assert-Equal 0 (Get-RegressionFloorSeconds) 'key absent: no floor'
+    # Applied at every stage wait - the setup gap, the ADD settle (before the per-queue minimum), the round gap, the after-last settle - and only ever raising.
+    Assert-Equal 4 (([regex]::Matches($t, '\$floorR = Get-RegressionFloorSeconds')).Count) 'four stage-wait sites'
+    Assert-Match $t '\$setupGap = Get-SetupGapSeconds\s+\$setupGapKey = ''timing\.setupGapSeconds''\s+#[^\n]*\n\s+\$floorR = Get-RegressionFloorSeconds\s+if \(\$floorR -gt \$setupGap\) \{ \$setupGap = \$floorR' 'the setup gap (60 -> 150 in a regression run)'
+    Assert-Match $t 'if \(\$floorR -gt \$settle\) \{ \$settle = \$floorR; \$settleKey = "timing\.regressionMinimumSeconds[^"]*" \}\s+\$floor = Get-AddSettleFloor' 'the ADD settle, before the per-queue minimum (WM 160 still wins)'
+    Assert-Match $t 'if \(\$oneCase -ge 0\) \{ \$roundGap = \$oneCase \}\s+#[^\n]*\n\s+\$floorR = Get-RegressionFloorSeconds\s+if \(\$floorR -gt \$roundGap\) \{ \$roundGap = \$floorR \}' 'the MODIFY round gap'
+    Assert-Match $t 'this run is a single test case'' \}\s+#[^\n]*\n\s+\$floorR = Get-RegressionFloorSeconds\s+if \(\$floorR -gt \$settle\) \{ \$settle = \$floorR;[^\n]*\n[\s\S]{0,700}if \(\$closedInModifyPhase -eq 0\)' 'the after-last-MODIFY settle'
+    Assert-True ($t -notmatch 'pushedSoFar[\s\S]{0,300}Get-RegressionFloorSeconds') 'never the push gap'
+    $r = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'tests/Run-Tests.ps1'))
+    Assert-Match $r 'regressionMinimumSeconds = 0' 'Run-Tests zeroes it'
+}
+
+# ---------------------------------------------------------------- at least 140 s after a MODIFY on the WM queue (owner, 2026-09-30: 240; 2026-10-05: 140)
+It 'a MODIFY to PCS.WM.I2.PAYLOAD gets at least 140 s between rounds and before the status read - single test and matrix alike, only raising' {
+    # Owner, 2026-09-30: "after modify keep at least 240 secs only for this queue";
+    # 2026-10-05: "140 secs after each after modify phases". Under the 150 s
+    # regression floor, so a matrix keeps 150 / 260 and a single test goes 60 -> 140.
+    Assert-Equal 140 ([int]$script:Cfg.timing.modifySettleMinimumByQueue.'PCS.WM.I2.PAYLOAD') 'config.json: 140 s after a MODIFY on WM (240 before 2026-10-05)'
+    Assert-True (-not $script:Cfg.timing.modifySettleMinimumByQueue.PSObject.Properties['PCS.WM.I2.PAYLOAD_ASB']) 'ASB is not listed'
+    $t = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
+    foreach ($name in 'Get-QueueSettleFloor', 'Get-ModifySettleFloor') {
+        $m = [regex]::Match($t, "(?ms)^function $name \{.*?^\}")
+        Assert-True $m.Success "$name exists"
+        Invoke-Expression $m.Value
+    }
+    $cfg = $script:Cfg
+    Assert-Equal 140 ([int](Get-ModifySettleFloor -Queues @('PCS.WM.I2.PAYLOAD')).Seconds) 'WM: 140'
+    Assert-Equal 'PCS.WM.I2.PAYLOAD' (Get-ModifySettleFloor -Queues @('PCS.WM.I2.PAYLOAD')).Queue
+    Assert-Equal 0 ([int](Get-ModifySettleFloor -Queues @('PCS.WM.I2.PAYLOAD_ASB')).Seconds) 'ASB: none'
+    Assert-Equal 0 ([int](Get-ModifySettleFloor -Queues @()).Seconds) 'no MODIFYs, no minimum'
+    $cfg = [pscustomobject]@{ timing = [pscustomobject]@{ addSettleSeconds = 120 } }
+    Assert-Equal 0 ([int](Get-ModifySettleFloor -Queues @('PCS.WM.I2.PAYLOAD')).Seconds) 'key absent: nothing raised'
+    # Applied at both MODIFY-stage waits, after the regression floor, only when larger.
+    Assert-Match $t 'if \(\$floorR -gt \$roundGap\) \{ \$roundGap = \$floorR \}\s+#[\s\S]{0,400}\$floorM = Get-ModifySettleFloor -Queues @\(\$mods \| ForEach-Object \{ \[string\]\$_\.Queue \}\)\s+if \(\$floorM\.Seconds -gt \$roundGap\) \{ \$roundGap = \$floorM\.Seconds \}' 'the round gap, from the queues of this phase''s MODIFYs'
+    Assert-Match $t '\$floorM = Get-ModifySettleFloor -Queues @\(\$closedNow \| ForEach-Object \{ \[string\]\$_\.Queue \}\)\s+if \(\$floorM\.Seconds -gt \$settle\) \{\s+\$settle = \$floorM\.Seconds' 'the after-last settle, from the closed cases'' queues'
+    Assert-True ($t.IndexOf('$floorM = Get-ModifySettleFloor -Queues @($closedNow') -lt $t.IndexOf('if ($closedInModifyPhase -eq 0) {')) 'before the all-setup zeroing and the wait'
+    $r = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'tests/Run-Tests.ps1'))
+    Assert-Match $r 'modifySettleMinimumByQueue = \[pscustomobject\]@\{\}' 'Run-Tests zeroes it'
+}
+
+# ---------------------------------------------------------------- the JSON transport (the WM queue's APIM status API, 2026-10-05)
+# The WM route's loads live in the Azure TMS, and that TMS is driven through
+# an Azure APIM JSON endpoint, not TransportationManager2 SOAP. The shipped
+# config names it under statusApi.byQueue."PCS.WM.I2.PAYLOAD" with
+# protocol json and the owner's request templates; everything else - the
+# transition map, carrier from the load, plan id 9999, the DB poll - is
+# shared with the SOAP path. Nothing here opens a socket.
+function Get-WmStatusSettings {
+    $cfg = Import-HarnessConfig -Path (Join-Path $RepoRoot 'config.json')
+    return (Get-StatusApiSettings -Config (Resolve-HarnessConfigForQueue -Config $cfg -Queue 'PCS.WM.I2.PAYLOAD'))
+}
+
+It 'the shipped config drives PCS.WM.I2.PAYLOAD through the APIM JSON endpoint, and the ASB / LA queues through TS1 SOAP' {
+    $wm = Get-WmStatusSettings
+    Assert-Equal 'json' $wm.Protocol
+    Assert-Equal 'https://apim-tms-non-prod.azure-api.net/v1/Post/dp%2Finteractive%2FtransportLoadUpdates%2Fv1' $wm.BaseUrl 'the route, %2F kept exactly as written'
+    Assert-Equal 'TMS_APIM_KEY' $wm.CredentialTarget 'its own secret, never the TS1 token'
+    Assert-Equal 'Ocp-Apim-Subscription-Key' $wm.SubscriptionKeyHeader
+    Assert-Equal 'APIM-NONPROD' $wm.Environment
+    foreach ($n in 'returnToOpen', 'tender', 'tenderAccept') { Assert-True ([bool]$wm.JsonTemplates.PSObject.Properties[$n]) "template $n" }
+    Assert-Equal 'soap' $script:Set.Protocol 'the shipped section is still the SOAP service'
+    Assert-True ($null -eq $script:Set.JsonTemplates) 'and carries no templates'
+    $cfg = Import-HarnessConfig -Path (Join-Path $RepoRoot 'config.json')
+    Assert-Equal 'soap' (Get-StatusApiSettings -Config (Resolve-HarnessConfigForQueue -Config $cfg -Queue 'PCS.WM.I2.PAYLOAD_ASB')).Protocol 'ASB: SOAP'
+    # .NET keeps an escaped slash in the path - the APIM route depends on it.
+    Assert-Equal '/v1/Post/dp%2Finteractive%2FtransportLoadUpdates%2Fv1' ([uri]$wm.BaseUrl).PathAndQuery '%2F survives [uri]'
+    Assert-Match ([System.IO.File]::ReadAllText((Join-Path $RepoRoot 'lib/StatusApi.Common.ps1'))) 'Invoke-WebRequest -Uri \(\[uri\]\$Url\)' 'and the transport posts the [uri] as is'
+}
+
+It 'each JSON body reproduces the owner''s template exactly - arrays stay arrays, objects stay objects, only the placeholders change' {
+    $wm = Get-WmStatusSettings
+    $open = New-StatusApiJsonBody -Operation 'ProcessLoadReturnToOpen' -SystemLoadId '23734518' -Settings $wm -SystemPlanId '9999'
+    Assert-Equal '[{"documentActionCode":"CHANGE_BY_REFRESH","transportLoadUpdateId":"23734518","updateTypeCode":"LoadReturnToOpen","loadReturnToOpen":[{"transportLoadId":"23734518","planId":"9999"}]}]' $open 'OPEN: a one-element ARRAY, plan id 9999'
+    $tender = New-StatusApiJsonBody -Operation 'processTender' -SystemLoadId '23734518' -Settings $wm
+    # AUTOACCEPTCTRL_FALSE, not the brief's AUTOACCEPTCTRL_NULL: with NULL every NAFL / HJCS load was accepted the moment it was tendered (run-20261005-193738, 8 of 38 TENDERED cases); FALSE is what holds TENDERED, as on the SOAP side since 2026-09-07.
+    Assert-Equal '{"documentActionCode":"CHANGE_BY_REFRESH","transportLoadUpdateId":"23734518","updateTypeCode":"Tender","tenderMaintain":{"autoAcceptControlCode":"AUTOACCEPTCTRL_FALSE","loadTenderData":{"transportLoadId":"23734518"}}}' $tender 'TENDERED: an OBJECT, auto-accept OFF'
+    $accept = New-StatusApiJsonBody -Operation 'processTenderAccept' -SystemLoadId '23734518' -Settings $wm -CarrierCode 'WENL'
+    Assert-Equal '{"documentActionCode":"CHANGE_BY_REFRESH","transportLoadUpdateId":"23734518","updateTypeCode":"TenderAccept","tenderMaintain":{"loadTenderData":{"transportLoadId":"23734518","carrierId":"WENL","tenderAcceptedBy":"EDI"}}}' $accept 'TENDER_ACCEPTED: the carrier read from the load, tenderAcceptedBy EDI'
+    # The planned template is carried (the brief lists it) but never sent: PLANNED needs no call.
+    $planned = ConvertTo-Json -InputObject (Copy-StatusApiJsonNode -Node $wm.JsonTemplates.setLoadToPlanned -Values @{ '{{loadId}}' = '7' }) -Depth 20 -Compress
+    Assert-Equal '[{"documentActionCode":"CHANGE_BY_REFRESH","transportLoadUpdateId":"7","updateTypeCode":"SetLoadToPlanned","setLoadToPlanned":{"transportLoadId":["7"],"autoTenderLoad":false}}]' $planned 'a bool stays a bool, a one-element array stays an array'
+    Assert-Equal 0 (@(Get-StatusTransitionPlan -TargetStatus 'PLANNED')).Count 'PLANNED still makes no call'
+    # Placeholders are whole string VALUES: a load id that looks like JSON is data, and nothing is ever spliced into JSON text.
+    $odd = New-StatusApiJsonBody -Operation 'processTender' -SystemLoadId '1"},"x":"' -Settings $wm
+    Assert-Match $odd '"transportLoadId":"1\\"\},\\"x\\":\\""' 'a hostile id is escaped, not spliced'
+    Assert-Throws { New-StatusApiJsonBody -Operation 'processTenderAccept' -SystemLoadId '1' -Settings $wm } 'unfilled placeholders: \{\{carrierId\}\}'
+    Assert-Throws { New-StatusApiJsonBody -Operation 'processTender' -SystemLoadId '1' -Settings $script:Set } 'no JSON templates'
+    Assert-Throws { Get-StatusApiJsonTemplateName -Operation 'processNothing' } 'no JSON template is mapped'
+}
+
+It 'the JSON transport sends the subscription key header and application/json, never Basic auth, and the fake sees which protocol was chosen' {
+    $wm = Get-WmStatusSettings
+    $r = New-Responder @(@{ Code = 200; Body = '{"status":"accepted"}' })
+    $script:JsonSeen = @()
+    $inv = { param($Url, $Body, $TimeoutSec, $Protocol) $script:JsonSeen += ,@($Url, $Body, $Protocol); return (& $r.Invoker $Url $Body $TimeoutSec) }
+    $res = Invoke-ProcessTender -SystemLoadId '23734518' -Settings $wm -HttpInvoker $inv -Token 'k'
+    Assert-True $res.Ok
+    Assert-Equal 1 $script:JsonSeen.Count
+    Assert-Equal $wm.BaseUrl $script:JsonSeen[0][0] 'the APIM route'
+    Assert-Equal 'json' $script:JsonSeen[0][2] 'protocol json reaches the transport'
+    Assert-Match $script:JsonSeen[0][1] '^\{"documentActionCode"' 'a JSON body, not an envelope'
+    Assert-True ($script:JsonSeen[0][1] -notmatch 'soap:Envelope') 'no SOAP'
+    $script:JsonSeen = @()
+    $null = Invoke-ProcessTender -SystemLoadId '1' -Settings $script:Set -HttpInvoker $inv -Token 'k'
+    Assert-Equal 'soap' $script:JsonSeen[0][2] 'the shipped settings still choose soap'
+    Assert-Match $script:JsonSeen[0][1] 'soap:Envelope'
+    # The real transport: json = key header + application/json; soap = Basic + SOAPAction + application/xml.
+    $t = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'lib/StatusApi.Common.ps1'))
+    Assert-Match $t "if \(\`$Protocol -eq 'json'\) \{\s+if \(-not \`$KeyHeader\)[^\n]*\n\s+\`$headers = @\{ \`$KeyHeader = \`$Token \}\s+\`$contentType = 'application/json'" 'json headers'
+    Assert-Match $t "'Authorization' = `"Basic \`$Token`"\s+'SOAPAction'    = '`"`"'[^\n]*\n\s+\}\s+\`$contentType = 'application/xml'" 'soap headers unchanged'
+}
+
+It 'a JSON failure is the HTTP code plus the body verbatim: a 4xx is not retried, a 5xx and a transport failure are' {
+    $fast = Get-WmStatusSettings
+    $fast.InitialDelaySeconds = 0; $fast.BackoffMultiplier = 1
+    $r = New-Responder @(@{ Code = 400; Body = '{"errors":[{"message":"Load 23734518 is not in a tenderable state"}]}' })
+    $res = Invoke-ProcessTender -SystemLoadId '23734518' -Settings $fast -HttpInvoker $r.Invoker -Token 'k'
+    Assert-True (-not $res.Ok)
+    Assert-Equal 1 $res.Attempt 'a 400 is the request being understood and rejected - one attempt'
+    Assert-Equal 'HTTP 400: {"errors":[{"message":"Load 23734518 is not in a tenderable state"}]}' $res.Error 'verbatim, never summarised'
+    Assert-True (-not $res.IsUserException) 'no SOAP userException concept'
+    $r = New-Responder @(@{ Code = 502; Body = 'Bad Gateway' }, @{ Code = 200; Body = '{}' })
+    $res = Invoke-ProcessTender -SystemLoadId '23734518' -Settings $fast -HttpInvoker $r.Invoker -Token 'k'
+    Assert-True $res.Ok 'a 5xx is retried and the retry succeeds'
+    Assert-Equal 2 $res.Attempt
+    $r = New-Responder @(@{ Code = 0; Body = ''; Transport = 'The operation has timed out' }, @{ Code = 200; Body = '' })
+    $res = Invoke-ProcessTender -SystemLoadId '23734518' -Settings $fast -HttpInvoker $r.Invoker -Token 'k'
+    Assert-True $res.Ok 'a timeout is retried'
+    Assert-Equal 2 $res.Attempt
+    # A 2xx is taken at the HTTP level only - as for SOAP, the CUR_OPTLSTAT_ID poll is the proof.
+    Assert-Equal '' (Get-StatusApiJsonErrorText -StatusCode 200 -Body '{"status":"rejected"}' -Transport '')
+    Assert-Equal 'HTTP 404 with an empty body' (Get-StatusApiJsonErrorText -StatusCode 404 -Body '' -Transport '')
+    Assert-Equal 'The operation has timed out' (Get-StatusApiJsonErrorText -StatusCode 0 -Body '' -Transport 'The operation has timed out')
+}
+
+It 'the accept on the JSON path still refuses to run without a carrier from the load - nothing is sent' {
+    $wm = Get-WmStatusSettings
+    $r = New-Responder @(@{ Code = 200; Body = '{}' })
+    $none = { param($LoadId) return '' }
+    $res = Invoke-ProcessTenderAccept -SystemLoadId '23734518' -Settings $wm -HttpInvoker $r.Invoker -CarrierReader $none -Token 'k'
+    Assert-True (-not $res.Ok)
+    Assert-Equal 0 $r.State.Calls.Count 'no HTTP call'
+    Assert-Match $res.Error 'carrier' 'the carrier rule, same as SOAP'
+    # And the whole walk to TENDER_ACCEPTED through Set-ShipmentStatus on the JSON settings: tender, accept, each verified by the poll.
+    # A fake APIM plus a fake WM database that move together, keyed on the
+    # body's updateTypeCode (New-FakeSystem keys on the SOAP operation names).
+    $state = [pscustomobject]@{ Status = 'PLANNED'; Bodies = @() }
+    $apim = {
+        param($Url, $Body, $TimeoutSec, $Protocol)
+        $state.Bodies += $Body
+        if ($Protocol -ne 'json') { throw "the WM settings must choose json, got '$Protocol'" }
+        if ($Body -match '"updateTypeCode":"TenderAccept"') { $state.Status = 'TENDER_ACCEPTED' }
+        elseif ($Body -match '"updateTypeCode":"LoadReturnToOpen"') { $state.Status = 'OPEN' }
+        elseif ($Body -match '"updateTypeCode":"Tender"') { $state.Status = 'TENDERED' }
+        return [pscustomobject]@{ StatusCode = 200; Body = '{"status":"accepted"}'; Transport = '' }
+    }.GetNewClosure()
+    $wmDb = { param($Ship) return $state.Status }.GetNewClosure()
+    $res = Set-ShipmentStatus -ShipmentNumber '95004764' -TargetStatus 'TENDER_ACCEPTED' -Settings $wm `
+                -SystemLoadId '23734518' -HttpInvoker $apim -StatusReader $wmDb `
+                -CarrierReader { param($LoadId) 'WENL' } -Sleeper $script:NoSleep -Token 'k'
+    Assert-True $res.Ok "walk ok: $($res.Error)"
+    Assert-Equal 'TENDER_ACCEPTED' $res.StatusReached
+    Assert-Equal 2 @($res.Calls).Count 'processTender then processTenderAccept'
+    Assert-Match ([string]$state.Bodies[0]) '"updateTypeCode":"Tender"'
+    Assert-Match ([string]$state.Bodies[1]) '"carrierId":"WENL"' 'the accept carried the carrier read from the load'
+    # OPEN the same way: one LoadReturnToOpen with plan id 9999.
+    $state.Status = 'PLANNED'; $state.Bodies = @()
+    $res = Set-ShipmentStatus -ShipmentNumber '95004764' -TargetStatus 'OPEN' -Settings $wm `
+                -SystemLoadId '23734518' -HttpInvoker $apim -StatusReader $wmDb -Sleeper $script:NoSleep -Token 'k'
+    Assert-True $res.Ok "open ok: $($res.Error)"
+    Assert-Equal 'OPEN' $res.StatusReached
+    Assert-Equal 1 @($state.Bodies).Count
+    Assert-Match ([string]$state.Bodies[0]) '^\[\{"documentActionCode":"CHANGE_BY_REFRESH","transportLoadUpdateId":"23734518","updateTypeCode":"LoadReturnToOpen","loadReturnToOpen":\[\{"transportLoadId":"23734518","planId":"9999"\}\]\}\]$'
+}
+
+It 'the secret for a byQueue status API is its own: TMS_APIM_KEY from the environment or Credential Manager, the TS1 token untouched' {
+    $wm = Get-WmStatusSettings
+    Assert-Equal 'TMS_APIM_KEY' (Get-StatusApiCredentialTarget -Settings $wm)
+    Assert-Equal 'TMS_STATUS_API' (Get-StatusApiCredentialTarget -Settings $script:Set)
+    $saved = @{}
+    foreach ($n in 'TMS_APIM_KEY', 'TMS_APIM_KEY_TOKEN', 'TMS_STATUS_API_TOKEN') { $saved[$n] = [Environment]::GetEnvironmentVariable($n); [Environment]::SetEnvironmentVariable($n, $null) }
+    try {
+        Assert-Equal '' (Get-StatusApiEnvToken -Target 'TMS_APIM_KEY') 'nothing set'
+        [Environment]::SetEnvironmentVariable('TMS_APIM_KEY', 'apim-secret')
+        Assert-Equal 'apim-secret' (Get-StatusApiEnvToken -Target 'TMS_APIM_KEY') 'the bare variable tools/tms_load.py reads'
+        Assert-Equal 'apim-secret' (Get-StatusApiToken -Settings $wm) 'resolved for the WM settings'
+        Assert-True (Test-StatusApiTokenAvailable -Settings $wm)
+        Assert-Equal '' (Get-StatusApiEnvToken -Target 'TMS_STATUS_API') 'the TS1 target never reads TMS_APIM_KEY'
+        [Environment]::SetEnvironmentVariable('TMS_STATUS_API_TOKEN', 'ts1-token')
+        Assert-Equal 'ts1-token' (Get-StatusApiEnvToken -Target 'TMS_STATUS_API') 'TMS_STATUS_API_TOKEN as ever'
+        Assert-Equal 'apim-secret' (Get-StatusApiToken -Settings $wm) 'and the WM settings do not pick the TS1 token up'
+        [Environment]::SetEnvironmentVariable('TMS_APIM_KEY', $null)
+        [Environment]::SetEnvironmentVariable('TMS_APIM_KEY_TOKEN', 'via-suffix')
+        Assert-Equal 'via-suffix' (Get-StatusApiEnvToken -Target 'TMS_APIM_KEY') '<target>_TOKEN works too'
+    } finally {
+        foreach ($n in $saved.Keys) { [Environment]::SetEnvironmentVariable($n, $saved[$n]) }
+    }
+}
+
+It 'Send-Payloads resolves the queue for its parallel status workers too, and names the protocol in the header' {
+    $t = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
+    Assert-Match $t 'param\(\$Sync, \$RepoRoot, \$ConfigPath, \$Token, \$LoadDbPassword, \$LoadIdMap, \$WorkerIndex, \$Queue\)' 'the worker takes the queue'
+    Assert-Match $t 'if \(\$Queue\) \{ \$cfg = Resolve-HarnessConfigForQueue -Config \$cfg -Queue \$Queue \}\s+\$settings = Get-StatusApiSettings -Config \$cfg' 'and resolves before building its settings and readers'
+    Assert-Match $t '\.AddArgument\(\$w\)\.AddArgument\(\$workerQueue\)' 'the main thread passes it'
+    Assert-Match $t '\[\$\(\$statusSettings\.Protocol\)\]' 'the header line names the protocol'
+    $s = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Set-ShipmentStatus.ps1'))
+    Assert-Match $s '\[string\] \$Queue = ''''' 'the standalone script takes -Queue'
+    Assert-Match $s 'if \(\$settings\.Protocol -eq ''json''\) \{\s+Write-Host \(New-StatusApiJsonBody' 'and previews JSON bodies under -WhatIfEnvelope'
+}
+
+It 'a json section without its templates is refused before any call, naming what it needs' {
+    $cfg = Import-HarnessConfig -Path (Join-Path $RepoRoot 'config.json')
+    $bad = $cfg.PSObject.Copy()
+    $bad.statusApi = $cfg.statusApi.PSObject.Copy()
+    $bad.statusApi | Add-Member -NotePropertyName 'protocol' -NotePropertyValue 'json' -Force
+    Assert-Throws { Get-StatusApiSettings -Config $bad } 'json\.templates is missing'
+    $bad.statusApi | Add-Member -NotePropertyName 'json' -NotePropertyValue ([pscustomobject]@{ templates = [pscustomobject]@{ tender = @{} } }) -Force
+    Assert-Throws { Get-StatusApiSettings -Config $bad } "no 'returnToOpen' template"
+    $bad.statusApi.protocol = 'grpc'
+    Assert-Throws { Get-StatusApiSettings -Config $bad } 'not supported - soap or json'
+}
+
+It 'a missing status API secret stops a run BEFORE its first ADD, and the token cache survives StrictMode (run-20261005: died 180 s and 12 ADDs in)' {
+    # The runner sets StrictMode Latest; a never-set $script: variable then
+    # throws on read. Test-StatusApiTokenAvailable must not touch the cache
+    # that way, and Get-StatusApiToken must create it before reading it.
+    $t = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'lib/StatusApi.Common.ps1'))
+    Assert-Match $t "if \(-not \(Test-Path 'variable:script:StatusApiTokens'\)\) \{ \`$script:StatusApiTokens = @\{\} \}" 'the cache is created with Test-Path, not "$null -eq"'
+    Assert-Match $t "if \(\(Test-Path 'variable:script:StatusApiTokens'\) -and \`$script:StatusApiTokens\.ContainsKey" 'and probed the same way'
+    Assert-True ($t -notmatch '\$null -eq \$script:StatusApiTokens?\b') 'no bare read of the cache anywhere'
+    $wm = Get-WmStatusSettings
+    $saved = @{}
+    foreach ($n in 'TMS_APIM_KEY', 'TMS_APIM_KEY_TOKEN') { $saved[$n] = [Environment]::GetEnvironmentVariable($n); [Environment]::SetEnvironmentVariable($n, $null) }
+    try {
+        $r = powershell -NoProfile -NonInteractive -Command "Set-StrictMode -Version Latest; `$ErrorActionPreference='Stop'; . '$RepoRoot/lib/Harness.Common.ps1'; . '$RepoRoot/lib/StatusApi.Common.ps1'; `$s = [pscustomobject]@{ CredentialTarget = 'TMS_APIM_KEY_NOT_A_REAL_TARGET'; Protocol = 'json' }; if (Test-StatusApiTokenAvailable -Settings `$s) { 'AVAILABLE' } else { 'NOT-AVAILABLE' }" 2>&1
+        Assert-Equal 'NOT-AVAILABLE' (($r | Out-String).Trim()) 'under StrictMode, in a fresh process, no throw'
+    } finally {
+        foreach ($n in $saved.Keys) { [Environment]::SetEnvironmentVariable($n, $saved[$n]) }
+    }
+    # Send-Payloads: the secret is resolved before the first message, like the database password.
+    $sp = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
+    Assert-Match $sp "\`$statusSettings = Get-StatusApiSettings -Config \`$cfg\s+Write-Host[^\n]*\n(?:\s*#[^\n]*\n)*\s*\`$needsCall = @\(\`$manifest \| Where-Object \{[^\n]*-notin @\('', 'PLANNED'\) \}\)\.Count\s+if \(\`$needsCall -gt 0 -and -not \`$StatusToken -and -not \(Test-StatusApiTokenAvailable -Settings \`$statusSettings\)\) \{" 'checked right after the settings, before any send'
+    Assert-True ($sp.IndexOf('$needsCall = @($manifest') -lt $sp.IndexOf('$readers = New-LoadDbReaders')) 'before the readers, and therefore before the first message'
+    Assert-Match $sp 'is not set, and \$needsCall case\(s\) in this run need a status call\. Nothing was sent\.' 'the message says nothing went out'
+    Assert-Match $sp 'cmdkey /generic:\$tgt /user:api /pass' 'and names the fix'
+    # The UI says up front whether a byQueue status API''s own secret resolves.
+    $ui = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'ui/Start-Harness.ps1'))
+    Assert-Match $ui "Test-QueueSectionOverride -Config \`$cfg -Queue \`$qe\.Name -Section 'statusApi'" 'per byQueue entry'
+    Assert-Match $ui 'secret NOT resolvable; a run on this queue will stop before its first ADD' 'with the consequence spelled out'
+}
+
+It 'a load found OFF the walk''s ladder before any call is failed BY NAME with nothing sent (run-20261005-193738: five DD loads at OPEN were tendered anyway)' {
+    $r = New-Responder @(@{ Code = 200; Body = $script:OkBody })
+    $atOpen = { param($Ship) return '300' }
+    foreach ($target in 'TENDERED', 'TENDER_ACCEPTED') {
+        $res = Set-ShipmentStatus -ShipmentNumber '95004920' -TargetStatus $target -Settings $script:Set `
+                    -SystemLoadId '23734678' -HttpInvoker $r.Invoker -StatusReader $atOpen `
+                    -CarrierReader { param($LoadId) 'WENL' } -Sleeper $script:NoSleep
+        Assert-True (-not $res.Ok) "$target from OPEN is a failure"
+        Assert-Equal 'OPEN' $res.StatusReached 'the status it was found at, by name'
+        Assert-Match $res.Error 'already at OPEN before any call' 'said up front'
+        Assert-Match $res.Error 'Nothing sent' 'and nothing went out'
+        Assert-Match $res.Error 'PLANNED -> TENDERED -> TENDER_ACCEPTED ladder' 'the ladder it is off'
+    }
+    Assert-Equal 0 $r.State.Calls.Count 'no HTTP call at all'
+    # The other direction: a TENDERED load asked to return to OPEN is off that ladder too.
+    $atTendered = { param($Ship) return '310' }
+    $res = Set-ShipmentStatus -ShipmentNumber '95004920' -TargetStatus 'OPEN' -Settings $script:Set `
+                -SystemLoadId '23734678' -HttpInvoker $r.Invoker -StatusReader $atTendered -Sleeper $script:NoSleep
+    Assert-True (-not $res.Ok); Assert-Equal 'TENDERED' $res.StatusReached; Assert-Equal 0 $r.State.Calls.Count
+    # An unreadable status ('' - no row yet) still goes through the walk and lets its own verification speak.
+    $blank = { param($Ship) return '' }
+    $f = New-FakeSystem
+    $res = Set-ShipmentStatus -ShipmentNumber '95004920' -TargetStatus 'TENDERED' -Settings $script:Set `
+                -SystemLoadId '23734678' -HttpInvoker $f.Invoker -StatusReader $f.Reader -Sleeper $script:NoSleep
+    Assert-True $res.Ok 'from PLANNED the walk is unchanged'
+    $res = Set-ShipmentStatus -ShipmentNumber '95004920' -TargetStatus 'TENDERED' -Settings $script:Set `
+                -SystemLoadId '23734678' -HttpInvoker $r.Invoker -StatusReader $blank -Sleeper $script:NoSleep
+    Assert-Equal 1 $r.State.Calls.Count 'a blank read is not "off the ladder" - the call is made and the poll decides'
+}
+
+It 'the per-queue ADD minimum (WM 140 s) applies to the wait before the setup round, after the regression floor, only raising' {
+    # run-20261005-193738: the last ADD block's second stops went out 150-215 s
+    # after their ADDs and five of those twelve loads were at OPEN before any
+    # push; the blocks that had had 4-5 minutes all held PLANNED.
+    $t = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
+    Assert-Match $t 'if \(\$floorR -gt \$setupGap\) \{ \$setupGap = \$floorR;[^\n]*\n\s+if \(\$addsSentNow\.Count -gt 0 -and \$setupGap -gt 0\) \{\s+(?:#[^\n]*\n\s+)+\$floorA = Get-AddSettleFloor -Queues @\(\$addsSentNow \| ForEach-Object \{ \[string\]\$_\.Queue \}\)\s+if \(\$floorA\.Seconds -gt \$setupGap\) \{ \$setupGap = \$floorA\.Seconds; \$setupGapKey = "timing\.addSettleMinimumByQueue - at least \$\(\$floorA\.Seconds\)s after an ADD to \$\(\$floorA\.Queue\) before its setup message" \}' 'after the regression floor, before the wait, from the ADDs'' queues'
+    Assert-True ($t.IndexOf('$floorA = Get-AddSettleFloor') -lt $t.IndexOf('Waiting ${setupGap}s ($setupGapKey) for TMS to plan them before the setup messages')) 'before the Start-Sleep'
+    foreach ($name in 'Get-QueueSettleFloor', 'Get-AddSettleFloor') {
+        $m = [regex]::Match($t, "(?ms)^function $name \{.*?^\}"); Assert-True $m.Success "$name exists"; Invoke-Expression $m.Value
+    }
+    $cfg = $script:Cfg
+    Assert-Equal 140 ([int](Get-AddSettleFloor -Queues @('PCS.WM.I2.PAYLOAD')).Seconds) 'WM: 140 - under the 150 s regression setup gap, so a matrix keeps 150 and only a single test (60) is raised'
+    Assert-Equal 0 ([int](Get-AddSettleFloor -Queues @('PCS.WM.I2.PAYLOAD_ASB')).Seconds) 'ASB: the setup gap stands'
+}
+
+# A real APIM answer from 2026-10-05 23:06 UTC: HTTP 200, and TMS refused the tender inside the body.
+$script:ApimRejectedBody = '{"creationDateTime":"2026-10-05T23:06:36.5730601Z","documentStatusCode":"ORIGINAL","documentActionCode":"ADD","lastUpdateDateTime":"2026-10-05T23:06:36.5730601Z","applicationReceiptAcknowledgementId":"b8e2006d-e67b-4ef9-8dbb-f860a0bd5df0","applicationResponseMessageHeaderLevel":{"applicationResponseStatusCode":"ERROR","originalEntityId":{"entityId":"b1e4ed3c-763c-4868-866d-27021b6a6dad-dpingestion-20261005230636515-QbZMB"},"applicationResponseErrorOrWarning":[{"errorOrWarningCodeDescription":[{"value":"Invalid status transition: Cannot tender or update tender for load 23734580: The load is either suspended or not a built load","languageCode":"en"}],"originOfErrorOrWarning":{"primaryId":"23734580"}}],"extensions":{"entity":"transportLoadUpdate","realm":"b1e4ed3c-763c-4868-866d-27021b6a6dad","messageId":"b1e4ed3c-763c-4868-866d-27021b6a6dad-dpingestion-20261005230636515-QbZMB"},"detailedResponseStatusCode":"ERROR","originSystemOfAcknowledgement":"exec-tm"},"applicationResponseDocumentLevel":[{"applicationResponseStatusCode":"ERROR","originalDocumentCreationDateTime":"2026-10-05T23:06:36.515275323Z","originalDocumentActionCode":"CHANGE_BY_REFRESH","originalEntityId":{"entityId":"23734580"},"detailedResponseStatusCode":"ERROR"}]}'
+
+It 'APIM answers 200 even when TMS refuses: a body with applicationResponseStatusCode ERROR is a rejection - failed at once, message verbatim, never retried, no 120 s poll' {
+    $msg = 'Invalid status transition: Cannot tender or update tender for load 23734580: The load is either suspended or not a built load'
+    Assert-Equal $msg (Get-StatusApiJsonBodyError -Body $script:ApimRejectedBody) 'the reason, verbatim'
+    Assert-Equal "rejected (HTTP 200, applicationResponseStatusCode ERROR): $msg" (Get-StatusApiJsonErrorText -StatusCode 200 -Body $script:ApimRejectedBody -Transport '')
+    Assert-Equal '' (Get-StatusApiJsonBodyError -Body '{"applicationResponseMessageHeaderLevel":{"applicationResponseStatusCode":"SUCCESS"}}') 'SUCCESS is not a rejection'
+    Assert-Equal '' (Get-StatusApiJsonBodyError -Body '{"status":"accepted"}') 'no such status = not a rejection (the poll decides)'
+    Assert-Equal '' (Get-StatusApiJsonBodyError -Body 'not json at all') 'nor is noise'
+    Assert-Match (Get-StatusApiJsonBodyError -Body '{"applicationResponseMessageHeaderLevel":{"applicationResponseStatusCode":"ERROR"}}') '"ERROR"' 'ERROR with no message: the whole body'
+    Assert-Match (Get-StatusApiJsonBodyError -Body '{"x": "applicationResponseStatusCode":"ERROR"') 'applicationResponseStatusCode' 'unparseable but says ERROR: the whole body'
+    Assert-Equal 'a | b' (Get-StatusApiJsonBodyError -Body '{"applicationResponseDocumentLevel":[{"detailedResponseStatusCode":"ERROR","applicationResponseErrorOrWarning":[{"errorOrWarningCodeDescription":[{"value":"a"},{"value":"b"}]}]}]}') 'every message, document level too'
+    $fast = Get-WmStatusSettings
+    $fast.InitialDelaySeconds = 0; $fast.BackoffMultiplier = 1
+    $r = New-Responder @(@{ Code = 200; Body = $script:ApimRejectedBody })
+    $res = Invoke-ProcessTender -SystemLoadId '23734580' -Settings $fast -HttpInvoker $r.Invoker -Token 'k'
+    Assert-True (-not $res.Ok) 'a 200 with ERROR in it is a failure'
+    Assert-Equal 1 $res.Attempt 'never retried'
+    Assert-True $res.IsUserException 'a rejection, like a SOAP userException'
+    Assert-Match $res.Error 'not a built load' 'the reason is the error'
+    Assert-Equal $script:ApimRejectedBody $res.Body 'and the whole body is kept'
+    # Through the walk: fails on the call, no poll (a Sleeper that counts proves it).
+    $script:RejPolls = 0
+    $counting = { param($Seconds) $script:RejPolls++ }
+    $res = Set-ShipmentStatus -ShipmentNumber '95004821' -TargetStatus 'TENDERED' -Settings $fast `
+                -SystemLoadId '23734580' -HttpInvoker $r.Invoker -StatusReader { param($Ship) '305' } -Sleeper $counting -Token 'k'
+    Assert-True (-not $res.Ok)
+    Assert-Match $res.Error 'not a built load'
+    Assert-Equal 0 $script:RejPolls 'no 120 s wait for a status that was refused up front'
+}
+
+It 'the pause between pushes is 2 s on the WM queue (its own byQueue value), 5 s on ASB, and is taken only after a case that actually called the API' {
+    # Owner, 2026-10-05, after a 17-minute status phase (run-20261005-193738)
+    # where the 5 s pause was 65% of the time: "do 1 and 2".
+    $cfg = Import-HarnessConfig -Path (Join-Path $RepoRoot 'config.json')
+    Assert-Equal 2 ([int](Get-StatusApiSettings -Config (Resolve-HarnessConfigForQueue -Config $cfg -Queue 'PCS.WM.I2.PAYLOAD')).PushGapSeconds) 'WM: 2 s (statusApi.byQueue.PCS.WM.I2.PAYLOAD.pushGapSeconds)'
+    Assert-Equal 5 ([int](Get-StatusApiSettings -Config (Resolve-HarnessConfigForQueue -Config $cfg -Queue 'PCS.WM.I2.PAYLOAD_ASB')).PushGapSeconds) 'ASB: the shipped 5 s (2026-09-14) stands'
+    Assert-Equal 5 ([int]$script:Set.PushGapSeconds) 'unresolved: 5'
+    $t = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
+    Assert-Match $t '\$lastCaseCalled = \$false\s+foreach \(\$row in \$pushList\) \{\s+if \(Test-Cancelled\) \{ break \}\s+if \(\$gap -gt 0 -and \$pushedSoFar -gt 0 -and \$lastCaseCalled\) \{ Start-Sleep -Seconds \$gap \}' 'the pause is owed only after a case that called'
+    Assert-Match $t '\$lastCaseCalled = \[bool\]\(\$sres -and \$sres\.PSObject\.Properties\[''Calls''\] -and @\(\$sres\.Calls\)\.Count -gt 0\)\s+\$regressionRows \+= \(Write-CaseOutcome' 'decided from the case''s own Calls, after every outcome (pushed, PLANNED, NOT PUSHED, refused)'
+    # The result objects the flag reads: a PLANNED case and a refused case carry no calls; a pushed case does.
+    $r = New-Responder @(@{ Code = 200; Body = $script:OkBody })
+    $planned = Set-ShipmentStatus -ShipmentNumber '1' -TargetStatus 'PLANNED' -Settings $script:Set -SystemLoadId '1' -HttpInvoker $r.Invoker -StatusReader { param($S) '305' } -Sleeper $script:NoSleep
+    Assert-Equal 0 @($planned.Calls).Count 'PLANNED: no call, so no pause after it'
+    $refused = Set-ShipmentStatus -ShipmentNumber '1' -TargetStatus 'TENDERED' -Settings $script:Set -SystemLoadId '1' -HttpInvoker $r.Invoker -StatusReader { param($S) '300' } -Sleeper $script:NoSleep
+    Assert-Equal 0 @($refused.Calls).Count 'refused off the ladder: no call, no pause'
+    $f = New-FakeSystem
+    $pushed = Set-ShipmentStatus -ShipmentNumber '1' -TargetStatus 'TENDERED' -Settings $script:Set -SystemLoadId '1' -HttpInvoker $f.Invoker -StatusReader $f.Reader -Sleeper $script:NoSleep
+    Assert-Equal 1 @($pushed.Calls).Count 'a push: one call, the pause follows'
+}
+
+It 'the WM queue has its own wait after the last MODIFY round: 150 s replaces the shipped 260, applied before the single-test rule and the floors; ASB keeps 260' {
+    # Owner, 2026-10-05 evening: "after modify i need to only wait 150 secs ... this is for pcs.wm.i2.payload queue only".
+    Assert-Equal 150 ([int]$script:Cfg.timing.afterLastModifySettleByQueue.'PCS.WM.I2.PAYLOAD') 'config.json: WM 150'
+    Assert-True (-not $script:Cfg.timing.afterLastModifySettleByQueue.PSObject.Properties['PCS.WM.I2.PAYLOAD_ASB']) 'ASB not listed'
+    Assert-Equal 260 ([int]$script:Cfg.timing.afterLastModifySettleSeconds) 'the shipped value stands for the other queues'
+    $t = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
+    foreach ($name in 'Get-QueueSettleFloor') { $m = [regex]::Match($t, "(?ms)^function $name \{.*?^\}"); Assert-True $m.Success "$name exists"; Invoke-Expression $m.Value }
+    $cfg = $script:Cfg
+    Assert-Equal 150 ([int](Get-QueueSettleFloor -Key 'afterLastModifySettleByQueue' -Queues @('PCS.WM.I2.PAYLOAD')).Seconds) 'WM: 150'
+    Assert-Equal 0 ([int](Get-QueueSettleFloor -Key 'afterLastModifySettleByQueue' -Queues @('PCS.WM.I2.PAYLOAD_ASB')).Seconds) 'ASB: none -> 260 stands'
+    # Order at the call site: shipped value, then the queue's own value, then the single-test rule, then the floors.
+    Assert-Match $t "\`$settleKey = 'timing\.afterLastModifySettleSeconds'\s+(?:#[^\n]*\n\s+)+\`$byQ = Get-QueueSettleFloor -Key 'afterLastModifySettleByQueue' -Queues @\(\`$closedNow \| ForEach-Object \{ \[string\]\`$_\.Queue \}\)\s+if \(\`$byQ\.Seconds -gt 0\) \{ \`$settle = \`$byQ\.Seconds;[^\n]*\n\s+#[^\n]*\n\s+\`$oneCase = Get-SingleTestSettleSeconds" 'replaces the shipped value, before the single-test rule'
+    Assert-True ($t.IndexOf("Get-QueueSettleFloor -Key 'afterLastModifySettleByQueue'") -lt $t.IndexOf('$floorM = Get-ModifySettleFloor -Queues @($closedNow')) 'and before the floors, which may still raise it'
 }

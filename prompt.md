@@ -1,29 +1,79 @@
-Azure Logic App action MaxDlvryTSP is failing with this exact error, verbatim:
+I need a small tool to move TMS loads through status transitions by calling an Azure APIM endpoint (non-prod). Build it as a Python CLI script (use `requests`).
 
-InvalidTemplate. Unable to process template language expressions in action 'MaxDlvryTSP' inputs at line '0' and column '0': 'In function 'addHours', the value provided for date time string '2026-14-09T06:00:00' was not valid. The datetime string must match ISO 8601 format.'.
+## Endpoint
+POST https://apim-tms-non-prod.azure-api.net/v1/Post/dp%2Finteractive%2FtransportLoadUpdates%2Fv1
 
-Context. The workflow builds a fixed-width legacy TMS payload wrapped in XML and does datetime math on fields pulled out of it. Preceding actions MinPullTSP and Set LegacyDataRecFields both succeeded; MaxDlvryTSP is the first failure, and the downstream Set LegacyDataRecFields MaxDlvryTsp is skipped.
+Keep the `%2F` encoding in the path exactly as written. Do not let the HTTP library decode or re-encode it.
 
-Root cause I believe is a date format ordering mismatch. The 14-char timestamps in the payload are YYYYDDMMHHMMSS - year, DAY, MONTH - not YYYYMMDD. The Logic App expression is slicing them and reassembling as YYYY-MM-DD, so day 14 lands in the month position and produces the invalid 2026-14-09.
+## Headers
+- Content-Type: application/json
+- Ocp-Apim-Subscription-Key: read from env var `TMS_APIM_KEY` (never hardcode it)
 
-Evidence from the failing payload: pickup timestamps are 20260509120000 (twice), delivery timestamps are 20261409060000 and 20261409060100, and a standalone field reads P20260509100000. Parsed as YYYYDDMM those are pickup Sept 5 2026 and delivery Sept 14 2026, exactly 9 days apart, which matches the intended business rule. Parsed as YYYYMMDD the delivery month is 14, which is impossible.
+## Payloads (use exactly as given; note that Open and Planned are JSON ARRAYS, while Tendered and Tender Accepted are single OBJECTS)
 
-Full failing payload:
+### 1. Open (LoadReturnToOpen)
+[
+  {
+    "documentActionCode": "CHANGE_BY_REFRESH",
+    "transportLoadUpdateId": "{{loadId}}",
+    "updateTypeCode": "LoadReturnToOpen",
+    "loadReturnToOpen": [
+      {
+        "transportLoadId": "{{loadId}}",
+        "planId": "{{planId}}"
+      }
+    ]
+  }
+]
 
-<?xml version="1.0" encoding="UTF-8"?><LegacyData><PCSHeader><SenderID>SSM</SenderID><DestinationID>ITM</DestinationID><Action>MODIFY</Action></PCSHeader><Data>0950002220011899595000222 FCL FCL      30500    20260509120000202605091200002026140906000020261409060100001001041184     PTNNNNNN001                                          N                    P20260509100000N    1FCDTT-DRY               S1390B5B07001025000020.000000141139SBBV07002001600001.000000141139JB5B07003001600001.000000141139MB5B07004002900002.000000141         000000000000.00000000</Data></LegacyData>
+### 2. Planned (SetLoadToPlanned)
+[
+  {
+    "documentActionCode": "CHANGE_BY_REFRESH",
+    "transportLoadUpdateId": "{{loadId}}",
+    "updateTypeCode": "SetLoadToPlanned",
+    "setLoadToPlanned": {
+      "transportLoadId": [
+        "{{loadId}}"
+      ],
+      "autoTenderLoad": false
+    }
+  }
+]
 
-What I want you to do:
+### 3. Tendered (Tender)
+{
+  "documentActionCode": "CHANGE_BY_REFRESH",
+  "transportLoadUpdateId": "{{loadId}}",
+  "updateTypeCode": "Tender",
+  "tenderMaintain": {
+    "autoAcceptControlCode": "AUTOACCEPTCTRL_NULL",
+    "loadTenderData": {
+      "transportLoadId": "{{loadId}}"
+    }
+  }
+}
 
-1. Confirm or refute my root cause reading before changing anything. Show me which character offsets the expression is slicing and how it reassembles them.
+### 4. Tender Accepted (TenderAccept)
+{
+  "documentActionCode": "CHANGE_BY_REFRESH",
+  "transportLoadUpdateId": "{{loadId}}",
+  "updateTypeCode": "TenderAccept",
+  "tenderMaintain": {
+    "loadTenderData": {
+      "transportLoadId": "{{loadId}}",
+      "carrierId": "{{carrierId}}",
+      "tenderAcceptedBy": "EDI"
+    }
+  }
+}
 
-2. Tell me which side is authoritative - is the legacy payload genuinely YYYYDDMM and the Logic App expression wrong, or is the payload being generated wrong upstream and the Logic App is correct. Check whether the successful MinPullTSP action slices the same fields and, if so, why it did not fail. That comparison should settle it.
-
-3. If the fix belongs in the Logic App, give me the corrected expression. It must parse YYYYDDMM explicitly, build a valid ISO 8601 string, then call addHours. Do not do string arithmetic on the digits - convert to a real date, do the math, convert back.
-
-4. Handle the reverse direction too. When writing values back into the fixed-width record they must be re-formatted as YYYYDDMM. Show me both the read and write expressions.
-
-5. Fixed-width layout must be preserved exactly. Byte length of the record must be identical before and after. Locate date fields by character offset, not by regex on the value, since the same digit patterns appear elsewhere in the record.
-
-6. Give me a test case that would have caught this: a date where day and month are both greater than 12 is impossible, so use a day above 12 with a low month - for example day 25 month 3 must render as 20262503 and must not render as 20260325.
-
-Ask me for the MaxDlvryTSP action definition from Code view before writing the fix, since I have not given you the current expression., dont edit whole payload format
+## Requirements
+- CLI usage: `python tms_load.py <action> --load-id X [--plan-id Y] [--carrier-id Z]`
+  - actions: `open`, `planned`, `tendered`, `accepted`, plus `all`, which runs open → planned → tendered → accepted in order and stops on the first failure
+  - `--plan-id` is required for `open`; `--carrier-id` is required for `accepted`
+- Store payload templates as Python dicts/lists in the script and substitute the placeholders. Don't do string templating on raw JSON.
+- `--dry-run` flag: print the URL, headers (key masked), and the final JSON body without sending
+- Print the status code and the full raw response body verbatim. Do not summarize or truncate error text.
+- Non-2xx response → non-zero exit code
+- Include a short README section at the top of the file with example commands

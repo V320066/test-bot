@@ -99,8 +99,46 @@ if (-not (Test-Path $manifestPath)) { throw "no manifest.csv in $dir - run Gener
 $manifest = @(Import-Csv -Path $manifestPath | Sort-Object { [int]$_.Seq })
 $manifestAll = $manifest   # before -Only / -MsgTypes narrow it
 
+# THE RUN'S DATABASES (2026-09-30): a queue may carry its own database in
+# config.database.byQueue / config.loadDatabase.byQueue (owner: "whenever i
+# use PCS.WM.I2.PAYLOAD i want to use this db" - a MySQL store). The readers
+# below are built ONCE for the run, so the config is resolved here for the
+# run's queue; a run that mixes queues whose databases differ is refused
+# with the remedy (generate one run per queue - the UI always does).
+$runQueues = @(Get-ManifestQueues -Rows $manifestAll)
+$queueDbNotes = @()
+$script:statusApiMismatch = ''
+if ($runQueues.Count -gt 0) {
+    $resolved = @{}
+    foreach ($q in $runQueues) {
+        $r = Resolve-HarnessConfigForQueue -Config $cfg -Queue $q
+        if ($r.PSObject.Properties['_resolvedForQueue']) { $resolved[$q] = $r }
+    }
+    if ($resolved.Count -gt 0) {
+        if ($runQueues.Count -gt 1) {
+            throw "this run sends to $($runQueues.Count) queues ($($runQueues -join ', ')) and at least one of them has its own database (config.*.byQueue: $($resolved.Keys -join ', ')). One run can use one database set - generate a run per queue (Generate-Payloads -Queue <label>)."
+        }
+        $queueDbNotes = @(Get-QueueDbNotes -Config $cfg -Queue $runQueues[0])
+        # A queue whose LOADS live in another TMS but whose status pushes
+        # still go to the shipped statusApi.baseUrl cannot be pushed: that
+        # service answers 2xx for a load id it does not have and nothing
+        # moves (run-20260930-170417: three WM pushes, HTTP 200, PLANNED
+        # after 60 polls each). Said once here and on every failed push.
+        if ((Test-QueueSectionOverride -Config $cfg -Queue $runQueues[0] -Section 'loadDatabase') -and -not (Test-QueueSectionOverride -Config $cfg -Queue $runQueues[0] -Section 'statusApi')) {
+            $script:statusApiMismatch = "queue $($runQueues[0]) has its own TMS (config.loadDatabase.byQueue) but NO status API of its own (config.statusApi.byQueue): every status push goes to $($cfg.statusApi.baseUrl), which does not hold these loads and answers 2xx without moving them - only PLANNED (no call) can pass until that TMS's TransportationManager2 endpoint is added"
+        }
+        $cfg = $resolved[$runQueues[0]]
+    }
+}
+
 Write-Host ''
 Write-Host "Send-Payloads  $thisRunId  ($($manifest.Count) messages)$(if ($DryRun) { '  [DRY RUN]' })" -ForegroundColor White
+foreach ($n in $queueDbNotes) { Write-Host "  $n" -ForegroundColor Cyan }
+if ($script:statusApiMismatch) {
+    Write-Host ''
+    Write-Host "  !! STATUS PUSHES WILL NOT WORK ON THIS QUEUE: $script:statusApiMismatch" -ForegroundColor Yellow -BackgroundColor DarkRed
+    Write-Host ''
+}
 
 # ---------------------------------------------------------------- gates
 Assert-NotProdQueueManager -Config $cfg
@@ -190,6 +228,44 @@ if ($Only.Count -gt 0) {
     if ($manifest.Count -eq 0) { throw '-Only matched nothing in the manifest' }
 }
 
+# The rows -Only left in, BEFORE -MsgTypes narrows them to one phase - the
+# all-setup cases below are found here so a MODIFY-only phase still knows
+# about them.
+$manifestSelected = $manifest
+
+function Get-AllSetupClosers {
+    <#
+        The closing row of every ALL-SETUP test case in $Rows: a case with at
+        least one SETUP message and no MODIFY-phase message - the DD
+        load-sequence row since 2026-09-24 (setup_actions=MODIFY;MODIFY2:
+        every MODIFY goes out before the push). Its last setup row (highest
+        Seq) stands in for "the last MODIFY" when the status after MODIFY is
+        read. Empty for an ordinary run. Manifest order.
+    #>
+    param([object[]]$Rows)
+    $byCase = @{}
+    $hasModify = @{}
+    foreach ($m in @($Rows)) {
+        $ck = ('{0}|{1}|{2}' -f $m.ScenarioId, (Get-RowValue $m 'Status'), $m.Queue)
+        $ph = Get-ManifestPhase $m
+        if ($ph -eq 'MODIFY') { $hasModify[$ck] = $true; continue }
+        if ($ph -ne 'SETUP') { continue }
+        if (-not $byCase.ContainsKey($ck) -or [int]$m.Seq -gt [int]$byCase[$ck].Seq) { $byCase[$ck] = $m }
+    }
+    $out = @()
+    foreach ($m in @($Rows)) {
+        $ck = ('{0}|{1}|{2}' -f $m.ScenarioId, (Get-RowValue $m 'Status'), $m.Queue)
+        if ($hasModify.ContainsKey($ck) -or -not $byCase.ContainsKey($ck)) { continue }
+        if ([object]::ReferenceEquals($byCase[$ck], $m)) { $out += $m }
+    }
+    return @($out)
+}
+$allSetupClosers = @(Get-AllSetupClosers -Rows $manifestSelected)
+# Does this process run the MODIFY phase, and with it the status-after-MODIFY
+# read? Yes with no -MsgTypes or with any MODIFY kind in it; no for the
+# ADD-only phase - its read belongs to the phase after the UI's gate.
+$runsModifyPhase = $true
+
 # ---------------------------------------------------------------- -MsgTypes
 if ($MsgTypes.Count -gt 0) {
     $validTypes = Get-HarnessMsgTypes
@@ -207,6 +283,7 @@ if ($MsgTypes.Count -gt 0) {
     # manifest Phase, 2026-09-14) belongs to the ADD phase: it rides with
     # -MsgTypes ADD and is left out of a MODIFY-only phase, whatever its kind.
     $wantAdd = $wantTypes.ContainsKey('ADD')
+    $runsModifyPhase = (@($wantTypes.Keys | Where-Object { $_ -ne 'ADD' })).Count -gt 0
     $manifest = @($manifest | Where-Object {
         $ph = Get-ManifestPhase $_
         if ($ph -eq 'SETUP') { $wantAdd } else { $wantTypes.ContainsKey([string]$_.MsgType) }
@@ -215,8 +292,15 @@ if ($MsgTypes.Count -gt 0) {
     # Nothing to send is not an error since 2026-09-24: a run of only the
     # load-sequence rows (every MODIFY is setup) has an empty MODIFY phase.
     if ($manifest.Count -eq 0) {
-        Write-Host "  nothing to send for -MsgTypes $(@($wantTypes.Keys | Sort-Object) -join ',') in this run (every MODIFY of these cases went out as setup with the ADDs, or the phase was already sent) - nothing done" -ForegroundColor Yellow
-        return
+        if ($runsModifyPhase -and $allSetupClosers.Count -gt 0) {
+            # A MODIFY phase over all-setup cases only (a run of the DD
+            # load-sequence row): nothing to send, but their status after
+            # MODIFY is still read below (2026-09-30).
+            Write-Host "  nothing to send for -MsgTypes $(@($wantTypes.Keys | Sort-Object) -join ',') in this run - every MODIFY of these $($allSetupClosers.Count) case(s) went out as setup with the ADDs; their status after MODIFY is read now" -ForegroundColor Yellow
+        } else {
+            Write-Host "  nothing to send for -MsgTypes $(@($wantTypes.Keys | Sort-Object) -join ',') in this run (every MODIFY of these cases went out as setup with the ADDs, or the phase was already sent) - nothing done" -ForegroundColor Yellow
+            return
+        }
     }
 }
 
@@ -232,7 +316,9 @@ if (-not $DryRun) {
 # shipped registry - so this whole block is inert unless someone opts in.
 # An ADD triggers the push; a case's LAST message triggers the after-MODIFY
 # observation. Both need the readers, so any message with a Status counts.
-$wantsStatus = @($manifest | Where-Object { (Get-RowValue $_ 'Status') -ne '' }).Count -gt 0
+# The all-setup closers count too: a MODIFY phase with nothing to send still
+# reads their status after MODIFY (2026-09-30).
+$wantsStatus = @(@($manifest) + @($allSetupClosers) | Where-Object { (Get-RowValue $_ 'Status') -ne '' }).Count -gt 0
 
 # Which message closes each test case - the one after which the status is
 # observed. From ActionSequence when the manifest carries it, else the
@@ -255,11 +341,24 @@ $statusSettings = $null
 $statusResultsPath = Join-Path $dir 'status-results.csv'
 $loadIdMap = @{}
 $loadIdReader = $null; $statusReader = $null; $carrierReader = $null
-$factsReader = $null; $legsReader = $null
+$factsReader = $null; $legsReader = $null; $legDetailsReader = $null
 $readers = $null
 if ($wantsStatus -and -not $SkipStatusPush -and -not $DryRun) {
     $statusSettings = Get-StatusApiSettings -Config $cfg
-    Write-Host "  status : pushing to required_status via $($statusSettings.Environment) ($($statusSettings.BaseUrl))" -ForegroundColor Cyan
+    Write-Host "  status : pushing to required_status via $($statusSettings.Environment) [$($statusSettings.Protocol)] ($($statusSettings.BaseUrl))" -ForegroundColor Cyan
+    # The status API secret, resolved BEFORE the first message for the same
+    # reason the database password is: a prompt must never land in the
+    # middle of a run (and in the UI's runspace there is no console to
+    # prompt on - run-20261005 died at the first OPEN push, 180 s and 12
+    # ADDs in, because no APIM key was stored). Not resolvable here = the
+    # run stops now, with nothing sent and the exact command to fix it.
+    $needsCall = @($manifest | Where-Object { ([string](Get-RowValue $_ 'Status')).Trim().ToUpper() -notin @('', 'PLANNED') }).Count
+    if ($needsCall -gt 0 -and -not $StatusToken -and -not (Test-StatusApiTokenAvailable -Settings $statusSettings)) {
+        $tgt = Get-StatusApiCredentialTarget -Settings $statusSettings
+        $what = 'Basic auth token'; if ($statusSettings.Protocol -eq 'json') { $what = 'subscription key' }
+        throw ("the status API $what '$tgt' is not set, and $needsCall case(s) in this run need a status call. Nothing was sent. " +
+               "Store it once with:  cmdkey /generic:$tgt /user:api /pass   (or set `$env:${tgt}_TOKEN for this session) and run again.")
+    }
     # The TMS load database readers - load id, status poll, carrier. Built
     # ONCE here, before the first message, so a password prompt cannot land
     # in the middle of a run. A configured-but-incomplete section is reported
@@ -269,7 +368,7 @@ if ($wantsStatus -and -not $SkipStatusPush -and -not $DryRun) {
     catch { Write-Host "  loaddb : NOT USABLE - $($_.Exception.Message)" -ForegroundColor Yellow }
     if ($readers) {
         $loadIdReader = $readers.LoadIdReader; $statusReader = $readers.StatusReader; $carrierReader = $readers.CarrierReader
-        $factsReader = $readers.FactsReader; $legsReader = $readers.LegsReader
+        $factsReader = $readers.FactsReader; $legsReader = $readers.LegsReader; $legDetailsReader = $readers.LegDetailsReader
         Write-Host "  loaddb : $($readers.Description)" -ForegroundColor Cyan
     } else {
         Write-Host '  loaddb : none - every status push will report UNVERIFIED and its MODIFY will be skipped' -ForegroundColor Yellow
@@ -474,6 +573,76 @@ function Get-SettleSeconds {
     return $single
 }
 
+function Get-AddSettleFloor {
+    # The LEAST the wait after the ADDs may be, by queue (owner, 2026-09-30:
+    # "when in PCS.WM.I2.PAYLOAD after ADD we need to have 160 secs wait even
+    # in single test, this is the minimum"): timing.addSettleMinimumByQueue
+    # maps a queue NAME (exact, case-insensitive; keys starting with _ are
+    # notes) to seconds. Returns the largest minimum among $Queues and the
+    # queue that set it; Seconds 0 when none applies. It only ever RAISES
+    # the wait - single test (60) and matrix (120) alike.
+    param([string[]]$Queues = @())
+    return (Get-QueueSettleFloor -Key 'addSettleMinimumByQueue' -Queues $Queues)
+}
+
+function Get-ModifySettleFloor {
+    # The LEAST a MODIFY-stage wait may be, by queue (owner, 2026-09-30: "after
+    # modify keep at least 240 secs only for this queue" - the WM queue):
+    # timing.modifySettleMinimumByQueue, applied to the gap between MODIFY
+    # rounds and to the settle after the last round, single test and
+    # regression alike, only ever raising.
+    param([string[]]$Queues = @())
+    return (Get-QueueSettleFloor -Key 'modifySettleMinimumByQueue' -Queues $Queues)
+}
+
+function Get-QueueSettleFloor {
+    # timing.<Key> maps a queue NAME (exact, case-insensitive; keys starting
+    # with _ are notes) to seconds. Returns the largest minimum among $Queues
+    # and the queue that set it; Seconds 0 when none applies.
+    param([Parameter(Mandatory = $true)][string]$Key, [string[]]$Queues = @())
+    $best = @{ Seconds = 0; Queue = '' }
+    $tp = $cfg.PSObject.Properties['timing']
+    if (-not ($tp -and $tp.Value -and $tp.Value.PSObject.Properties[$Key])) { return $best }
+    $map = $tp.Value.$Key
+    if ($null -eq $map) { return $best }
+    foreach ($q in @($Queues | Where-Object { $_ } | Sort-Object -Unique)) {
+        foreach ($p in $map.PSObject.Properties) {
+            if ($p.Name -like '_*') { continue }
+            if ([string]$p.Name -ne [string]$q) { continue }
+            $secs = 0
+            try { $secs = [int]$p.Value } catch { $secs = 0 }
+            if ($secs -gt $best.Seconds) { $best = @{ Seconds = $secs; Queue = [string]$q } }
+        }
+    }
+    return $best
+}
+
+function Test-SingleTestRun {
+    # ONE test case in the whole manifest (one scenario at one status - the
+    # UI's Single test mode). Everything else is a regression run.
+    $keys = @{}
+    foreach ($row in $manifestAll) { $keys[('{0}|{1}|{2}' -f $row.ScenarioId, (Get-RowValue $row 'Status'), $row.Queue)] = $true }
+    return ($keys.Count -eq 1)
+}
+
+function Get-RegressionFloorSeconds {
+    # REGRESSION RUNS keep no stage wait under timing.regressionMinimumSeconds
+    # (owner, 2026-09-30: "even in the normal scenario in regression testing
+    # keep all timings which are less than 150 secs as 150 secs"). Applied
+    # to the STAGE waits - the settle after the ADDs, the setup gap, the
+    # setup settle, the MODIFY round gap and the after-last-MODIFY settle -
+    # and never to the 5 s pause between one push and the next. A single
+    # test is not a regression run and keeps its own waits: 0 there, and 0
+    # when the key is absent.
+    $tp = $cfg.PSObject.Properties['timing']
+    if (-not ($tp -and $tp.Value -and $tp.Value.PSObject.Properties['regressionMinimumSeconds'])) { return 0 }
+    if (Test-SingleTestRun) { return 0 }
+    $v = 0
+    try { $v = [int]$tp.Value.regressionMinimumSeconds } catch { $v = 0 }
+    if ($v -lt 0) { $v = 0 }
+    return $v
+}
+
 function Get-SingleTestSettleSeconds {
     # A SINGLE TEST is a run that holds exactly ONE test case - one scenario
     # at one status, the UI's "Single test" mode or a headless run built the
@@ -515,6 +684,43 @@ function Read-StatusName {
     return (Read-ShipmentStatusName -ShipmentNumber $Ship -Settings $statusSettings -StatusReader $statusReader)
 }
 
+# The "Changes" cells (owner, 2026-09-30: "add rows in the result doc of
+# what changed ... do the ones that change only"): which changeFacts groups a
+# case touches is read off its OWN payload files - a group is in when any of
+# its record fields differs between two consecutive messages of the case
+# (ADD -> MODIFY -> MODIFY2 ...). Computed once per case, from the whole
+# manifest (not the -MsgTypes slice), so the after-ADD and after-MODIFY cells
+# name the same groups and read side by side. The field map is loaded on
+# first use; a case whose files cannot be read gets no groups, never an error.
+$script:caseChangeGroups = @{}
+$script:changeFieldMap = $null
+function Get-CaseChangeLabels {
+    param($Row)
+    $key = ('{0}|{1}|{2}' -f $Row.ScenarioId, (Get-RowValue $Row 'Status'), $Row.Queue)
+    if ($script:caseChangeGroups.ContainsKey($key)) { return @($script:caseChangeGroups[$key]) }
+    $labels = @()
+    try {
+        $groups = @()
+        if ($readers -and $readers.Settings -and $readers.Settings.PSObject.Properties['ChangeFacts']) { $groups = @($readers.Settings.ChangeFacts) }
+        if ($groups.Count -gt 0) {
+            if (-not $script:changeFieldMap) { $script:changeFieldMap = Import-HarnessFieldMap -Path (Join-Path $PSScriptRoot 'fieldmap.csv') }
+            $recs = @()
+            foreach ($m in @($manifestAll | Where-Object { ('{0}|{1}|{2}' -f $_.ScenarioId, (Get-RowValue $_ 'Status'), $_.Queue) -eq $key } | Sort-Object { [int]$_.Seq })) {
+                $p = Join-Path $dir ([string]$m.File)
+                if (Test-Path $p) { $recs += [string](Get-PayloadRecord -PayloadText ([System.IO.File]::ReadAllText($p))) }
+            }
+            # A one-message case (the MODIFY-only row) is compared with the
+            # baseline record, so it too says what it sets.
+            $baseline = ''
+            $basePath = Join-Path $PSScriptRoot 'templates\record-baseline.txt'
+            if ($recs.Count -eq 1 -and (Test-Path $basePath)) { $baseline = [System.IO.File]::ReadAllText($basePath) }
+            $labels = @(Get-CaseChangeGroups -Records $recs -FieldMap $script:changeFieldMap -ChangeFacts $groups -Baseline $baseline)
+        }
+    } catch { $labels = @() }
+    $script:caseChangeGroups[$key] = $labels
+    return @($labels)
+}
+
 function Write-CaseOutcome {
     <#
         One pushed case's outcome, recorded the same way whichever path
@@ -533,7 +739,10 @@ function Write-CaseOutcome {
     # service (the 'service id' the owner reads in TMS), stops, legs. Read
     # once, recorded, never judged; blank without the facts queries.
     $facts = Read-LoadFacts -ShipmentNumber $ship -SystemLoadId ([string]$sres.SystemLoadId) `
-                 -FactsReader $factsReader -LegsReader $legsReader
+                 -FactsReader $factsReader -LegsReader $legsReader -LegDetailsReader $legDetailsReader
+    # And what this case CHANGES, as TMS holds it now - only its own groups.
+    $changeFacts = @(); if ($readers -and $readers.Settings.PSObject.Properties['ChangeFacts']) { $changeFacts = @($readers.Settings.ChangeFacts) }
+    $changes = Format-ChangeFacts -Facts $facts -Groups (Get-CaseChangeLabels $Row) -ChangeFacts $changeFacts
     Add-CsvRow -Path $statusResultsPath -Columns $HarnessStatusResultColumns -Row @{
         TimestampUtc = Get-UtcTimestamp; RunId = $thisRunId; ScenarioId = [string]$Row.ScenarioId
         TestCaseId = $tcId; Status = $required
@@ -542,7 +751,8 @@ function Write-CaseOutcome {
         StatusReached = [string]$sres.StatusReached; Ok = [string]$sres.Ok
         ElapsedMs = [string]$sres.ElapsedMs
         Error = [string]$sres.Error    # verbatim fault body, never shortened
-        CarrierCode = $facts.Carrier; ServiceCode = $facts.Service; Stops = $facts.Stops; Legs = $facts.Legs }
+        CarrierCode = $facts.Carrier; ServiceCode = $facts.Service; Stops = $facts.Stops; Legs = $facts.Legs
+        Changes = $changes }
 
     $reached = [string]$sres.StatusReached
     if (-not $reached) { $reached = 'FAILED' }
@@ -553,6 +763,7 @@ function Write-CaseOutcome {
     if ($facts.Error) { $notes += "facts: $($facts.Error)" }
     $factsText = Format-LoadFacts $facts
     if ($factsText) { Write-Host ("  {0,-34} TMS: {1}" -f '', $factsText) -ForegroundColor DarkGray }
+    if ($changes) { Write-Host ("  {0,-34} TMS changes: {1}" -f '', $changes) -ForegroundColor DarkGray }
     # A push can succeed with something worth knowing (the carrier
     # auto-accepted, a step was skipped on a re-push): it goes into the
     # regression Notes and on screen, never into Error.
@@ -565,8 +776,10 @@ function Write-CaseOutcome {
     } else {
         # Not fatal to the run: this case is failed and its MODIFY
         # will be skipped, while the other cases carry on.
-        $statusBlocked[$sideKey] = [string]$sres.Error
-        $notes += "push: $($sres.Error)"
+        $why = [string]$sres.Error
+        if ($script:statusApiMismatch -and $why -notlike 'not pushed:*') { $why += " | pushed to a TMS that does not hold this load - see the STATUS PUSHES WILL NOT WORK line under the header (config.statusApi.byQueue)" }
+        $statusBlocked[$sideKey] = $why
+        $notes += "push: $why"
         Write-Host ("  {0,-34} pushed to {1}: FAILED - {2}" -f $tcId, $required, $sres.Error) -ForegroundColor Red
         $script:pushFailed++
     }
@@ -575,6 +788,7 @@ function Write-CaseOutcome {
         LoadId = [string]$sres.SystemLoadId; StatusAfterAdd = $AfterAdd.Name
         StatusChange = $required; StatusAfterChange = $reached
         CarrierAfterAdd = $facts.Carrier; ServiceAfterAdd = $facts.Service; LegsAfterAdd = $facts.Legs
+        ChangesAfterAdd = $changes
         Notes = ($notes -join ' | ') }
 }
 
@@ -606,11 +820,14 @@ function Get-KnownLoadId {
 # nothing prompts inside a runspace. A single-quoted here-string: nothing
 # in it is expanded here, it is parsed in the worker.
 $statusWorkerScript = @'
-param($Sync, $RepoRoot, $ConfigPath, $Token, $LoadDbPassword, $LoadIdMap, $WorkerIndex)
+param($Sync, $RepoRoot, $ConfigPath, $Token, $LoadDbPassword, $LoadIdMap, $WorkerIndex, $Queue)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $RepoRoot 'lib/Harness.Common.ps1')
 . (Join-Path $RepoRoot 'lib/StatusApi.Common.ps1')
 $cfg = Import-HarnessConfig -Path $ConfigPath
+# The run's queue decides the TMS and the status API (byQueue), exactly as
+# the main thread resolved them (2026-10-05: the WM queue's JSON endpoint).
+if ($Queue) { $cfg = Resolve-HarnessConfigForQueue -Config $cfg -Queue $Queue }
 $settings = Get-StatusApiSettings -Config $cfg
 $readers = $null
 $loadIdReader = $null; $statusReader = $null; $carrierReader = $null
@@ -675,7 +892,9 @@ function Invoke-ParallelStatusPush {
         for ($w = 0; $w -lt $Workers; $w++) {
             $ps = [powershell]::Create()
             $ps.RunspacePool = $pool
-            [void]$ps.AddScript($statusWorkerScript).AddArgument($sync).AddArgument($PSScriptRoot).AddArgument($ConfigPath).AddArgument($token).AddArgument($pw).AddArgument($loadIdMap).AddArgument($w)
+            $workerQueue = ''
+            if ($runQueues.Count -gt 0) { $workerQueue = [string]$runQueues[0] }
+            [void]$ps.AddScript($statusWorkerScript).AddArgument($sync).AddArgument($PSScriptRoot).AddArgument($ConfigPath).AddArgument($token).AddArgument($pw).AddArgument($loadIdMap).AddArgument($w).AddArgument($workerQueue)
             $shells += @{ Shell = $ps; Handle = $ps.BeginInvoke() }
         }
         $done = 0
@@ -758,9 +977,21 @@ if ($addPhase.Count -gt 0) {
     # and between rounds.
     if (-not $cancelled -and $setups.Count -gt 0) {
         $setupGap = Get-SetupGapSeconds
+        $setupGapKey = 'timing.setupGapSeconds'
+        # Regression runs: no stage wait under 150 s (owner, 2026-09-30).
+        $floorR = Get-RegressionFloorSeconds
+        if ($floorR -gt $setupGap) { $setupGap = $floorR; $setupGapKey = "timing.regressionMinimumSeconds - no regression stage wait under ${floorR}s" }
         if ($addsSentNow.Count -gt 0 -and $setupGap -gt 0) {
+            # The per-queue minimum after an ADD (WM: 180 s) applies to the
+            # setup messages too, not only to the status push: on
+            # run-20261005-193738 the last ADD block's second stops went out
+            # 150-215 s after their ADDs and five of those twelve loads were
+            # found at OPEN before any push, while every block that had had
+            # 4-5 minutes held PLANNED. Applied last, so it only ever raises.
+            $floorA = Get-AddSettleFloor -Queues @($addsSentNow | ForEach-Object { [string]$_.Queue })
+            if ($floorA.Seconds -gt $setupGap) { $setupGap = $floorA.Seconds; $setupGapKey = "timing.addSettleMinimumByQueue - at least $($floorA.Seconds)s after an ADD to $($floorA.Queue) before its setup message" }
             Write-Host ''
-            Write-Host "--- $($addsSentNow.Count) ADD(s) sent. Waiting ${setupGap}s (timing.setupGapSeconds) for TMS to plan them before the setup messages ---" -ForegroundColor White
+            Write-Host "--- $($addsSentNow.Count) ADD(s) sent. Waiting ${setupGap}s ($setupGapKey) for TMS to plan them before the setup messages ---" -ForegroundColor White
             Start-Sleep -Seconds $setupGap
         }
         $setupRounds = @()
@@ -774,7 +1005,7 @@ if ($addPhase.Count -gt 0) {
         foreach ($setupRound in $setupRounds) {
           if (Test-Cancelled) { break }
           if ($setupRoundsSent -gt 0 -and $setupGap -gt 0) {
-              Write-Host "--- waiting ${setupGap}s (timing.setupGapSeconds) for TMS to absorb the previous setup round before sending $($setupRound.Kind) ---" -ForegroundColor White
+              Write-Host "--- waiting ${setupGap}s ($setupGapKey) for TMS to absorb the previous setup round before sending $($setupRound.Kind) ---" -ForegroundColor White
               Start-Sleep -Seconds $setupGap
           }
           Write-Host "--- setup round: $($setupRound.Kind) - $($setupRound.Rows.Count) message(s) ---" -ForegroundColor White
@@ -837,6 +1068,26 @@ if (-not $cancelled -and $statusSettings -and $adds.Count -gt 0) {
                 $oneCase = Get-SingleTestSettleSeconds
                 if ($oneCase -ge 0) { $settle = $oneCase; $settleKey = 'timing.singleTestSettleSeconds - this run is a single test case' }
             }
+            # A MINIMUM by queue, applied LAST so nothing above can undercut
+            # it (owner, 2026-09-30: "when in PCS.WM.I2.PAYLOAD after ADD we
+            # need to have 160 secs wait even in single test, this is the
+            # minimum"): timing.addSettleMinimumByQueue. Raises the wait when
+            # an ADD of this run went to such a queue - the single test's 60
+            # and the matrix's 120 both become 160 on the WM queue; the setup
+            # settle (240) is already above it and stays.
+            # Regression runs: no stage wait under 150 s (owner, 2026-09-30:
+            # "even in the normal scenario in regression testing keep all
+            # timings which are less than 150 secs as 150 secs") - so the
+            # matrix's 120 after the ADDs becomes 150; a single test keeps
+            # its 60. Then the per-queue minimum below, which may raise it
+            # further (WM: 160).
+            $floorR = Get-RegressionFloorSeconds
+            if ($floorR -gt $settle) { $settle = $floorR; $settleKey = "timing.regressionMinimumSeconds - no regression stage wait under ${floorR}s" }
+            $floor = Get-AddSettleFloor -Queues @($addsSentNow | ForEach-Object { [string]$_.Queue })
+            if ($floor.Seconds -gt $settle) {
+                $settle = $floor.Seconds
+                $settleKey = "timing.addSettleMinimumByQueue - at least $($floor.Seconds)s after an ADD to $($floor.Queue)"
+            }
             if ($settle -gt 0) {
                 Write-Host ''
                 Write-Host "--- $settleFor $settleWhat sent. Waiting ${settle}s ($settleKey) for TMS to absorb them before touching any status ---" -ForegroundColor White
@@ -891,10 +1142,17 @@ if (-not $cancelled -and $statusSettings -and $adds.Count -gt 0) {
             # evening): the owner found back-to-back pushes caused errors.
             $gap = 0
             if ($statusSettings.PSObject.Properties['PushGapSeconds']) { $gap = [int]$statusSettings.PushGapSeconds }
+            # The pause protects TMS from one push landing on the heels of
+            # another, so it is owed only after a case that actually CALLED
+            # the status API. A PLANNED case (no call) and a case refused
+            # before any call (NOT PUSHED, off the ladder) leave nothing to
+            # space out - 29 PLANNED cases x 5 s was 2.5 min of nothing on
+            # run-20261005-193738 (owner, 2026-10-05).
             $pushedSoFar = 0
+            $lastCaseCalled = $false
             foreach ($row in $pushList) {
                 if (Test-Cancelled) { break }
-                if ($gap -gt 0 -and $pushedSoFar -gt 0) { Start-Sleep -Seconds $gap }
+                if ($gap -gt 0 -and $pushedSoFar -gt 0 -and $lastCaseCalled) { Start-Sleep -Seconds $gap }
                 $pushedSoFar++
                 $required = (Get-RowValue $row 'Status')
                 $ship = [string]$row.LegacyShipNum
@@ -908,9 +1166,22 @@ if (-not $cancelled -and $statusSettings -and $adds.Count -gt 0) {
                 # 2. Push to the case's status and verify in the load database.
                 $known = ''
                 if ($loadIdMap.ContainsKey($ship)) { $known = $loadIdMap[$ship] }
-                $sres = Set-ShipmentStatus -ShipmentNumber $ship -TargetStatus $required `
-                            -Settings $statusSettings -SystemLoadId $known -Token $StatusToken -Config $cfg `
-                            -LoadIdReader $loadIdReader -StatusReader $statusReader -CarrierReader $carrierReader
+                if ($script:statusApiMismatch -and $required.ToUpper() -ne 'PLANNED') {
+                    # FAIL FAST (2026-09-30, runs 170417 / 171821): a status
+                    # that needs a call would go to a TMS that does not hold
+                    # this load - 2xx, nothing moves, 120 s of polling for
+                    # nothing. Record the load id and the reason and move on;
+                    # PLANNED needs no call and is still verified below.
+                    $lid = $known
+                    if (-not $lid -and $loadIdReader) { try { $ids = @(& $loadIdReader $ship | Where-Object { "$_" -ne '' }); if ($ids.Count -eq 1) { $lid = [string]$ids[0] } } catch { } }
+                    $sres = [pscustomobject]@{ SystemLoadId = $lid; StatusReached = 'NOT PUSHED'; Ok = $false; ElapsedMs = 0
+                                               Error = "not pushed: $script:statusApiMismatch" }
+                } else {
+                    $sres = Set-ShipmentStatus -ShipmentNumber $ship -TargetStatus $required `
+                                -Settings $statusSettings -SystemLoadId $known -Token $StatusToken -Config $cfg `
+                                -LoadIdReader $loadIdReader -StatusReader $statusReader -CarrierReader $carrierReader
+                }
+                $lastCaseCalled = [bool]($sres -and $sres.PSObject.Properties['Calls'] -and @($sres.Calls).Count -gt 0)
                 $regressionRows += (Write-CaseOutcome -Row $row -AfterAdd $afterAdd -Result $sres)
             }
         } else {
@@ -922,6 +1193,39 @@ if (-not $cancelled -and $statusSettings -and $adds.Count -gt 0) {
             Write-Host "Regression CSV written: $regressionCsv" -ForegroundColor Cyan
             Write-Host '  (check it now: test name, shipment id, load id, status after ADD, status reached. PassFail is yours to fill.)' -ForegroundColor DarkGray
         }
+    }
+}
+
+# MANUAL STEPS AT THE GATE (owner, 2026-09-30): when a case in this run
+# matches config.manualSteps.afterStatusPush (the PDRY rows: set the carrier
+# to SCDS and the service id to P-DRY in TMS once the status is in), say so
+# HERE - the end of the ADD phase is where the UI stops - as a banner that
+# cannot be missed, with every matching case's ship id and load id (from
+# status-results.csv, this process's pushes included). Single test and
+# regression matrix alike. Nothing is printed when no case matches.
+if (-not $cancelled -and -not $DryRun -and $adds.Count -gt 0) {
+    $loadIds = @{}
+    if (Test-Path $statusResultsPath) {
+        foreach ($sr in @(Import-Csv -Path $statusResultsPath)) {
+            $id = (Get-RowValue $sr 'SystemLoadId').Trim()
+            if ($id) { $loadIds[[string]$sr.LegacyShipNum] = $id }
+        }
+    }
+    $gateCases = @()
+    foreach ($row in $adds) {
+        $required = (Get-RowValue $row 'Status')
+        $tcId = (Get-RowValue $row 'TestCaseId')
+        if (-not $tcId) { $tcId = Get-TestCaseId -ScenarioId ([string]$row.ScenarioId) -Status $required }
+        $ship = [string]$row.LegacyShipNum
+        $load = ''; if ($loadIds.ContainsKey($ship)) { $load = $loadIds[$ship] }
+        $gateCases += [pscustomobject]@{ ScenarioId = [string]$row.ScenarioId; Name = (Get-RowValue $row 'Name'); TestCaseId = $tcId
+                                          LegacyShipNum = $ship; SystemLoadId = $load }
+    }
+    $manual = @(Get-ManualSteps -Config $cfg -Cases $gateCases)
+    if ($manual.Count -gt 0) {
+        Write-Host ''
+        foreach ($line in @(Format-ManualStepBanner -Steps $manual)) { Write-Host $line -ForegroundColor Yellow -BackgroundColor DarkRed }
+        Write-Host ''
     }
 }
 
@@ -942,6 +1246,14 @@ if (-not $cancelled -and $mods.Count -gt 0) {
     # A single test case: 60 s after each MODIFY stage (owner, 2026-09-29).
     $oneCase = Get-SingleTestSettleSeconds
     if ($oneCase -ge 0) { $roundGap = $oneCase }
+    # Regression runs: no stage wait under 150 s (owner, 2026-09-30).
+    $floorR = Get-RegressionFloorSeconds
+    if ($floorR -gt $roundGap) { $roundGap = $floorR }
+    # A MINIMUM by queue after a MODIFY (owner, 2026-09-30: "after modify
+    # keep at least 240 secs only for this queue" - WM): the gap between the
+    # rounds, when a MODIFY of this phase goes to such a queue. Raises only.
+    $floorM = Get-ModifySettleFloor -Queues @($mods | ForEach-Object { [string]$_.Queue })
+    if ($floorM.Seconds -gt $roundGap) { $roundGap = $floorM.Seconds }
     $rounds = @()
     foreach ($kind in (Get-HarnessModifyMsgTypes)) {
         $inRound = @($mods | Where-Object { [string]$_.MsgType -eq $kind })
@@ -972,6 +1284,41 @@ if (-not $cancelled -and $mods.Count -gt 0) {
     }
 }
 
+# ALL-SETUP cases (the DD load-sequence row: every MODIFY goes out as setup
+# before the push) close in the ADD phase, so nothing above puts them in
+# $closedNow - and until 2026-09-30 their status after MODIFY was never
+# read: S39_DD_LOAD_STOP_SEQUENCE had blank after-MODIFY columns in every
+# regression CSV (owner: "the last modify sent are related to dd_load
+# sequence whose operational status is not getting observed"). Not a timing
+# matter - no read was scheduled. Now every all-setup case whose push
+# verified is read with the others at the end of the MODIFY phase: status,
+# load facts, Changes. LastMsgType names its closing setup message
+# (MODIFY2). A case whose push failed or never happened stays out, exactly
+# like a gated MODIFY. When nothing was sent in the MODIFY phase (a run of
+# that row alone) there is no settle wait: its messages went out before the
+# push, four minutes and the pushes ago.
+$closedInModifyPhase = $closedNow.Count
+if (-not $cancelled -and $runsModifyPhase -and $statusSettings -and $allSetupClosers.Count -gt 0) {
+    $pushOutcome = @{}       # last status-results row per case, INCLUDING this process's pushes
+    if (Test-Path $statusResultsPath) {
+        foreach ($sr in @(Import-Csv -Path $statusResultsPath)) {
+            $pushOutcome[('{0}|{1}|{2}' -f (Get-RowValue $sr 'ScenarioId'), (Get-RowValue $sr 'Status'), (Get-RowValue $sr 'QueueLabel'))] = $sr
+        }
+    }
+    $joined = 0; $leftOut = 0
+    foreach ($row in $allSetupClosers) {
+        $sideKey = ('{0}|{1}|{2}' -f $row.ScenarioId, (Get-RowValue $row 'Status'), $row.Queue)
+        $k = ('{0}|{1}|{2}' -f $row.ScenarioId, (Get-RowValue $row 'Status'), (Get-RowValue $row 'QueueLabel'))
+        $pushedOk = $pushOutcome.ContainsKey($k) -and (Get-RowValue $pushOutcome[$k] 'Ok') -eq 'True'
+        if ($statusBlocked.ContainsKey($sideKey) -or -not $pushedOk) { $leftOut++; continue }
+        $closedNow += $row; $joined++
+    }
+    if ($joined -gt 0 -or $leftOut -gt 0) {
+        Write-Host ''
+        Write-Host "--- all-setup case(s) (every MODIFY sent before the push): $joined join the status-after-MODIFY read$(if ($leftOut -gt 0) { ", $leftOut left out (push failed or not made)" }) ---" -ForegroundColor White
+    }
+}
+
 if (-not $cancelled -and $statusSettings -and $closedNow.Count -gt 0 -and $statusSettings.AfterModifyObserveSeconds -gt 0) {
     # The wait after the LAST MODIFY has its own value (owner, 2026-09-15:
     # "after the last modify is sent you might have to wait for some more
@@ -982,9 +1329,33 @@ if (-not $cancelled -and $statusSettings -and $closedNow.Count -gt 0 -and $statu
     $tp = $cfg.PSObject.Properties['timing']
     if ($tp -and $tp.Value -and $tp.Value.PSObject.Properties['afterLastModifySettleSeconds']) { $settle = [int]$tp.Value.afterLastModifySettleSeconds }
     $settleKey = 'timing.afterLastModifySettleSeconds'
+    # A queue's OWN value for this wait (owner, 2026-10-05: "after modify i
+    # need to only wait 150 secs ... this is for pcs.wm.i2.payload queue
+    # only"): timing.afterLastModifySettleByQueue, queue name -> seconds,
+    # REPLACES the shipped value for a run whose closed cases went to that
+    # queue (ASB / LA unlisted keep 260). The single-test rule and the
+    # floors below still apply after it, so it can be lowered or raised by
+    # them exactly as the shipped value would be.
+    $byQ = Get-QueueSettleFloor -Key 'afterLastModifySettleByQueue' -Queues @($closedNow | ForEach-Object { [string]$_.Queue })
+    if ($byQ.Seconds -gt 0) { $settle = $byQ.Seconds; $settleKey = "timing.afterLastModifySettleByQueue - $($byQ.Seconds)s after the last MODIFY to $($byQ.Queue)" }
     # A single test case: 60 s after the MODIFY stage (owner, 2026-09-29).
     $oneCase = Get-SingleTestSettleSeconds
     if ($oneCase -ge 0) { $settle = $oneCase; $settleKey = 'timing.singleTestSettleSeconds - this run is a single test case' }
+    # Regression runs: no stage wait under 150 s (owner, 2026-09-30).
+    $floorR = Get-RegressionFloorSeconds
+    if ($floorR -gt $settle) { $settle = $floorR; $settleKey = "timing.regressionMinimumSeconds - no regression stage wait under ${floorR}s" }
+    # The same per-queue MODIFY minimum before the status read (WM: 240).
+    $floorM = Get-ModifySettleFloor -Queues @($closedNow | ForEach-Object { [string]$_.Queue })
+    if ($floorM.Seconds -gt $settle) {
+        $settle = $floorM.Seconds
+        $settleKey = "timing.modifySettleMinimumByQueue - at least $($floorM.Seconds)s after a MODIFY to $($floorM.Queue)"
+    }
+    if ($closedInModifyPhase -eq 0) {
+        # Only all-setup cases: their last message went out before the push.
+        $settle = 0
+        Write-Host ''
+        Write-Host "--- nothing was sent in the MODIFY phase; the all-setup cases' messages went out before their pushes - reading their status now ---" -ForegroundColor White
+    }
     if ($settle -gt 0) {
         Write-Host ''
         Write-Host "--- $($closedNow.Count) case(s) closed. Waiting ${settle}s ($settleKey) for TMS to process the last MODIFYs before reading the status ---" -ForegroundColor White
@@ -1008,25 +1379,31 @@ if (-not $cancelled -and $statusSettings -and $closedNow.Count -gt 0 -and $statu
         # as after the push, so the two can be read side by side: the
         # service it was re-rated to, and whether a second leg exists.
         $facts = Read-LoadFacts -ShipmentNumber $ship -SystemLoadId (Get-KnownLoadId $row) `
-                     -FactsReader $factsReader -LegsReader $legsReader
+                     -FactsReader $factsReader -LegsReader $legsReader -LegDetailsReader $legDetailsReader
+        # The same "what changed" groups as after the push, read now.
+        $changeFacts = @(); if ($readers -and $readers.Settings.PSObject.Properties['ChangeFacts']) { $changeFacts = @($readers.Settings.ChangeFacts) }
+        $changes = Format-ChangeFacts -Facts $facts -Groups (Get-CaseChangeLabels $row) -ChangeFacts $changeFacts
         Add-CsvRow -Path $afterModifyPath -Columns $HarnessAfterModifyColumns -Row @{
             TimestampUtc = Get-UtcTimestamp; RunId = $thisRunId; ScenarioId = [string]$row.ScenarioId
             TestCaseId = $tcId; Status = $required; QueueLabel = (Get-RowValue $row 'QueueLabel')
             LegacyShipNum = $ship; LastMsgType = [string]$row.MsgType; RequiredStatus = $required
             StatusAfterModify = $after.Name; Changed = [string]$changed; Ok = [string](-not $after.Error)
             ObservedMs = [string]$sw.ElapsedMilliseconds; Polls = '1'; Error = $after.Error
-            CarrierCode = $facts.Carrier; ServiceCode = $facts.Service; Stops = $facts.Stops; Legs = $facts.Legs }
+            CarrierCode = $facts.Carrier; ServiceCode = $facts.Service; Stops = $facts.Stops; Legs = $facts.Legs
+            Changes = $changes }
         $colour = 'Green'
         if ($after.Error) { $colour = 'Yellow' } elseif ($changed) { $colour = 'Yellow' }
         $factsText = Format-LoadFacts $facts
         if ($factsText) { $factsText = "  [$factsText]" }
         Write-Host ("  {0,-34} ship {1}  after {2}: {3}{4}{5}" -f $tcId, $ship, $row.MsgType, $after.Name, $(if ($changed -and -not $after.Error) { "  (was $required)" } else { '' }), $factsText) -ForegroundColor $colour
+        if ($changes) { Write-Host ("  {0,-34} TMS changes: {1}" -f '', $changes) -ForegroundColor DarkGray }
         $notes = @()
         if ($after.Error) { $notes += "after MODIFY: $($after.Error)" }
         if ($facts.Error) { $notes += "facts: $($facts.Error)" }
         $regressionRows += @{ TestCase = $tcId; TestName = (Get-RowValue $row 'Name'); ShipmentId = $ship
                               StatusChange = $required; StatusAfterModify = $after.Name
                               CarrierAfterModify = $facts.Carrier; ServiceAfterModify = $facts.Service; LegsAfterModify = $facts.Legs
+                              ChangesAfterModify = $changes
                               Notes = ($notes -join ' | ') }
     }
     if ($regressionRows.Count -gt 0) {

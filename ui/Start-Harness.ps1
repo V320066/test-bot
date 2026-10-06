@@ -300,6 +300,25 @@ $chkVerified.Enabled = $false
 $chkVerified.Anchor = 'Bottom, Left'
 $form.Controls.Add($chkVerified)
 
+# MANUAL STEP notice (owner, 2026-09-30): when a case in the run matches
+# config.manualSteps.afterStatusPush (the PDRY rows: carrier SCDS, service
+# P-DRY in TMS) this label appears in red above the gate once the ADD phase
+# is done, the gate checkbox turns red too, and the log carries the banner
+# with every ship id / load id. Hidden on every other run.
+$lblManual = New-Object System.Windows.Forms.Label
+$lblManual.Location = New-Object System.Drawing.Point(12, 430)
+$lblManual.Size = New-Object System.Drawing.Size(612, 26)
+$lblManual.Anchor = 'Bottom, Left, Right'
+$lblManual.ForeColor = [System.Drawing.Color]::White
+$lblManual.BackColor = [System.Drawing.Color]::Firebrick
+$lblManual.Font = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
+$lblManual.TextAlign = 'MiddleLeft'
+$lblManual.Visible = $false
+$form.Controls.Add($lblManual)
+$script:ManualShown = $false
+$script:GateForeColor = $chkVerified.ForeColor
+$script:GateFont = $chkVerified.Font
+
 $btnModify = New-Object System.Windows.Forms.Button
 $btnModify.Text = 'Send MODIFY'
 $btnModify.Location = New-Object System.Drawing.Point(494, 456)
@@ -319,6 +338,16 @@ $lblCounts.Text = '0 passed, 0 failed'
 [void]$statusBar.Items.Add($lblProgress)
 [void]$statusBar.Items.Add($lblCounts)
 $form.Controls.Add($statusBar)
+
+# The log pane gets the room (owner, 2026-09-30: "i cant see whats happening
+# in the update box"). The layout above is drawn for a 524-high client area
+# with the log at 150 px; the log is the ONLY control anchored top and
+# bottom, so growing the client area now - after every control is in - hands
+# all the extra height to the log and slides the gate row and the status bar
+# down with it. As tall as the screen sensibly allows, 780 at most.
+$screenH = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea.Height
+$wantH = [Math]::Min(780, $screenH - 80)
+if ($wantH -gt $form.ClientSize.Height) { $form.ClientSize = New-Object System.Drawing.Size($form.ClientSize.Width, $wantH) }
 
 # ============================================================== log helper
 function Write-UiLog {
@@ -587,6 +616,7 @@ $timer.Add_Tick({
         # The gate opens only after the ADD phase actually completed.
         if ($sync['AddDone'] -and -not $sync['Cancelled']) {
             $chkVerified.Enabled = $true
+            Show-ManualSteps -RunId ([string]$sync['RunId'])
             Write-UiLog ''
             Write-UiLog 'ADD phase complete. The interim report above lists every shipment id against its test name,'
             Write-UiLog 'and the regression CSV (path in the log above, under results\) has the load id, the status after'
@@ -596,6 +626,63 @@ $timer.Add_Tick({
         Update-ModifyGate
     }
 })
+
+# ============================================================== manual steps at the gate
+function Show-ManualSteps {
+    # config.manualSteps.afterStatusPush against the run's cases (manifest +
+    # status-results.csv for the load ids): the banner in the log, the red
+    # notice above the gate, the red gate checkbox. Nothing when no case
+    # matches. Never lets a read failure stop the gate from opening.
+    param([string]$RunId)
+    try {
+        if (-not $RunId) { return }
+        $dir = Join-Path (Join-Path $RepoRoot 'out') $RunId
+        $manifestPath = Join-Path $dir 'manifest.csv'
+        if (-not (Test-Path $manifestPath)) { return }
+        $loadIds = @{}
+        $srPath = Join-Path $dir 'status-results.csv'
+        if (Test-Path $srPath) {
+            foreach ($sr in @(Import-Csv -Path $srPath)) {
+                $id = (Get-RowValue $sr 'SystemLoadId').Trim()
+                if ($id) { $loadIds[[string]$sr.LegacyShipNum] = $id }
+            }
+        }
+        $cases = @()
+        foreach ($m in @(Import-Csv -Path $manifestPath | Where-Object { [string]$_.MsgType -eq 'ADD' })) {
+            $ship = [string]$m.LegacyShipNum
+            $load = ''; if ($loadIds.ContainsKey($ship)) { $load = $loadIds[$ship] }
+            $tcId = (Get-RowValue $m 'TestCaseId')
+            if (-not $tcId) { $tcId = Get-TestCaseId -ScenarioId ([string]$m.ScenarioId) -Status (Get-RowValue $m 'Status') }
+            $cases += [pscustomobject]@{ ScenarioId = [string]$m.ScenarioId; Name = (Get-RowValue $m 'Name'); TestCaseId = $tcId
+                                         LegacyShipNum = $ship; SystemLoadId = $load }
+        }
+        $steps = @(Get-ManualSteps -Config $cfg -Cases $cases)
+        if ($steps.Count -eq 0) { return }
+        Write-UiLog ''
+        foreach ($line in @(Format-ManualStepBanner -Steps $steps)) { Write-UiLog $line }
+        $lblManual.Text = '  MANUAL STEP: ' + [string]$steps[0].Step + $(if ($steps.Count -gt 1) { "  (+$($steps.Count - 1) more - see the log)" } else { '' })
+        $lblManual.Visible = $true
+        # Take the notice's 30 px off the log's CURRENT height (the window
+        # may be maximised) - and only once; Hide-ManualSteps gives it back.
+        if (-not $script:ManualShown) { $txtLog.Height = [Math]::Max(60, $txtLog.Height - 30); $script:ManualShown = $true }
+        $chkVerified.Text = 'I have done the MANUAL STEP above and verified the shipments and their statuses'
+        $chkVerified.Size = New-Object System.Drawing.Size(470, 24)
+        $chkVerified.ForeColor = [System.Drawing.Color]::Firebrick
+        $chkVerified.Font = New-Object System.Drawing.Font($script:GateFont, [System.Drawing.FontStyle]::Bold)
+    } catch {
+        Write-UiLog "(manual-step check skipped: $($_.Exception.Message))"
+    }
+}
+
+function Hide-ManualSteps {
+    $lblManual.Visible = $false
+    $lblManual.Text = ''
+    if ($script:ManualShown) { $txtLog.Height = $txtLog.Height + 30; $script:ManualShown = $false }
+    $chkVerified.Text = 'I have verified the shipments and their statuses'
+    $chkVerified.Size = New-Object System.Drawing.Size(340, 24)
+    $chkVerified.ForeColor = $script:GateForeColor
+    $chkVerified.Font = $script:GateFont
+}
 
 # ============================================================== the gate
 function Update-ModifyGate {
@@ -662,6 +749,7 @@ $btnRun.Add_Click({
     $chkVerified.Checked = $false
     $chkVerified.Enabled = $false
     $sync['AddDone'] = $false
+    Hide-ManualSteps
     $txtLog.Clear()
 
     $runId = New-RunId
@@ -790,8 +878,25 @@ $form.Add_Shown({
         } else {
             Write-UiLog 'Status API token : not needed - every scenario is PLANNED-only.'
         }
-        Write-UiLog "Status API       : $($st.Environment)  plan id $($st.SystemPlanId)"
+        Write-UiLog "Status API       : $($st.Environment) [$($st.Protocol)]  plan id $($st.SystemPlanId)"
         Write-UiLog "Operations       : processTender / processTenderAccept / $($st.ReturnToOpenOperationName) - all four statuses verified live 2026-09-03."
+        # A queue with a status API of its own (statusApi.byQueue - the WM
+        # queue's APIM JSON endpoint since 2026-10-05) has its own secret;
+        # say up front whether THAT one resolves, because Send-Payloads
+        # stops before the first ADD when it does not.
+        $bqp = $cfg.statusApi.PSObject.Properties['byQueue']
+        if ($bqp -and $bqp.Value) {
+            foreach ($qe in @($bqp.Value.PSObject.Properties | Where-Object { $_.Name -notlike '_*' })) {
+                if (-not (Test-QueueSectionOverride -Config $cfg -Queue $qe.Name -Section 'statusApi')) { continue }
+                $sq = Get-StatusApiSettings -Config (Resolve-HarnessConfigForQueue -Config $cfg -Queue $qe.Name)
+                if (Test-StatusApiTokenAvailable -Settings $sq) {
+                    Write-UiLog "Status API ($($qe.Name)): $($sq.Environment) [$($sq.Protocol)] - secret resolved (env or Credential Manager '$($sq.CredentialTarget)')."
+                } else {
+                    Write-UiLog "Status API ($($qe.Name)): $($sq.Environment) [$($sq.Protocol)] - secret NOT resolvable; a run on this queue will stop before its first ADD. Set it with:"
+                    Write-UiLog "  cmdkey /generic:$($sq.CredentialTarget) /user:api /pass"
+                }
+            }
+        }
         Write-UiLog 'NOTE: the status after each MODIFY is read and reported (Status After MODIFY column, and the regression'
         Write-UiLog '      CSV) - informational only; a move off the pushed status is recorded, not failed.'
     } catch {

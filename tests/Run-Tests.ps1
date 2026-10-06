@@ -86,8 +86,18 @@ function New-TestConfig {
     if ($cfg.timing.PSObject.Properties['modifyRoundGapSeconds']) { $cfg.timing.modifyRoundGapSeconds = 0 }
     if ($cfg.timing.PSObject.Properties['afterLastModifySettleSeconds']) { $cfg.timing.afterLastModifySettleSeconds = 0 }
     if ($cfg.timing.PSObject.Properties['singleTestSettleSeconds']) { $cfg.timing.singleTestSettleSeconds = 0 }
+    if ($cfg.timing.PSObject.Properties['addSettleMinimumByQueue']) { $cfg.timing.addSettleMinimumByQueue = [pscustomobject]@{} }
+    if ($cfg.timing.PSObject.Properties['modifySettleMinimumByQueue']) { $cfg.timing.modifySettleMinimumByQueue = [pscustomobject]@{} }
+    if ($cfg.timing.PSObject.Properties['regressionMinimumSeconds']) { $cfg.timing.regressionMinimumSeconds = 0 }
     if ($cfg.PSObject.Properties['statusApi'] -and $cfg.statusApi.PSObject.Properties['pushGapSeconds']) { $cfg.statusApi.pushGapSeconds = 0 }
     if ($cfg.PSObject.Properties['loadDatabase']) { $cfg.loadDatabase.host = '' }
+    # A byQueue entry with a host (the WM queue's Azure SQL TMS since
+    # 2026-09-30) would put a LIVE database back into a test run through the
+    # queue resolver - the read-back Verify-Ids tests hit it on the first
+    # run. The test config carries no per-queue overrides at all.
+    foreach ($sec in 'database', 'loadDatabase', 'statusApi') {
+        if ($cfg.PSObject.Properties[$sec] -and $cfg.$sec.PSObject.Properties['byQueue']) { $cfg.$sec.byQueue = [pscustomobject]@{} }
+    }
     $cfg.idAllocation.start = 90000001
     if ($Mutate) { & $Mutate $cfg }
     $path = Join-Path $script:TestTmp $Name

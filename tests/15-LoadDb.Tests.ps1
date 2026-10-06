@@ -437,14 +437,89 @@ It 'the four facts ride on status-results.csv, status-after-modify.csv and the r
         Assert-True ($HarnessAfterModifyColumns -contains $c) "status-after-modify has $c"
     }
     $reg = $HarnessRegressionCsvColumns
-    Assert-Equal 'TestCase,TestName,ShipmentId,LoadId,StatusAfterAdd,StatusChange,StatusAfterChange,CarrierAfterAdd,ServiceAfterAdd,LegsAfterAdd,StatusAfterModify,CarrierAfterModify,ServiceAfterModify,LegsAfterModify,PassFail,Notes' ($reg -join ',') 'the owner''s columns, PassFail and Notes still last'
+    # ChangesAfterAdd / ChangesAfterModify since 2026-09-30 (owner: "add rows
+    # in the result doc of what changed").
+    Assert-Equal 'TestCase,TestName,ShipmentId,LoadId,StatusAfterAdd,StatusChange,StatusAfterChange,CarrierAfterAdd,ServiceAfterAdd,LegsAfterAdd,ChangesAfterAdd,StatusAfterModify,CarrierAfterModify,ServiceAfterModify,LegsAfterModify,ChangesAfterModify,PassFail,Notes' ($reg -join ',') 'the owner''s columns, PassFail and Notes still last'
+    Assert-True ($HarnessStatusResultColumns -contains 'Changes') 'status-results has Changes'
+    Assert-True ($HarnessAfterModifyColumns -contains 'Changes') 'status-after-modify has Changes'
     $t = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
     Assert-Equal 2 ([regex]::Matches($t, 'Read-LoadFacts -ShipmentNumber')).Count 'once after the push, once after the MODIFYs'
     Assert-Match $t 'CarrierAfterAdd = \$facts\.Carrier' 'after the push -> the regression CSV'
     Assert-Match $t 'LegsAfterModify = \$facts\.Legs' 'after the MODIFYs -> the regression CSV'
     Assert-Match $t 'FactsReader = \$readers\.FactsReader' 'the readers come from the same New-LoadDbReaders set'
     $p = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Publish-RunReport.ps1'))
-    Assert-Match $p "'Carrier / Service after ADD', 'Legs after ADD', 'Carrier / Service after MODIFY', 'Legs after MODIFY'" 'and into the Results sheet'
+    Assert-Match $p "'Carrier / Service after ADD', 'Legs after ADD', 'Changes after ADD',\s*'Carrier / Service after MODIFY', 'Legs after MODIFY', 'Changes after MODIFY'" 'and into the Results sheet, with the Changes columns beside the legs'
+    Assert-Match $t 'ChangesAfterAdd = \$changes' 'the after-push Changes cell -> the regression CSV'
+    Assert-Match $t 'ChangesAfterModify = \$changes' 'the after-MODIFY Changes cell -> the regression CSV'
+    Assert-Equal 2 ([regex]::Matches($t, '-LegDetailsReader \$legDetailsReader')).Count 'both facts reads pass the leg details reader'
+}
+
+It 'the leg details reader returns the whole SHPM_T rows of the shipment, filtered and ordered like the legs reader' {
+    $cfg = New-LoadCfg
+    $s = Get-LoadDbSettings -Config $cfg
+    Assert-Match $s.LegDetailsSql '^SELECT A\.SHPM_NUM, ' 'SHPM_NUM first - it is the filter and the L1 / L2 order'
+    foreach ($c in @('FRM_SHPG_LOC_CD', 'TO_SHPG_LOC_CD', 'FRM_PKUP_DTT', 'TO_PKUP_DTT', 'FRM_DLVY_DTT', 'TO_DLVY_DTT', 'CDTY_CD', 'BS_WGT', 'TOT_PCE', 'RFRC_NUM3')) {
+        Assert-Match $s.LegDetailsSql $c "legDetailsSql carries $c"
+    }
+    Assert-Equal 1 ([regex]::Matches($s.LegDetailsSql, '\?')).Count 'one bind'
+    Assert-Equal 7 @($s.ChangeFacts).Count 'seven change groups shipped'
+    Assert-Equal 'alc,origin,dest,pickup,delivery,commodity,weight' (@($s.ChangeFacts | ForEach-Object { $_.Label }) -join ',')
+    foreach ($g in $s.ChangeFacts) {
+        foreach ($col in @($g.LegColumns)) { Assert-Match $s.LegDetailsSql $col "group $($g.Label): column $col is in legDetailsSql" }
+    }
+    $f = New-FakeQuery -Lines @("COLS`tSHPM_NUM`tFRM_SHPG_LOC_CD`tTO_SHPG_LOC_CD`tRFRC_NUM3",
+                                 "ROW`tS95002510_2_1`tLA`t21200`tN", "ROW`tS95002510_1_1`tLA`t30500`tN", "ROW`tS950025101_1_1`tX`tY`tZ", "END`t3")
+    $rd = New-LoadDbReaders -Config $cfg -QueryInvoker $f.Invoker
+    Assert-True ($null -ne $rd.LegDetailsReader) 'a leg details reader is built from legDetailsSql'
+    $rows = @(& $rd.LegDetailsReader '95002510')
+    Assert-Equal 2 $rows.Count 'the longer number is filtered away'
+    Assert-Equal 'S95002510_1_1,S95002510_2_1' (@($rows | ForEach-Object { $_.SHPM_NUM }) -join ',') 'ordered by leg'
+    Assert-Equal '30500' $rows[0].TO_SHPG_LOC_CD 'whole rows, by column name'
+    Assert-Equal 'S95002510_%' ($f.State.Calls[0].Binds -join ',') 'bound with legsKeyFormat'
+    $off = New-LoadCfg -Mutate { param($c) $c.loadDatabase.queries.PSObject.Properties.Remove('legDetailsSql') }
+    Assert-True ($null -eq (New-LoadDbReaders -Config $off -QueryInvoker $f.Invoker).LegDetailsReader) 'no query, no reader'
+    $x = Read-LoadFacts -ShipmentNumber '95002510' -SystemLoadId '1' -LegDetailsReader $rd.LegDetailsReader
+    Assert-Equal 2 @($x.LegDetails).Count 'Read-LoadFacts carries the detail rows'
+    $boom = { param($n) throw 'ORA-00942' }
+    $y = Read-LoadFacts -ShipmentNumber '95002510' -SystemLoadId '1' -LegDetailsReader $boom
+    Assert-Match $y.Error 'leg details read failed for shipment 95002510: ORA-00942' 'a failed read is a note, never a throw'
+    Assert-Equal 0 @($y.LegDetails).Count
+}
+
+It 'a case gets ONLY the change groups its own payloads change, and the Changes cell reads them from the leg rows' {
+    $cfg = New-LoadCfg
+    $groups = (Get-LoadDbSettings -Config $cfg).ChangeFacts
+    $fm = Import-HarnessFieldMap -Path (Join-Path $RepoRoot 'fieldmap.csv')
+    $base = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'templates/record-baseline.txt'))
+    # Non-alc flip: the flag is the only difference -> the alc group alone.
+    $flip = 'N'; if ((Get-RecordField $base $fm 'NON_ALC_FLAG') -eq 'N') { $flip = 'Y' }
+    $mod = Set-RecordField -Record $base -FieldMap $fm -Name 'NON_ALC_FLAG' -Value $flip
+    Assert-Equal 'alc' (@(Get-CaseChangeGroups -Records @($base, $mod) -FieldMap $fm -ChangeFacts $groups) -join ',') 'only the group whose field changed'
+    # A two-stop chain: stop 2 (dest + seq) then an origin change -> dest and origin, in config order.
+    $stop2 = Set-RecordField -Record $base -FieldMap $fm -Name 'LOAD_SEQ_130' -Value '002'
+    $stop2 = Set-RecordField -Record $stop2 -FieldMap $fm -Name 'DESTINATION' -Value '21200'
+    $newOrigin = 'STL '; if ((Get-RecordField $base $fm 'ORIGIN_1').Trim() -eq 'STL') { $newOrigin = 'FCL ' }   # real baseline: never assume its origin
+    $orig  = Set-RecordField -Record $stop2 -FieldMap $fm -Name 'ORIGIN_1' -Value $newOrigin
+    Assert-Equal 'origin,dest' (@(Get-CaseChangeGroups -Records @($base, $stop2, $orig) -FieldMap $fm -ChangeFacts $groups) -join ',') 'consecutive messages compared, config order kept'
+    Assert-Equal 0 @(Get-CaseChangeGroups -Records @($base) -FieldMap $fm -ChangeFacts $groups).Count 'one message and no baseline: nothing to compare'
+    Assert-Equal 'alc' (@(Get-CaseChangeGroups -Records @($mod) -FieldMap $fm -ChangeFacts $groups -Baseline $base) -join ',') 'a MODIFY-only case compares with the baseline'
+    Assert-Equal 0 @(Get-CaseChangeGroups -Records @($base, $base) -FieldMap $fm -ChangeFacts $groups).Count 'identical messages change nothing'
+
+    # The cell: two legs -> L1 / L2 prefixes; date pairs joined with ..;
+    # the commodity group adds the load's service; a NULL reads '-'.
+    $leg1 = [pscustomobject]@{ SHPM_NUM = 'S95003925_1_1'; FRM_SHPG_LOC_CD = 'STL'; TO_SHPG_LOC_CD = '30500'; FRM_PKUP_DTT = '2026-09-29 09:00:00'; TO_PKUP_DTT = '2026-09-30 09:00:00'; CDTY_CD = 'DRY'; RFRC_NUM3 = 'N'; BS_WGT = '29064'; TOT_PCE = '1211' }
+    $leg2 = [pscustomobject]@{ SHPM_NUM = 'S95003925_2_1'; FRM_SHPG_LOC_CD = 'STL'; TO_SHPG_LOC_CD = '21200'; FRM_PKUP_DTT = '2026-09-29 09:00:00'; TO_PKUP_DTT = '2026-09-30 09:00:00'; CDTY_CD = 'DRY'; RFRC_NUM3 = $null; BS_WGT = '29064'; TOT_PCE = '1211' }
+    $facts = [pscustomobject]@{ Carrier = 'WENL'; Service = 'T-DRY'; Stops = '3'; Legs = '2'; LegRows = @(); LegDetails = @($leg1, $leg2); Error = '' }
+    Assert-Equal 'origin=L1:STL L2:STL, dest=L1:30500 L2:21200' (Format-ChangeFacts -Facts $facts -Groups @('dest', 'origin') -ChangeFacts $groups) 'two legs, config order, the groups asked for and no other'
+    Assert-Equal 'pickup=L1:2026-09-29 09:00:00..2026-09-30 09:00:00 L2:2026-09-29 09:00:00..2026-09-30 09:00:00' (Format-ChangeFacts -Facts $facts -Groups @('pickup') -ChangeFacts $groups) 'a window is from..to'
+    Assert-Equal 'commodity=L1:DRY L2:DRY service T-DRY' (Format-ChangeFacts -Facts $facts -Groups @('commodity') -ChangeFacts $groups) 'the commodity group carries the service the load was rated to'
+    Assert-Equal 'alc=L1:N L2:-' (Format-ChangeFacts -Facts $facts -Groups @('alc') -ChangeFacts $groups) 'a NULL reads -'
+    $one = [pscustomobject]@{ Carrier = ''; Service = ''; Stops = ''; Legs = '1'; LegRows = @(); LegDetails = @($leg1); Error = '' }
+    Assert-Equal 'alc=N, weight=29064..1211' (Format-ChangeFacts -Facts $one -Groups @('weight', 'alc') -ChangeFacts $groups) 'one leg: no prefix; weight and pieces'
+    Assert-Equal '' (Format-ChangeFacts -Facts $one -Groups @() -ChangeFacts $groups) 'no groups, no cell'
+    Assert-Equal '' (Format-ChangeFacts -Facts $null -Groups @('alc') -ChangeFacts $groups) 'no facts, no cell'
+    $noRows = [pscustomobject]@{ Carrier = ''; Service = ''; Stops = ''; Legs = ''; LegRows = @(); LegDetails = @(); Error = '' }
+    Assert-Equal 'alc=-' (Format-ChangeFacts -Facts $noRows -Groups @('alc') -ChangeFacts $groups) 'no leg rows read: the group shows - rather than vanishing'
 }
 
 It 'the setup round is sent AFTER the ADD settle wait and gets its own settle before the pushes' {
@@ -627,4 +702,141 @@ It 'a failed status push in the ADD phase is reported but does not throw - the A
     Assert-Match $t 'Status pushes: \{0\} failed' 'and says how many pushes failed'
     # The skipped-MODIFY path still counts as a failed message (tests above).
     Assert-Match $t 'SKIPPED - required status not reached[\s\S]{0,200}\$script:failed\+\+' 'a skipped MODIFY is a failed case'
+}
+
+# ---------------------------------------------------------------- all-setup cases get a status after MODIFY (2026-09-30)
+It 'an all-setup case (every MODIFY sent before the push) joins the status-after-MODIFY read instead of being skipped' {
+    # Every regression CSV up to run-20260930-060408 had BLANK after-MODIFY
+    # columns for S39_DD_LOAD_STOP_SEQUENCE (setup_actions=MODIFY;MODIFY2):
+    # the case closes in the ADD phase, nothing put it in $closedNow, and no
+    # read was ever scheduled (owner: "the last modify sent are related to
+    # dd_load sequence whose operational status is not getting observed").
+    # Not a wait-time matter - so the fix schedules the read, and changes
+    # no wait. (Later on 2026-09-30 the owner moved S39 to the normal flow,
+    # so no shipped row is all-setup any more; the read stays for any row
+    # that is - -NormalFlowOn @() -SetupAllOn brings the shape back.)
+    $t = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
+    Assert-Match $t 'function Get-AllSetupClosers' 'the closing setup row of every case with setups and no MODIFY phase'
+    Assert-Match $t '\$manifestSelected = \$manifest' 'found on the -Only-narrowed manifest, BEFORE -MsgTypes narrows it to one phase'
+    Assert-Match $t '\$allSetupClosers = @\(Get-AllSetupClosers -Rows \$manifestSelected\)' 'computed once per run'
+    # only in a MODIFY phase (no -MsgTypes, or a MODIFY kind in it) - never in the ADD-only phase before the UI's gate
+    Assert-Match $t '\$runsModifyPhase = \(@\(\$wantTypes\.Keys \| Where-Object \{ \$_ -ne ''ADD'' \}\)\)\.Count -gt 0' 'the ADD-only phase does not read them'
+    Assert-Match $t 'if \(\$runsModifyPhase -and \$allSetupClosers\.Count -gt 0\) \{[\s\S]{0,900}\} else \{[\s\S]{0,400}return' 'a MODIFY phase with nothing to send still runs for them instead of returning'
+    Assert-Match $t '\$wantsStatus = @\(@\(\$manifest\) \+ @\(\$allSetupClosers\)' 'the readers are built for them too'
+    # gated exactly like a MODIFY: only a case whose push verified is read
+    Assert-Match $t '\$closedInModifyPhase = \$closedNow\.Count' 'remembers how many closed in the MODIFY phase proper'
+    Assert-Match $t '\$pushedOk = \$pushOutcome\.ContainsKey\(\$k\) -and \(Get-RowValue \$pushOutcome\[\$k\] ''Ok''\) -eq ''True''' 'status-results.csv re-read, so pushes made in THIS process count'
+    Assert-Match $t 'if \(\$statusBlocked\.ContainsKey\(\$sideKey\) -or -not \$pushedOk\) \{ \$leftOut\+\+; continue \}' 'a failed or missing push keeps the case out'
+    Assert-Match $t '\$closedNow \+= \$row; \$joined\+\+' 'the rest join $closedNow and go through the same read (status, facts, Changes, CSVs)'
+    # no wait when nothing was sent in the MODIFY phase: their messages went out before the push
+    Assert-Match $t 'if \(\$closedInModifyPhase -eq 0\) \{[\s\S]{0,200}\$settle = 0' 'no after-last-MODIFY settle for a run of all-setup cases alone'
+    # the waits themselves are untouched by this
+    Assert-Equal 260 ([int]$script:Cfg.timing.afterLastModifySettleSeconds) 'afterLastModifySettleSeconds unchanged'
+    Assert-Equal 240 ([int]$script:Cfg.timing.setupSettleSeconds) 'setupSettleSeconds unchanged'
+}
+
+# ---------------------------------------------------------------- the manual-step banner at the gate (owner, 2026-09-30)
+It 'Send-Payloads prints the manual-step banner at the end of the ADD phase - where the UI stops - for every matching case' {
+    $t = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
+    Assert-Match $t 'Get-ManualSteps -Config \$cfg -Cases \$gateCases' 'the config rule against the run''s ADD cases'
+    Assert-Match $t 'if \(-not \$cancelled -and -not \$DryRun -and \$adds\.Count -gt 0\) \{[\s\S]{0,1600}Get-ManualSteps' 'after the pushes, only when ADDs went out (single test and matrix alike), never in a dry run'
+    Assert-Match $t '\$loadIds\[\[string\]\$sr\.LegacyShipNum\] = \$id' 'load ids from status-results.csv, this process''s pushes included'
+    Assert-Match $t 'Format-ManualStepBanner -Steps \$manual\)\) \{ Write-Host \$line -ForegroundColor Yellow -BackgroundColor DarkRed \}' 'highlighted: yellow on dark red'
+    # and it comes BEFORE the MODIFY phase
+    Assert-True ($t.IndexOf('Get-ManualSteps -Config $cfg') -lt $t.IndexOf('# ================================================================ MODIFY phase')) 'printed at the end of the ADD phase'
+}
+
+# ---------------------------------------------------------------- a mysql load section (2026-09-30)
+It 'Get-LoadDbSettings accepts a mysql section (databaseName, port 3306, its own jar) and names the env var after the credential target' {
+    $s = Get-LoadDbSettings -Config (New-LoadCfg)
+    Assert-Equal 'oracle' $s.Type 'the shipped TMS load database is Oracle'
+    Assert-Equal 'TMS_LOAD_DB_PASSWORD' $s.EnvVar 'the env var is <credentialTarget>_PASSWORD - unchanged for the shipped target'
+    $cfg = New-LoadCfg -Mutate { param($c)
+        $c.loadDatabase.type = 'mysql'; $c.loadDatabase.sid = ''; $c.loadDatabase.serviceName = ''
+        $c.loadDatabase | Add-Member -NotePropertyName databaseName -NotePropertyValue 'tms_wm' -Force
+        $c.loadDatabase.port = 3306; $c.loadDatabase.credentialTarget = 'TMS_WM_LOAD_DB'
+        $c.loadDatabase | Add-Member -NotePropertyName jdbcJar -NotePropertyValue 'X:\mysql-connector-j.jar' -Force }
+    $m = Get-LoadDbSettings -Config $cfg
+    Assert-Equal 'mysql' $m.Type
+    Assert-Equal 'jdbc:mysql://64.26.227.46:3306/tms_wm' $m.JdbcUrl 'a MySQL URL'
+    Assert-Equal 'X:\mysql-connector-j.jar' $m.OracleJdbcJar 'its own driver (the property keeps its historical name)'
+    Assert-Equal 'TMS_WM_LOAD_DB_PASSWORD' $m.EnvVar
+    $noJar = New-LoadCfg -Mutate { param($c)
+        $c.loadDatabase.type = 'mysql'; $c.loadDatabase.sid = ''
+        $c.loadDatabase | Add-Member -NotePropertyName databaseName -NotePropertyValue 'tms_wm' -Force }
+    Assert-Equal '' (Get-LoadDbSettings -Config $noJar).OracleJdbcJar 'a mysql section does NOT borrow the PCS section''s Oracle driver'
+    $noName = New-LoadCfg -Mutate { param($c) $c.loadDatabase.type = 'mysql'; $c.loadDatabase.sid = '' }
+    Assert-Throws { Get-LoadDbSettings -Config $noName } 'databaseName'
+}
+
+# ---------------------------------------------------------------- SQL Server through .NET SqlClient (2026-09-30)
+It 'a sqlserver load section needs no driver jar or JVM: settings, connection string, bind translation, protocol lines and server lifecycle' {
+    # The WM route's TMS (owner, 2026-09-30: Azure SQL, SQL Server
+    # authentication). Settings: type, DatabaseName, an identifier URL, no jar.
+    $cfg = New-LoadCfg
+    $r = Resolve-HarnessConfigForQueue -Config $cfg -Queue 'PCS.WM.I2.PAYLOAD'
+    $w = Get-LoadDbSettings -Config $r
+    Assert-Equal 'sqlserver' $w.Type
+    Assert-Equal 'bg18ts2tmdb' $w.DatabaseName
+    Assert-Equal 1433 ([int]$w.Port)
+    Assert-Equal 'jdbc:sqlserver://otldgx8t2ubgijn8f437kd9x.database.windows.net:1433;databaseName=bg18ts2tmdb' $w.JdbcUrl
+    Assert-Equal 'TMS_WM_DB' $w.CredentialTarget
+    Assert-Equal 'TMS_WM_DB_PASSWORD' $w.EnvVar
+    Assert-Equal '' $w.OracleJdbcJar 'a sqlserver section borrows no Oracle jar'
+    Assert-True (Test-DbQueryAvailable -Config $r -HarnessRoot $RepoRoot -Settings $w) 'available without any jar or JRE - SqlClient is in .NET'
+    Assert-Equal ([string]$cfg.loadDatabase.queries.loadIdSql) $w.LoadIdSql 'queries inherited'
+    Assert-True $w.SchemaKnown
+    # The connection string: encrypted, read-only intent, SQL auth, the password inside (so never logged).
+    $cs = Get-SqlClientConnectionString -Settings $w -Password 'pw!'
+    $b = New-Object System.Data.SqlClient.SqlConnectionStringBuilder $cs
+    Assert-Equal 'tcp:otldgx8t2ubgijn8f437kd9x.database.windows.net,1433' $b.DataSource
+    Assert-Equal 'bg18ts2tmdb' $b.InitialCatalog
+    Assert-Equal 'hu_ro_tmuser' $b.UserID
+    Assert-Equal 'pw!' $b.Password
+    Assert-True $b.Encrypt 'encrypted - Azure requires it'
+    Assert-True (-not $b.TrustServerCertificate) 'and the certificate is checked'
+    Assert-Equal 'ReadOnly' ([string]$b.ApplicationIntent)
+    Assert-True (-not $b.IntegratedSecurity) 'SQL Server authentication, not Windows'
+    # '?' binds become @p0, @p1 ... in order.
+    $p = ConvertTo-SqlServerParameterSql -Sql 'SELECT X FROM T WHERE A = ? AND B IN (?, ?)'
+    Assert-Equal 'SELECT X FROM T WHERE A = @p0 AND B IN (@p1, @p2)' $p.Sql
+    Assert-Equal 3 $p.Count
+    Assert-Equal 0 (ConvertTo-SqlServerParameterSql -Sql 'SELECT 1').Count
+    # An IDataReader becomes DbQuery's wire protocol, parsed by the same parser.
+    $dt = New-Object System.Data.DataTable
+    [void]$dt.Columns.Add('SHPM_NUM', [string]); [void]$dt.Columns.Add('LD_LEG_ID', [decimal]); [void]$dt.Columns.Add('WHEN', [datetime]); [void]$dt.Columns.Add('NOTE', [string])
+    [void]$dt.Rows.Add('S95004336_1_1', [decimal]23707009, [datetime]'2026-09-30 08:01:00', "a`ttab\and\back")
+    $row2 = $dt.NewRow(); $row2['SHPM_NUM'] = 'S1_2_1'; $row2['LD_LEG_ID'] = [DBNull]::Value; $row2['WHEN'] = [DBNull]::Value; $row2['NOTE'] = [DBNull]::Value; $dt.Rows.Add($row2)
+    $rd = $dt.CreateDataReader()
+    $lines = @(ConvertTo-DbQueryLines -Reader $rd)
+    $rd.Close()
+    Assert-Equal "COLS`tSHPM_NUM`tLD_LEG_ID`tWHEN`tNOTE" $lines[0]
+    Assert-Equal "ROW`tS95004336_1_1`t23707009`t2026-09-30 08:01:00`ta\ttab\\and\\back" $lines[1] 'invariant number, date as yyyy-MM-dd HH:mm:ss, DbQuery escaping'
+    Assert-Equal "ROW`tS1_2_1`t\N`t\N`t\N" $lines[2] 'NULL is \N'
+    Assert-Equal "END`t2" $lines[3]
+    $parsed = ConvertFrom-DbQueryOutput -Lines $lines
+    Assert-Equal 2 $parsed.RowCount
+    Assert-Equal '23707009' ([string]$parsed.Rows[0].LD_LEG_ID)
+    Assert-Equal "a`ttab\and\back" ([string]$parsed.Rows[0].NOTE) 'round-trips through the parser'
+    Assert-True ($null -eq $parsed.Rows[1].LD_LEG_ID) 'NULL round-trips to $null'
+    Assert-True (-not $parsed.Truncated)
+    # The cap: TRUNCATED past MaxRows, END counts what was emitted.
+    $dt2 = New-Object System.Data.DataTable; [void]$dt2.Columns.Add('N', [int]); 1..5 | ForEach-Object { [void]$dt2.Rows.Add($_) }
+    $rd2 = $dt2.CreateDataReader(); $l2 = @(ConvertTo-DbQueryLines -Reader $rd2 -MaxRows 3); $rd2.Close()
+    Assert-Equal "TRUNCATED`t3" $l2[4]
+    Assert-Equal "END`t3" $l2[5]
+    Assert-True (ConvertFrom-DbQueryOutput -Lines $l2).Truncated
+    # A closed sqlserver "server" is dead; stopping one twice is safe.
+    $fake = [pscustomobject]@{ Type = 'sqlserver'; Connection = $null; Process = $null; JdbcUrl = 'x'; User = 'u'; Queries = 0; Closed = $false }
+    Assert-True (-not (Test-DbQueryServerAlive $fake)) 'no connection = not alive'
+    Stop-DbQueryServer -Server $fake
+    Assert-True $fake.Closed
+    Stop-DbQueryServer -Server $fake
+    Assert-Throws { Invoke-DbQueryServerRequest -Server $fake -Sql 'SELECT 1' } 'is closed'
+    # The one-shot and server paths in Invoke-DbQuery branch on the engine before touching any jar.
+    $t = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'lib/Harness.Common.ps1'))
+    Assert-Match $t "\} elseif \(\(Get-SettingsDbType \`$Settings\) -eq 'sqlserver'\) \{" 'Invoke-DbQuery: the SqlClient one-shot'
+    Assert-Match $t "if \(\(Get-SettingsDbType \`$Settings\) -eq 'sqlserver'\) \{\s+# SqlClient: the " 'Start-DbQueryServer: one connection for the run'
+    Assert-True ($t.IndexOf("Get-SettingsDbType `$Settings) -eq 'sqlserver'") -lt $t.IndexOf('load database: oracleJdbcJar not found')) 'engine checked before any jar check'
+    Assert-Match $t "if \(\`$Server\.PSObject\.Properties\['Type'\] -and \`$Server\.Type -eq 'sqlserver'\) \{\s+if \(-not \(Test-DbQueryServerAlive \`$Server\)\)" 'Invoke-DbQueryServerRequest dispatches to SqlClient'
 }

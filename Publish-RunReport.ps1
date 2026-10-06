@@ -167,6 +167,8 @@ if (-not $FromJournal) {
                 ServiceCode    = (Get-RowValue $row 'ServiceCode')
                 Stops          = (Get-RowValue $row 'Stops')
                 Legs           = (Get-RowValue $row 'Legs')
+                # What the case changes, as TMS held it after the push (2026-09-30).
+                Changes        = (Get-RowValue $row 'Changes')
             }
             [System.IO.File]::AppendAllText($journalPath, (ConvertTo-Json -InputObject $st -Compress -Depth 5) + "`n", $utf8)
         }
@@ -195,6 +197,7 @@ if (-not $FromJournal) {
                 ServiceCode       = (Get-RowValue $row 'ServiceCode')
                 Stops             = (Get-RowValue $row 'Stops')
                 Legs              = (Get-RowValue $row 'Legs')
+                Changes           = (Get-RowValue $row 'Changes')
             }
             [System.IO.File]::AppendAllText($journalPath, (ConvertTo-Json -InputObject $am -Compress -Depth 5) + "`n", $utf8)
         }
@@ -385,6 +388,11 @@ foreach ($g in $caseGroups) {
     $legsAfterAdd = ''; if ($st) { $legsAfterAdd = [string](Get-RowValue $st 'Legs') }
     $tmsAfterMod = Get-CarrierServiceText $am
     $legsAfterMod = ''; if ($am) { $legsAfterMod = [string](Get-RowValue $am 'Legs') }
+    # What the case CHANGES, as TMS held it after the push and after the
+    # MODIFYs (owner, 2026-09-30) - only this scenario's own groups, e.g.
+    # "alc=Y" then "alc=N", or "dest=L1:30500 L2:21200". Plain text.
+    $changesAfterAdd = ''; if ($st) { $changesAfterAdd = [string](Get-RowValue $st 'Changes') }
+    $changesAfterMod = ''; if ($am) { $changesAfterMod = [string](Get-RowValue $am 'Changes') }
 
     # Build the list by appending, never by adding two calls together: a
     # function that emits nothing returns $null, $null + $null is $null, and
@@ -450,8 +458,10 @@ foreach ($g in $caseGroups) {
         $afterCell,
         $tmsAfterAdd,
         $legsAfterAdd,
+        $changesAfterAdd,
         $tmsAfterMod,
         $legsAfterMod,
+        $changesAfterMod,
         (Get-StepCell $add),
         (Get-StepCell $mod)
     )
@@ -467,7 +477,8 @@ foreach ($g in $caseGroups) {
 }
 $resultHeader = @('Test Case', 'Scenario', 'Status', 'Test Name', 'Queue', 'Result',
                   'Shipment Id', 'Load Id', 'Modify Shipment Id', 'Actions Sent', 'Status Reached', 'Status After MODIFY',
-                  'Carrier / Service after ADD', 'Legs after ADD', 'Carrier / Service after MODIFY', 'Legs after MODIFY',
+                  'Carrier / Service after ADD', 'Legs after ADD', 'Changes after ADD',
+                  'Carrier / Service after MODIFY', 'Legs after MODIFY', 'Changes after MODIFY',
                   'ADD Result', 'MODIFY Result') +
                 @(Get-HarnessModifyMsgTypes | Where-Object { $_ -ne 'MODIFY' } | ForEach-Object { "$_ Result" }) +
                 @('DB Verification', 'First Sent (UTC)', 'Last Sent (UTC)', 'Error')

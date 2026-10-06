@@ -296,7 +296,7 @@ It 'Results rolls messages up per test case and Errors keeps fault text verbatim
     Assert-True ($rTexts -contains 'S1@TENDERED') 'the case id names scenario and status'
     Assert-True ($rTexts -contains 'S2@OPEN') 'the other case too'
     # What TMS made of the load, after the push and after the MODIFYs.
-    foreach ($h in @('Carrier / Service after ADD', 'Legs after ADD', 'Carrier / Service after MODIFY', 'Legs after MODIFY')) {
+    foreach ($h in @('Carrier / Service after ADD', 'Legs after ADD', 'Changes after ADD', 'Carrier / Service after MODIFY', 'Legs after MODIFY', 'Changes after MODIFY')) {
         Assert-True ($rTexts -contains $h) "column '$h'"
     }
     Assert-True ($rTexts -contains 'WENL T-DRY') 'carrier and service after the push, as one cell'

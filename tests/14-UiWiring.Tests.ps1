@@ -287,3 +287,38 @@ It 'no cancel flag means no behaviour change at all' {
     $out = @(& $send -ConfigPath $TestConfig -OutRoot $outRoot14 -RunId 'run-send' -DryRun 6>&1) -join "`n"
     Assert-Match $out ("Done: {0} sent" -f $all.Count)
 }
+
+# ---------------------------------------------------------------- the manual-step notice at the gate (owner, 2026-09-30)
+It 'the UI shows the manual step when the gate opens: banner in the log, red notice above the gate, red gate checkbox; cleared by the next run' {
+    $u = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'ui/Start-Harness.ps1'))
+    Assert-Match $u '\$lblManual = New-Object System\.Windows\.Forms\.Label' 'a notice label'
+    Assert-Match $u '\$lblManual\.BackColor = \[System\.Drawing\.Color\]::Firebrick' 'in red'
+    Assert-Match $u '\$lblManual\.Visible = \$false' 'hidden by default'
+    Assert-Match $u 'function Show-ManualSteps' 'the helper'
+    Assert-Match $u 'Get-ManualSteps -Config \$cfg -Cases \$cases' 'reads the same config rule as Send-Payloads'
+    Assert-Match $u 'Format-ManualStepBanner -Steps \$steps\)\) \{ Write-UiLog \$line \}' 'the same banner in the log pane'
+    Assert-Match $u 'if \(\$sync\[''AddDone''\] -and -not \$sync\[''Cancelled''\]\) \{\s+\$chkVerified\.Enabled = \$true\s+Show-ManualSteps -RunId' 'shown exactly when the gate opens'
+    Assert-Match $u '\$chkVerified\.ForeColor = \[System\.Drawing\.Color\]::Firebrick' 'the gate checkbox turns red'
+    Assert-Match $u 'I have done the MANUAL STEP above' 'and says what ticking it means'
+    Assert-Match $u 'function Hide-ManualSteps' 'and a reset'
+    Assert-Match $u '\$sync\[''AddDone''\] = \$false\s+Hide-ManualSteps\s+\$txtLog\.Clear\(\)' 'a new run clears it before the log'
+    Assert-Match $u '\} catch \{\s+Write-UiLog "\(manual-step check skipped' 'a read failure never keeps the gate shut'
+}
+
+# ---------------------------------------------------------------- the log pane gets the room (owner, 2026-09-30)
+It 'the UI grows the window for the log pane after the controls are in, and the manual-step notice takes 30 px off the log''s current height, once, and gives it back' {
+    # Owner, 2026-09-30: "there is too much gap between the open area which
+    # shows the updates ... and the tick option ... i cant see whats
+    # happening in the update box, the note to change the carrier and
+    # service id is making it even more smaller". Two causes: a 150 px log
+    # in a 524 px window, and Show-ManualSteps resetting the log to the
+    # DESIGN height minus 30 (120 px) - on a maximised window that threw
+    # away hundreds of pixels and left the gap.
+    $u = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'ui/Start-Harness.ps1'))
+    Assert-Match $u '\$txtLog\.Anchor = ''Top, Bottom, Left, Right''' 'the log is the one control anchored top and bottom'
+    Assert-Match $u '\$form\.Controls\.Add\(\$statusBar\)[\s\S]{0,900}\$wantH = \[Math\]::Min\(780, \$screenH - 80\)\s+if \(\$wantH -gt \$form\.ClientSize\.Height\) \{ \$form\.ClientSize = New-Object System\.Drawing\.Size\(\$form\.ClientSize\.Width, \$wantH\) \}' 'the client area grows after the last control is added, to the screen''s room, 780 at most - never shrinks'
+    Assert-True ($u.IndexOf('$form.Controls.Add($statusBar)') -lt $u.IndexOf('$wantH = [Math]::Min(780')) 'after every control is in, so the anchors hand the height to the log'
+    Assert-True ($u -notmatch 'LogHeightNormal') 'no reset to a design height any more'
+    Assert-Match $u 'if \(-not \$script:ManualShown\) \{ \$txtLog\.Height = \[Math\]::Max\(60, \$txtLog\.Height - 30\); \$script:ManualShown = \$true \}' 'the notice takes 30 px off the CURRENT log height, once'
+    Assert-Match $u 'if \(\$script:ManualShown\) \{ \$txtLog\.Height = \$txtLog\.Height \+ 30; \$script:ManualShown = \$false \}' 'and Hide-ManualSteps gives them back'
+}
