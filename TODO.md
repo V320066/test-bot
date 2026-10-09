@@ -1,5 +1,298 @@
 # TODO
 
+## 2026-10-08 - the non-SSM families are pushed to ALL FOUR statuses, walking up from OPEN - UNTESTED LIVE
+
+Owner: "for modify non ssm testing only open is gettingn tested fior
+regression testing - i want all status". The 2026-10-06 build pinned the
+WRS / WMS families to the one status their ADD lands on (`statusPush
+false`, OPEN only); the owner wants the matrix there too.
+
+**Built:**
+
+- `lib/StatusApi.Common.ps1`: the transition map is keyed by where the
+  load STARTS (`$script:StatusTransitionMapFrom`; the PLANNED entry is the
+  old SSM map, byte for byte, still reachable as `$script:
+  StatusTransitionMap`). `Get-StatusTransitionPlan -FromStatus` (blank =
+  PLANNED). From OPEN: OPEN = no call; PLANNED = `setLoadToPlanned`;
+  TENDERED = `setLoadToPlanned`, `processTender`; TENDER_ACCEPTED = those
+  plus `processTenderAccept`. `Set-ShipmentStatus -FromStatus` builds the
+  ladder from the start (`OPEN -> PLANNED -> TENDERED -> TENDER_ACCEPTED`),
+  so a load found further up is met where it is (planning step skipped),
+  one off the ladder refused by name, one past the target failed by name -
+  the 2026-10-05 rules, one rung lower. The carrier is read right before
+  the first tender when the walk starts with a planning step (an OPEN load
+  has none - probed 2026-10-06), up front otherwise as before; no carrier
+  = tender held back, the result says "set to PLANNED and nothing more was
+  sent". `setLoadToPlanned` maps to the APIM `json.templates.
+  setLoadToPlanned` (the brief's body, previously carried unused); on the
+  SOAP path `Invoke-StatusApiOperation` returns a failed result naming the
+  missing envelope - never a guessed operation name.
+- `config.json`: `families.WRS/WMS.statusPush` true (`addLandsAt` OPEN
+  unchanged); comments on families, registries and the planning template.
+- `Send-Payloads.ps1`: `Get-RowLandsAt` / `Test-RowNeedsCall` (a call is
+  owed at any status but the family's landing one - the APIM secret check
+  and the byQueue fail-fast use it instead of the literal PLANNED);
+  `-FromStatus (Get-RowLandsAt $row)` on the sequential push and
+  `FromStatus` on each parallel work item; the header line per pushed
+  family names its walk.
+- Loader: unchanged code - a pushed family's blank `applicable_statuses`
+  is the four, a `statusPush false` family's still its one status.
+  `tools/Import-ScenarioSheet.ps1`: a pushed family keeps the sheet's
+  statuses cell like an SSM row (blank = all four); **`scenarios-nonssm.csv`
+  regenerated: identical apart from the now-blank statuses column**
+  (diffed before replacing; 5 rows x 4 = 20 cases).
+- UI: the Modify Non-SSM hint reads "pushed from there to every applicable
+  status"; the Run button is `Run ADD + Push Status` in every mode.
+- **The wait after the last MODIFY of a non-SSM run is 250 s** (owner,
+  later on 2026-10-08: "after modify sent in non modify ssm wait for 250
+  secs then genrate report"): `timing.afterLastModifySettleByFamily`
+  (family -> seconds, WRS / WMS 250; `Get-FamilySettleSeconds` in
+  Send-Payloads), applied after the queue's own value (WM 150, kept for
+  SSM) and after the single-test rule, so it stands in a single test too;
+  the floors only raise it. The status read follows the wait and the UI's
+  Publish-RunReport follows the MODIFY phase as before - nothing about the
+  report moved. `tests/13` pins the value and the order.
+- Tests: `tests/13` (+6: the from-OPEN map, the full walk on the APIM fake
+  with the carrier appearing at PLANNED, the held-back tender, meeting the
+  load where it is, SSM untouched, the SOAP refusal, Send-Payloads' wiring),
+  `tests/17` (pushed, blank = four, a `statusPush false` config still
+  refuses a second status, the shipped registry at all four, the UI
+  wording), `tests/16` (the registry against the sheet, derived the same
+  way). Docs: CLAUDE.md, CONTEXT.md, SCENARIOS.md, RUNBOOK c3.
+
+- **The Legs / Changes blanks on every non-SSM case** (owner, 2026-10-08
+  evening: "do not change or update db but i can see the fields empty for
+  after add and after modify in non ssm modify"; run-20261008-212802:
+  Legs 0 and `alc=-` / `origin=-` / `dest=-` / `pickup=-, delivery=-` on
+  all 16 WRS cases). Not the database: a read-only probe found
+  `W28000053_1` with origin 71429, destination STL, RFRC_NUM3 Y, commodity
+  TRADERETURN. The legs / leg-details readers kept only rows whose suffix
+  after the key prefix matched the hard-coded SSM shape `^\d+_\d+$`
+  (`S<id>_<n>_<m>`), so `W28000053_1` (suffix `1`) and `R90639829`
+  (suffix empty) were dropped before they were counted. Now
+  `loadDatabase.legsRowPattern` (section default `^\d+_\d+$`, validated
+  as a regex) and `config.families.<name>.loadDatabase.legsRowPattern`
+  (WRS `^\d+$`, WMS `^(_\d+)?$`), merged by `Resolve-HarnessConfigForFamily`
+  with the key formats, read by `Get-LoadDbSettings` / `Get-HarnessFamily`,
+  applied by `Test-LoadDbLegRow` in both readers. The probe through the
+  fixed readers returns the WRS rows; nothing was written anywhere.
+  `tests/15` (+1) and `tests/17` pin it. The next non-SSM run should show
+  Legs 1 and the alc / origin / dest / pickup / delivery values. Still
+  blank by design: a WRS weight change (the `weight` group names the SSM
+  PDCN slots) and every WMS Changes cell (no group names its fields) -
+  add a group in `changeFacts`, never code.
+
+- **The WRS origin / destination names were the wrong way round** (owner,
+  2026-10-08, after the legs fix: "the origin and destination
+  interchnaged accedentaly when adding payloads and that means the report
+  will also have wrong details"). The 2026-10-06 `fieldmap-wrs.csv`
+  copied the SSM layout's names - ORIGIN_1 at 27, DESTINATION at 31,
+  ORIGIN_2 at 40 - but a trade return runs customer -> brewery and the
+  WM TMS stores it so: `W28000053_1` FRM_SHPG_LOC_CD 71429 (offset 31),
+  TO_SHPG_LOC_CD STL (27 / 40); W28000066_1 (after the "Origin Change"
+  MODIFY) FRM 40908, TO JKSV. Read-only probe, nothing written. So the
+  Changes cells (origin -> FRM, dest -> TO by the changeFacts groups)
+  would have read the wrong column on every WRS case. Renamed: `ORIGIN`
+  (31), `DESTINATION_1` (27), `DESTINATION_2` (40), with the probe in
+  the notes; `changeFacts` origin group + `ORIGIN`, dest group +
+  `DESTINATION_1` / `DESTINATION_2` (config); `scenarios-nonssm.csv`
+  regenerated - values identical, only the names swapped (diffed);
+  `tests/17` pins the names and that the SSM ones are gone from the WRS
+  map. NOT changed: the owner's row names - "Origin Change" (S02) moves
+  the brewery code, i.e. the TMS DESTINATION, and "Destination Change"
+  (S03) the customer code, the ORIGIN. The Changes cells now say which
+  column really moved (`dest=` on S02, `origin=` on S03); the names are
+  Test Case cells on the sheet, the owner's to swap (then regenerate).
+  Whether the SSM-style names were wrong on the WMS map too is moot: no
+  changeFacts group names a WMS field.
+
+- **The WMS payload was replaced on the sheet** (owner, 2026-10-08
+  evening: "wms payload was wrong i have added new - scenario-template").
+  The new `Modify Nonssm` WMS pair is a BLDV message (RMRKey 299417,
+  BreweryCode BLDV, Destination 23110, Origin 23100), same 860-char shape
+  - `fieldmap-wms.csv` covers it with no unexplained byte - and its MODIFY
+  moves the scheduled / ship TIME 0800 -> 0900 (the old GRAN pair moved
+  the scheduled DATE a month). Done: the GRAN baseline
+  (`templates/record-baseline-wms.xml`, data, gitignored) set aside and
+  the tool rewrote it from the sheet's new ADD, so the S05 ADD fields are
+  the dates again rather than every BLDV attribute as a diff;
+  `scenarios-nonssm.csv` regenerated (only S05 changed, diffed). The TMS
+  key follows the brewery: the owner's own send of the new payload sits
+  as `R14299417` (FRM BLDV, TO 23110, 2026-10-08 22:28 UTC; eight R14
+  rows since 2026-09-25, all BLDV -> 23110; read-only probe), so
+  `config.families.WMS.loadDatabase` is `R14{SHIPMENT_ID}` /
+  `R14{SHIPMENT_ID}%` now (R90 was GRAN's; the fieldmap / config notes
+  carry both). The `pickup` changeFacts group now also names
+  `SCHEDULED_DATE` / `SCHEDULED_TIME` / `SHIP_DATE` / `SHIP_TIME`, so the
+  S05 Changes cell shows the pickup window (FRM_PKUP_DTT / TO_PKUP_DTT)
+  instead of staying blank; REQUEST_DATE / REQUEST_TIME are in no group
+  (whether they are the delivery window is unproven). Note the WMS row
+  in TMS has `FRM_SHPG_LOC_CD` = the brewery code (BLDV) and
+  `TO_SHPG_LOC_CD` = the Destination attribute (23110), not the Origin
+  attribute. `tests/15` / `tests/17` pin the R14 key; the S05 pin is the
+  new MODIFY. The WMS case has still not run live through the matrix.
+
+- **WMS pushes state the carrier NFIL** (owner, 2026-10-08, right after
+  the payload swap: "when pushing status for wms you need to give carrier
+  code for wms as NFIL"). `config.families.WMS.statusApi.carrierCode`
+  (read by `Get-HarnessFamily` as `CarrierCode`, validated 2-10
+  alphanumerics; SSM / WRS '') -> `Get-RowCarrierCode` in Send-Payloads ->
+  `Set-ShipmentStatus -CarrierCode` on the sequential push and on each
+  parallel work item. In the walk a stated carrier is used as given: the
+  load's CARR_CD is never read, the accept carries `carrierId NFIL`, and
+  the result Note reads "carrier NFIL stated by the caller (not read from
+  the load)" so the regression Notes show it. The tender template names
+  no carrier, so the tender goes out unchanged - if the WM TMS refuses to
+  tender a carrier-less WMS load, the APIM body will say so verbatim and
+  the tender template would need a `carrierId` (config, and then every
+  family must supply one, so a per-family template rather than the shared
+  one). The "never default a carrier" rule stands: this is one family's
+  stated value, the section still has no default. `tests/13` (+1) and
+  `tests/17` pin it. **Live, `run-20261009-022657` (20 cases, the first
+  full non-SSM matrix): all 16 WRS cases passed; the 4 WMS cases never
+  reached the stated carrier - the step BEFORE it failed: `Cannot set
+  load 23764981 to Planned: rating failed.` on PLANNED, TENDERED and
+  TENDER_ACCEPTED alike (OPEN passed, no call).** The read-only probe
+  after the run: our R14800001..08 all sit at 300 with no carrier, no
+  service; the owner's own R14299418 / 19 / 20 (sent 22:35) sit at 305 /
+  320 / 320 with CARR_CD NFIL, SRVC_CD BBBK-DRY, EQMT_TYP 1BVDT - so a
+  BLDV WMS load CAN be planned, but only once NFIL is on it, and the
+  brief's SetLoadToPlanned body carries no carrier. Open question for
+  the owner: how were 299418-20 given NFIL - the TMS screen, or an API
+  body (a carrier on SetLoadToPlanned / Tender)? Then either that body
+  becomes the WMS family's template, or the WMS flow gets a manual step
+  before the push (`-MsgTypes ADD -SkipStatusPush`, assign NFIL in TMS,
+  `-MsgTypes ADD -Resume` to push - the ladder makes the re-push
+  idempotent). Also seen again: S02 / S03 @TENDER_ACCEPTED (the lane
+  changes) fell back to OPEN after their MODIFY, as on 212802.
+
+**Not done / still owed:** (1) ~~the first LIVE walk from OPEN~~ - DONE
+by the owner the same evening: `run-20261008-212802`, 16 WRS cases, all
+four statuses reached and verified (OPEN no call; PLANNED via
+`setLoadToPlanned`, which also assigned the carrier - HJCS SLPR-DRY or
+WENL T-TR; TENDERED; TENDER_ACCEPTED). Two TENDER_ACCEPTED cases
+(S02 / S03) fell back to OPEN after their MODIFY - read and recorded, the
+TMS side's doing. An earlier run that evening (`run-20261008-212312`)
+went to the ASB queue by mistake: SOAP, no `setLoadToPlanned` envelope,
+refused by name as designed. (1b) The WMS row (S05) has not run live
+since the matrix switch. (2) A single non-SSM
+case at one status is headless only (`Generate-Payloads -ScenarioCsv
+scenarios-nonssm.csv -Only <id> -Statuses <status>`); the UI's Single
+test mode still reads the SSM registry. (3) `setLoadToPlanned` on a SOAP
+queue would need an operation name probed with
+`tools/Probe-StatusApiOperation.ps1` first; no non-SSM row targets one.
+
+## 2026-10-06 - MESSAGE FAMILIES: the Modify Non-SSM registry (WRS + WMS), a third UI mode - UNTESTED LIVE
+
+Owner: "i wanna add another set of regression testing - modifynonssm, i
+have put payloads in scenario-template in modifynonssm sheet - the add
+opens the shipments in open operational status - modify non ssm is
+different workflow so please add another button for that to change test
+cases page - In wms test case the RMR key is the 6 digit shipment number
+and other 4 test cases after data is the shipment number starting with 2
+and a 8 digit number".
+
+The sheet `Modify Nonssm` (columns Test Case / ADD / Modify / Notes) holds
+five pairs of TWO shapes the harness had never seen:
+
+- four `WRS` records (SenderID WRS, DestinationID ITM): a 194-char `<Data>`
+  record, the 8-digit number (25575671..76 - starting with 2) at offset 1
+  with no leading zero, the four stamps at the SSM offsets 49/63/77/91,
+  weight at 113-117, a `TTNNYNNN` flag block at 122-129 (alc flag at 126,
+  as on SSM), two 14-char run stamps at 133 / 161. `fieldmap-wrs.csv`.
+- one `WMS` message: `<MessageData><ControlData .../><ApplicationData>
+  <RMRLoadDetails .../>` - no PCSHeader, no `<Data>`; 860 chars of
+  fixed-width attributes. `RMRKey="639829 "` (6 digits + a space) is the
+  shipment number; `SMTStatus` is `NEW` on the ADD and `MODIFIED` on the
+  MODIFY (the action); the dates are DAY-MONTH-YEAR. `fieldmap-wms.csv`
+  (offsets into the whole message).
+
+**Probed read-only in the WM TMS (Azure SQL) before designing anything:**
+the owner's own sends of exactly these payloads sit as `SHPM_T.SHPM_NUM`
+`W25575671_1` .. `W25575676_1` (CRTD_DTT 2026-10-06 17:56-18:07 UTC, each
+with a load, `CUR_OPTLSTAT_ID` 300 = OPEN, no carrier) and `R90639829`
+(2026-10-02, 300). Every R-row's prefix follows the brewery (GRAN R90...,
+BLDV R14..., JKSV R7...); the sheet's WMS export is GRAN, so the key is
+`R90{SHIPMENT_ID}`, noted as GRAN-only in config. "The add opens the
+shipments in open" is therefore a database fact, not an assumption.
+
+**Built - generalised as MESSAGE FAMILIES, never special-cased:**
+
+- `config.families` (WRS, WMS; SSM is the implicit default built from the
+  shipped keys): envelope or `recordIs: payload`, `fieldMap`, `baseline`,
+  `idFields`, `actionField` (WMS), `idAllocation` {start, max, width,
+  stateFile}, `addLandsAt: OPEN`, `statusPush: false`, `loadDatabase`
+  {shipmentKeyFormat, legsKeyFormat}. `config.registries` names the two
+  registries. Lib: `Get-HarnessFamilyNames` / `Get-HarnessFamily` /
+  `Get-HarnessFamilyAssets` (cached map + baseline + template) /
+  `Get-RowFamily` / `Resolve-HarnessConfigForFamily` (the key, after the
+  queue resolution) / `Get-FamilyPayloadRecord` / `New-FamilyPayload` /
+  `Get-FamilyIdFieldDefaults`; `Reserve-ShipmentIds -Family` (own band +
+  watermark, never the pool); `Import-HarnessFieldMap` reads a `kind`
+  column (`date:<8-char pattern>`); `ConvertTo/From-HarnessDate -Format`;
+  `{{TODAY+n|ddMMyyyy}}` tokens; the scenario loader's `family` column
+  (+ `-FieldMaps` by family; a never-pushed family runs at `addLandsAt`
+  only, anything else refused; `modify_ship_id` width follows the family).
+- `Generate-Payloads`: per-row family assets, one id queue per family,
+  the family's Action strings / id-field defaults / action field,
+  `Family` column in the manifest. `Test-Payload`: per family - envelope
+  checks for `data` families, "no PCSHeader" + `SMT_STATUS` per message
+  kind for `payload` ones, the family's id fields. `Verify-Ids`: ids
+  grouped by queue AND family, each resolved with its key (`W28000001_1`,
+  `R90800001` - proved live, PreFlight on a scratch run: all absent; the
+  owner's existing rows FOUND through the same path). `Send-Payloads`:
+  one reader set per family (same database, the family's key, the SSM
+  set's password - no second prompt), `Read-StatusName -Row`,
+  `Get-FamilyReaders`, `Test-RowPushed`; a never-pushed case goes through
+  `Set-ShipmentStatus -VerifyOnly` (new switch: no call, the PLANNED path
+  for any target - OPEN found = pass with a note, anything else fails by
+  name, MODIFY withheld), the parallel worker builds readers per family
+  and passes VerifyOnly per item; the APIM secret is not demanded for a
+  run of never-pushed cases; `Get-CaseChangeLabels` reads the family's
+  map / baseline. The 220-MODIFY perf feed earlier today used none of this.
+- `tools/Import-ScenarioSheet.ps1`: `-SheetFamily @{ 'Modify Nonssm' =
+  'WRS' }`, `-FamilyByName @{ '*WMS*' = 'WMS' }`, header aliases (Test Case
+  / ADD / Modify / Notes), a per-family context swapped in per row (the
+  helpers keep reading `$fieldMap` / `$baseline` / `$covered` from the
+  script scope), `Get-MessageParts` family-aware (record, id field, the
+  action from `SMTStatus`), and for a non-SSM row: dates RELATIVE to the
+  ADD's earliest date per message (`Get-RelativeDatePairs`, in the
+  field's own pattern), the plain diff for everything else, no SSM rules,
+  statuses = `addLandsAt`, the `family` cell. A missing family baseline is
+  taken from the sheet's first ADD of that family and WRITTEN with
+  `-OutPath` (`templates/record-baseline-wrs.txt` 194 chars,
+  `record-baseline-wms.xml` 860 chars - gitignored data). The CSV header
+  gained a trailing `family` column, so **`scenarios.csv` was regenerated
+  with the standard command: byte-identical apart from that column**
+  (verified).
+- `scenarios-nonssm.csv`: S01_NON_ALC .. S04_PICKUP_CHANGE_WRS (WRS),
+  S05_PICKUP_CHANGE_WMS (WMS), all `OPEN`. The generated payloads were
+  masked-byte-compared with the sheet: WRS identical apart from ids and
+  dates; WMS identical apart from RMRKey and the three dates.
+- UI: a third radio **Modify Non-SSM** (off when the registry is missing,
+  reason in the startup log) switches `$script:AllScenarios` to the
+  non-SSM registry (loaded by the same loader with every family's map),
+  the Run button reads `Run ADD + Verify OPEN`, `Start-Work -RegistryCsv`
+  hands the file to Generate-Payloads; gate and scripts unchanged.
+- Tests: `tests/17-Families.Tests.ps1` (families, key resolution, tokens,
+  field-map kinds, loader, id bands, generator on SYNTHETIC fixtures
+  `tests/fixtures/family-wrs-baseline.txt` / `family-wms-baseline.xml`,
+  Test-Payload pass + three refusals, `-VerifyOnly`, dry run, UI wiring,
+  the shipped registry), `tests/16` (+2: the non-SSM registry against the
+  sheet, the SSM registry untouched). Docs: CLAUDE.md, SCENARIOS.md,
+  RUNBOOK c3 (the commands), config notes.
+
+**Not done / still owed:** (1) the first LIVE non-SSM run - the owner runs
+live cases themselves; the proof is `status-results.csv` showing
+"verified at OPEN" per case and a status after MODIFY, and PostRun finding
+`W<id>_1` / `R90<id>`. (2) The WMS key prefix is GRAN's; a WMS row from
+another brewery needs its own family entry. (3) The `Changes` cells for a
+WMS case stay blank (no changeFacts group names its fields); WRS cases get
+the origin / destination / date / alc groups by shared field names.
+(4) `Quick-Test.ps1` is SSM-only, untouched. (5) Id bands 28000001+ and
+800001+ are the harness's own choice (the owner's exports are 2557xxxx and
+6398xx); PreFlight guards collisions either way.
+
 ## 2026-10-05 - the WM queue's status API is JSON (Azure APIM): wired as a second transport under statusApi.byQueue
 
 Owner: "for PCS.WM.I2.PAYLOAD we were unable to change operational status

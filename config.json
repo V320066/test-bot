@@ -148,12 +148,14 @@
       "legDetailsSql": "SELECT A.SHPM_NUM, A.FRM_SHPG_LOC_CD, A.TO_SHPG_LOC_CD, A.FRM_PKUP_DTT, A.TO_PKUP_DTT, A.FRM_DLVY_DTT, A.TO_DLVY_DTT, A.CDTY_CD, A.BS_WGT, A.TOT_PCE, A.RFRC_NUM3 FROM SHPM_T A WHERE A.SHPM_NUM LIKE ?"
     },
     "legsKeyFormat": "S{SHIPMENT_ID}_%",
+    "legsRowPattern": "^\\d+_\\d+$",
+    "_legsRowPatternNote": "Which rows the legs LIKE brings back COUNT as the shipment's legs (2026-10-08): a regex on what follows the key's prefix (the part of legsKeyFormat before the %). The SSM shape is S<id>_<n>_<m>, so _<n>_<m> here - what the readers always required - and it guards against a LIKE that also catches a longer number (S950025101_1_1 for 95002510). A family keyed differently sets its own under config.families.<name>.loadDatabase.legsRowPattern (WRS ^\\d+$ for W<id>_<n>; WMS ^(_\\d+)?$ for R90<id>): until it did, every WRS / WMS row was dropped before it was counted - Legs 0 and the Changes cells blank on every non-SSM case (run-20261008-212802), while the rows sat in SHPM_T all along.",
     "_changeFactsNote": "The 'Changes' cells (status-results.csv, status-after-modify.csv, the regression CSV's ChangesAfterAdd / ChangesAfterModify, the report's 'Changes after ADD / MODIFY'). Each group: label, the RECORD fields that mark it, the legDetailsSql columns that show it (per leg, L1 / L2 when the shipment has several) and / or the load facts (Carrier / Service / Stops). A case gets ONLY the groups whose fields differ between two consecutive messages of its own payloads (owner: 'dont add all fields for all test cases - do the ones that change only'), read after the push and again after the MODIFYs, comma-separated in one cell. Two DATE columns are joined with '..' (a window). Add a group here to show another field; never a code change.",
     "changeFacts": [
       { "label": "alc",       "fields": ["NON_ALC_FLAG"],                                                                                     "legColumns": ["RFRC_NUM3"] },
-      { "label": "origin",    "fields": ["ORIGIN_1", "ORIGIN_2"],                                                                             "legColumns": ["FRM_SHPG_LOC_CD"] },
-      { "label": "dest",      "fields": ["DESTINATION", "LOAD_SEQ_130", "SECOND_NUM"],                                                        "legColumns": ["TO_SHPG_LOC_CD"] },
-      { "label": "pickup",    "fields": ["PICKUP_DATE_1", "PICKUP_DATE_2", "PICKUP_TIME_1", "PICKUP_TIME_2", "DATE_197", "TIME_205"],          "legColumns": ["FRM_PKUP_DTT", "TO_PKUP_DTT"] },
+      { "label": "origin",    "fields": ["ORIGIN_1", "ORIGIN_2", "ORIGIN"],                                                                             "legColumns": ["FRM_SHPG_LOC_CD"] },
+      { "label": "dest",      "fields": ["DESTINATION", "LOAD_SEQ_130", "SECOND_NUM", "DESTINATION_1", "DESTINATION_2"],                                                        "legColumns": ["TO_SHPG_LOC_CD"] },
+      { "label": "pickup",    "fields": ["PICKUP_DATE_1", "PICKUP_DATE_2", "PICKUP_TIME_1", "PICKUP_TIME_2", "DATE_197", "TIME_205", "SCHEDULED_DATE", "SCHEDULED_TIME", "SHIP_DATE", "SHIP_TIME"],          "legColumns": ["FRM_PKUP_DTT", "TO_PKUP_DTT"] },
       { "label": "delivery",  "fields": ["DELIVERY_DATE_1", "DELIVERY_DATE_2", "DELIVERY_TIME_1", "DELIVERY_TIME_2"],                         "legColumns": ["FRM_DLVY_DTT", "TO_DLVY_DTT"] },
       { "label": "commodity", "fields": ["COMMODITY_CODE", "COMMODITY_TEXT", "STATUS_122", "SHIP_MODE_1", "SHIP_MODE_2"],                    "legColumns": ["CDTY_CD"], "loadFacts": ["Service"] },
       { "label": "weight",    "fields": ["PDCN1_SLOT", "PDCN2_SLOT", "PDCN3_SLOT", "PDCN4_SLOT", "PDCN5_SLOT"],                               "legColumns": ["BS_WGT", "TOT_PCE"] }
@@ -177,7 +179,7 @@
         "pushGapSeconds": 2,
         "_pushGapSecondsNote": "The pause between one case's status push and the next ON THIS QUEUE (owner, 2026-10-05, after the 17-minute status phase of run-20261005-193738 where the shipped 5 s pause was 65% of the time): 2 s, merged over statusApi.pushGapSeconds (5, kept for the TS1 SOAP route where back-to-back pushes caused TMS errors on 2026-09-14). The pause is only taken after a case that actually called the API; PLANNED and refused cases leave nothing to space out. Raise it back if the Error column shows TMS refusing fast pushes.",
         "json": {
-          "_comment": "One request template per operation of the transition map (returnToOpen = OPEN, tender = TENDERED, tenderAccept = the second step of TENDER_ACCEPTED), copied from the owner's brief byte for byte. Placeholders are WHOLE string values and are substituted by walking the structure, never by editing JSON text: {{loadId}} the load's LD_LEG_ID, {{planId}} statusApi.systemPlanId, {{carrierId}} the carrier read from the load (never defaulted). returnToOpen and setLoadToPlanned are JSON ARRAYS, tender and tenderAccept single OBJECTS - sent as given. autoAcceptControlCode is AUTOACCEPTCTRL_FALSE - NOT the brief's AUTOACCEPTCTRL_NULL: run-20261005-193738 sent NULL and every NAFL / HJCS load (8 of 38 TENDERED cases) was accepted the moment it was tendered, while FALSE is what has held TENDERED on the SOAP side since 2026-09-07; verified live on a NAFL load the same evening. setLoadToPlanned is carried for completeness; PLANNED needs no call after an ADD and the harness never sends it.",
+          "_comment": "One request template per operation of the transition map (returnToOpen = OPEN, tender = TENDERED, tenderAccept = the second step of TENDER_ACCEPTED), copied from the owner's brief byte for byte. Placeholders are WHOLE string values and are substituted by walking the structure, never by editing JSON text: {{loadId}} the load's LD_LEG_ID, {{planId}} statusApi.systemPlanId, {{carrierId}} the carrier read from the load (never defaulted). returnToOpen and setLoadToPlanned are JSON ARRAYS, tender and tenderAccept single OBJECTS - sent as given. autoAcceptControlCode is AUTOACCEPTCTRL_FALSE - NOT the brief's AUTOACCEPTCTRL_NULL: run-20261005-193738 sent NULL and every NAFL / HJCS load (8 of 38 TENDERED cases) was accepted the moment it was tendered, while FALSE is what has held TENDERED on the SOAP side since 2026-09-07; verified live on a NAFL load the same evening. setLoadToPlanned is the OPEN -> PLANNED step: never sent for an SSM load (PLANNED needs no call after its ADD), sent FIRST on every push of a load whose family lands at OPEN (WRS / WMS, 2026-10-08), then the tender / accept as usual.",
           "subscriptionKeyHeader": "Ocp-Apim-Subscription-Key",
           "templates": {
             "returnToOpen": [
@@ -308,6 +310,44 @@
     "max": 99999999
   },
 
+  "families": {
+    "_comment": "MESSAGE FAMILIES (owner, 2026-10-06: 'i wanna add another set of regression testing - modifynonssm ... modify non ssm is different workflow'). A family is one message shape: envelope (or none), field map, baseline record, where the shipment id sits and how wide it is, the id band it draws from, how the TMS keys the shipment, where an ADD lands and whether it is ever pushed. The shipped registry is the SSM family (built from envelope / fieldmap.csv / templates/record-baseline.txt / idAllocation / loadDatabase.shipmentKeyFormat - nothing there moved). A scenarios CSV row names its family in the `family` column; blank = SSM. The 'Modify Nonssm' sheet's rows are generated into scenarios-nonssm.csv (registries.modifyNonSsm) by tools/Import-ScenarioSheet.ps1 -SheetName 'Modify Nonssm'. Both families below LAND AT OPEN (CUR_OPTLSTAT_ID 300, probed 2026-10-06 on the owner's own sends W25575671_1..76 and R90639829) and since 2026-10-08 are PUSHED from there like any SSM case (owner: 'for modify non ssm testing only open is getting tested for regression testing - i want all status'): the walk starts at addLandsAt (Set-ShipmentStatus -FromStatus), so OPEN needs no call, PLANNED is one setLoadToPlanned, TENDERED is setLoadToPlanned then tender, TENDER_ACCEPTED adds the accept - the carrier read from the load AFTER the planning step and before the tender, never defaulted. statusPush false is still honoured (verified at addLandsAt with Set-ShipmentStatus -VerifyOnly, no call) for a family that must never be pushed; neither shipped family uses it now. The MODIFY is gated on the push and the status after the MODIFY is read exactly as for an SSM case. Baselines are DATA (gitignored, templates/record-baseline*): the import tool writes each one from the sheet's first ADD of that family when the file is missing. Each family's ids come from its own watermark file under state/ (never the SSM pool).",
+    "WRS": {
+      "description": "Trade-return (non-SSM) legacy records: SenderID WRS, DestinationID ITM, a 194-char <Data> record whose 8-digit shipment number (starting with 2) is the FIRST field. Stored as SHPM_T.SHPM_NUM = W<8 digits>_1.",
+      "envelope": { "senderId": "WRS", "destinationId": "ITM", "actionAdd": "ADD   ", "actionModify": "MODIFY", "template": "templates/envelope.xml" },
+      "recordIs": "data",
+      "fieldMap": "fieldmap-wrs.csv",
+      "baseline": "templates/record-baseline-wrs.txt",
+      "idFields": [ "SHIP_NUM" ],
+      "idAllocation": { "_comment": "8 digits starting with 2, the owner's exports being 2557xxxx; a band of our own so a harness id can never meet one the owner sends by hand (PreFlight still proves absence in SHPM_T before every ADD).", "start": 28000001, "max": 28999999, "width": 8, "stateFile": "next_id_wrs.txt" },
+      "addLandsAt": "OPEN",
+      "statusPush": true,
+      "loadDatabase": { "shipmentKeyFormat": "W{SHIPMENT_ID}_1", "legsKeyFormat": "W{SHIPMENT_ID}_%", "legsRowPattern": "^\\d+$", "_legsRowPatternNote": "A WRS leg is W<id>_<n> (W28000053_1, probed 2026-10-08) - one number after the underscore, not the SSM _<n>_<m>. Without this the readers dropped every WRS row: Legs 0, Changes blank (run-20261008-212802)." }
+    },
+    "WMS": {
+      "description": "The WMS RMRLoadDetails message: MessageData XML with no PCSHeader and no <Data> - the whole 860-char message is the record, its fixed-width attributes are the fields, RMRKey (6 digits + a space) is the shipment number and SMTStatus NEW / MODIFIED is the action. Stored as SHPM_T.SHPM_NUM = R + the brewery's prefix (14 for BLDV, the sheet's payload since 2026-10-08; 90 for GRAN before) + the 6 digits.",
+      "recordIs": "payload",
+      "fieldMap": "fieldmap-wms.csv",
+      "baseline": "templates/record-baseline-wms.xml",
+      "idFields": [ "RMR_KEY" ],
+      "actionField": { "field": "SMT_STATUS", "add": "NEW", "modify": "MODIFIED" },
+      "idAllocation": { "_comment": "6-digit RMR keys (the owner's exports carry 639829, 629222, 364916..); a band of our own, PreFlight proves absence.", "start": 800001, "max": 899999, "width": 6, "stateFile": "next_id_wms.txt" },
+      "addLandsAt": "OPEN",
+      "statusPush": true,
+      "statusApi": {
+        "_comment": "A STATED carrier for this family's status pushes (owner, 2026-10-08: 'when pushing status for wms you need to give carrier code for wms as NFIL'). It is the value Set-ShipmentStatus -CarrierCode gets for every WMS case, so the tender-accept carries carrierId NFIL instead of reading CARR_CD off the load - the WMS load has no carrier to read. This is the owner's stated value for one family, not a default: SSM and WRS carry none here and keep reading the carrier from the load (the 'never default a carrier' rule stands for them). The accept is the only call whose template names a carrier; the tender goes out as it does for every family.",
+        "carrierCode": "NFIL"
+      },
+      "loadDatabase": { "_comment": "R14 = the BLDV brewery prefix as the WM TMS stores it: the owner's replacement WMS payload (sheet, 2026-10-08: 'wms payload was wrong i have added new') is a BLDV message with RMRKey 299417, stored as R14299417 (FRM BLDV, TO 23110; probed read-only 2026-10-08 22:28 UTC). Until then the sheet carried a GRAN message and the prefix was R90 (R90639829). Other breweries: GRAN R90, JKSV R7... - a WMS row from another brewery needs its own family entry with that prefix.", "shipmentKeyFormat": "R14{SHIPMENT_ID}", "legsKeyFormat": "R14{SHIPMENT_ID}%", "legsRowPattern": "^(_\\d+)?$", "_legsRowPatternNote": "A WMS shipment's SHPM_T row IS its key (R90639829, probed 2026-10-06 and 2026-10-08) - nothing after it; a second leg, if one ever appears, is allowed as _<n>. A longer RMR key (R906398291) is not a leg of 639829." }
+    }
+  },
+
+  "registries": {
+    "_comment": "The scenario registries the UI offers (2026-10-06): 'regression' is the SSM matrix (Full regression / Single test), 'modifyNonSsm' the non-SSM matrix behind the Modify Non-SSM button - ADD lands at OPEN, pushed from there to every applicable status (all four since 2026-10-08), gate, MODIFY. Paths relative to the harness folder. Headless: Generate-Payloads -ScenarioCsv <path>.",
+    "regression": "scenarios.csv",
+    "modifyNonSsm": "scenarios-nonssm.csv"
+  },
+
   "manualSteps": {
     "_comment": "Steps the OPERATOR does by hand at the gate - after the operational status pushes, before Send MODIFY (owner, 2026-09-30: 'if this test case is involved put a note to change the carrier to SCDS and service id to P-DRY after the operational status change phase where you usually stop - make it highlighted'). Each afterStatusPush entry names the scenarios by a wildcard over the scenario id / test name and gives the step. Send-Payloads prints the matched steps as a framed banner (yellow on red) at the end of the ADD phase with every matching case's ship id and load id; the UI shows the same lines, a red notice above the gate and a red gate checkbox. In a single test and in the regression matrix alike - whenever such a case is in the run. Only rows a case matches are shown; an empty list switches it off.",
     "afterStatusPush": [
@@ -335,6 +375,11 @@
     "afterLastModifySettleByQueue": {
       "_comment": "A queue's OWN wait after the last MODIFY round before the status read (owner, 2026-10-05: 'after modify i need to only wait 150 secs' - 'this is for pcs.wm.i2.payload queue only'): queue NAME -> seconds, REPLACING afterLastModifySettleSeconds (260) for a run whose closed cases went to that queue. ASB / LA are not listed and keep 260. The single-test rule (60) and the floors (regressionMinimumSeconds 150, modifySettleMinimumByQueue) still apply after it: a WM matrix waits 150, a WM single test 140.",
       "PCS.WM.I2.PAYLOAD": 150
+    },
+    "afterLastModifySettleByFamily": {
+      "_comment": "A message FAMILY's own wait after the last MODIFY round before the status read and the report (owner, 2026-10-08: 'after modify sent in non modify ssm wait for 250 secs then generate report'): family name (config.families) -> seconds, REPLACING the shipped value and the queue's own value for a run whose closed cases belong to that family - the family is the more specific rule, so it is applied after afterLastModifySettleByQueue. It STANDS in a single test too (applied after the single-test rule; the owner's instruction names no run shape), and the floors still only raise it. A run mixing families takes the largest listed value. SSM is not listed and keeps the queue / shipped waits.",
+      "WRS": 250,
+      "WMS": 250
     },
     "modifySettleMinimumByQueue": {
       "_comment": "(2026-10-05, owner: '140 secs after each after modify phases' - 240 -> 140; NOTE 140 is under the 150 s regression floor and the 260 s after-last settle, so in a MATRIX the WM MODIFY waits are 150 / 260 and the 140 shows in a SINGLE test, 60 -> 140.) The LEAST a MODIFY-stage wait may be, by queue NAME - the gap between MODIFY rounds and the settle after the last round before the status read - when a MODIFY of the run went to that queue (owner, 2026-09-30: 'after modify keep at least 240 secs only for this queue', the WM payload queue; the same message raised the after-ADD minimum above from 160 to 180). Applied last, single test and regression alike, only ever raising: on WM the single test's 60 becomes 240 for both waits, the matrix's round gap 150 becomes 240 and its after-last settle stays 260. Other queues keep the ordinary waits. Remove a queue to drop its minimum.",

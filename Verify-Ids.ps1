@@ -62,6 +62,7 @@ $addIds = @()          # sent as an ADD (with or without a later MODIFY)
 $modifyOnlyIds = @()   # only ever on a MODIFY - the never-added scenario
 $expStatusById = @{}   # id -> PRESENT/ABSENT where a scenario declared one
 $queueById = @{}       # id -> the queue its messages went to (config.*.byQueue, 2026-09-30)
+$familyById = @{}      # id -> its message family (manifest Family, 2026-10-06): the TMS key differs per family
 $dir = ''
 
 if ($Ids.Count -gt 0) {
@@ -81,6 +82,9 @@ if ($Ids.Count -gt 0) {
         if ([string]$row.MsgType -eq 'ADD') { $addSet[$id] = $true }
         $q = [string](Get-RowValue $row 'Queue')
         if ($q) { $queueById[$id] = $q }
+        $fam = Get-RowFamily $row
+        if ($familyById.ContainsKey($id) -and $familyById[$id] -ne $fam) { throw "manifest gives id $id two families ('$($familyById[$id])' and '$fam')" }
+        $familyById[$id] = $fam
         # Get-RowValue: manifests written before the ExpectedStatus column read as ''.
         $es = (Get-RowValue $row 'ExpectedStatus').Trim().ToUpper()
         if ($es) {
@@ -234,27 +238,38 @@ foreach ($id in $modifyOnlyIds) {
 # load id" because the Oracle instance was asked. Each id is checked in the
 # TMS of the queue its messages went to; ids given on the command line use
 # the shipped section.
+# BY FAMILY too (2026-10-06): the key the TMS stores differs per message
+# family (S<id>_1_1 for SSM, W<id>_1 for WRS, R14<id> for WMS -
+# config.families.<name>.loadDatabase.shipmentKeyFormat), so the ids are
+# grouped by queue AND family and each group is resolved for both.
 $tmsGroups = [ordered]@{}
 foreach ($id in $allIds) {
     $q = ''
     if ($queueById.ContainsKey($id)) { $q = [string]$queueById[$id] }
     if (-not (Test-QueueSectionOverride -Config $cfg -Queue $q -Section 'loadDatabase')) { $q = '' }
-    if (-not $tmsGroups.Contains($q)) { $tmsGroups[$q] = @() }
-    $tmsGroups[$q] += $id
+    $fam = 'SSM'
+    if ($familyById.ContainsKey($id)) { $fam = [string]$familyById[$id] }
+    $gk = $q + '|' + $fam
+    if (-not $tmsGroups.Contains($gk)) { $tmsGroups[$gk] = @() }
+    $tmsGroups[$gk] += $id
 }
-foreach ($tq in @($tmsGroups.Keys)) {
-$tIds = @($tmsGroups[$tq])
+foreach ($tg in @($tmsGroups.Keys)) {
+$tIds = @($tmsGroups[$tg])
+$tq = $tg.Split('|')[0]; $tfam = $tg.Split('|')[1]
 $tcfg = $cfg
 if ($tq) {
     $tcfg = Resolve-HarnessConfigForQueue -Config $cfg -Queue $tq
     Write-Host ''
     foreach ($n in @(Get-QueueDbNotes -Config $cfg -Queue $tq | Where-Object { $_ -like 'loadDatabase:*' })) { Write-Host "  $n" -ForegroundColor Cyan }
 }
+if ($tfam -and $tfam -ne 'SSM') { $tcfg = Resolve-HarnessConfigForFamily -Config $tcfg -Family $tfam }
 $ld = Get-LoadDbSettings -Config $tcfg
 if ($ld -and (Test-DbQueryAvailable -Config $tcfg -HarnessRoot $PSScriptRoot -Settings $ld)) {
     Write-Host ''
-    if ($Mode -eq 'PreFlight') { Write-Host "  TMS side ($($ld.User)@$($ld.JdbcUrl)): none of these may already be a shipment in SHPM_T" -ForegroundColor DarkGray }
-    else                       { Write-Host "  TMS side ($($ld.User)@$($ld.JdbcUrl)): every ADDed id must now be a shipment in SHPM_T" -ForegroundColor DarkGray }
+    $famNote = ''
+    if ($tfam -and $tfam -ne 'SSM') { $famNote = " [family $tfam, key $($ld.ShipmentKeyFormat)]" }
+    if ($Mode -eq 'PreFlight') { Write-Host "  TMS side ($($ld.User)@$($ld.JdbcUrl))${famNote}: none of these may already be a shipment in SHPM_T" -ForegroundColor DarkGray }
+    else                       { Write-Host "  TMS side ($($ld.User)@$($ld.JdbcUrl))${famNote}: every ADDed id must now be a shipment in SHPM_T" -ForegroundColor DarkGray }
     try {
         $present = Get-LoadDbShipmentPresence -Settings $ld -ShipmentNumbers $tIds -Config $tcfg -HarnessRoot $PSScriptRoot
         $tmsRan = $true

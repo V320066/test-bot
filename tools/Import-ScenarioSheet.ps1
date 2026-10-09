@@ -142,12 +142,30 @@ param(
     # that order and every name must exist.
     [string[]] $SheetName  = @(),
     # The group each sheet's rows belong to, prefixed to the description.
-    [hashtable] $SheetGroups = @{ 'FILL IN HERE' = 'same destination'; 'DESTINATIONS' = 'different destination'; 'Sheet1' = 'normal flow' },
+    [hashtable] $SheetGroups = @{ 'FILL IN HERE' = 'same destination'; 'DESTINATIONS' = 'different destination'; 'Sheet1' = 'normal flow'; 'Modify Nonssm' = 'modify non-SSM' },
     # Sheets whose rows are always the normal flow - ADD, push, then the
     # MODIFY(s) - untouched by -SetupWithAdd / -SetupAllOn / -StopAddAction
     # (owner, 2026-09-29: the Sheet1 'Load Sequence' pair). Read when the
     # workbook has them. @() = none.
     [string[]] $NormalFlowSheets = @('Sheet1'),
+    # MESSAGE FAMILIES (owner, 2026-10-06: "i wanna add another set of
+    # regression testing - modifynonssm, i have put payloads in
+    # scenario-template in modifynonssm sheet"). -SheetFamily names the
+    # family every row of a sheet belongs to (config.families; a sheet not
+    # listed is SSM); -FamilyByName overrides it by test_name wildcard - the
+    # 'Modify Nonssm' sheet is WRS except its '*WMS*' row. A non-SSM row is
+    # diffed against ITS family's baseline with ITS field map, keeps the
+    # sheet's day offsets from the ADD's earliest date (TODAY+n, in the
+    # field's own date pattern), runs the status matrix like an SSM row
+    # (pushed up from addLandsAt since 2026-10-08 - a statusPush=false
+    # family would run at that one status only), and none of the SSM-only rules (origin
+    # destinations, lane rules, stop-adds, setup, the pull / date policy)
+    # apply to it. A family whose baseline file is missing gets it from the
+    # sheet's FIRST ADD of that family (written with the registry, -OutPath).
+    # Such a sheet is never in the default sheet list: it is its own registry
+    # (-SheetName 'Modify Nonssm' -OutPath scenarios-nonssm.csv).
+    [hashtable] $SheetFamily = @{ 'Modify Nonssm' = 'WRS' },
+    [hashtable] $FamilyByName = @{ '*WMS*' = 'WMS' },
     [string] $OutPath    = '',
     [string] $Queue      = 'WM',
     [int]    $StartNumber = 1,
@@ -226,6 +244,14 @@ foreach ($k in @($OriginTestDestinations.Keys)) {
 $fieldMap = Import-HarnessFieldMap -Path $fieldMapPath
 $fieldRows = @(Import-Csv -Path $fieldMapPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_.field) })
 $baseline = [System.IO.File]::ReadAllText($baselinePath)
+$harnessConfig = Import-HarnessConfig -Path (Join-Path $root 'config.json')
+if ($null -eq $SheetFamily) { $SheetFamily = @{} }
+if ($null -eq $FamilyByName) { $FamilyByName = @{} }
+foreach ($k in @($SheetFamily.Keys) + @($FamilyByName.Values)) {
+    $fnm = ''
+    if ($SheetFamily.ContainsKey($k)) { $fnm = [string]$SheetFamily[$k] } else { $fnm = [string]$k }
+    [void](Get-HarnessFamily -Config $harnessConfig -Name $fnm -HarnessRoot $root)   # unknown family = refused here
+}
 
 # ---------------------------------------------------------------- xlsx reading
 # A .xlsx is a zip of XML parts. Cell text lives either in the shared-string
@@ -441,6 +467,9 @@ function Get-UnmappedOffsets {
     }
     return $out
 }
+# The SSM set, kept so Use-FamilyContext can put it back after a non-SSM row.
+$ssmFieldMap = $fieldMap; $ssmFieldRows = $fieldRows; $ssmBaseline = $baseline
+$ssmCompareFields = $compareFields; $ssmCovered = $covered
 
 function Get-ChangedFields {
     # FIELD=value pairs for every compare field where $To differs from $From,
@@ -463,14 +492,139 @@ function Test-SheetMovesDates {
 }
 
 function Get-MessageParts {
+    # The row's current family decides where the record is (<Data>, or the
+    # whole message), which field is the shipment id, and what the action is
+    # (the <Action>, or the family's action field - WMS SMTStatus NEW /
+    # MODIFIED, read back as ADD / MODIFY).
     param([string]$Text, [string]$What)
     if ([string]::IsNullOrWhiteSpace($Text) -or $Text.Trim().Length -le 1) { return $null }
-    $rec = Get-PayloadRecord -PayloadText $Text
+    $fam = $script:curFamily
+    $rec = Get-FamilyPayloadRecord -Family $fam -PayloadText $Text
     if ($null -eq $rec -or $rec -eq '') { throw "$What has no <Data>...</Data>" }
+    if ($script:curBaseline -eq '') {
+        # No baseline for this family yet: the sheet's first ADD becomes it
+        # (recorded for the write below, used for every row from here on).
+        if ($What -ne 'add_payload') { throw "family $($fam.Name) has no baseline yet and the first message seen is a $What, not an ADD" }
+        Set-FamilyBaseline -Name $fam.Name -Record $rec
+    }
     if ($rec.Length -ne $baseline.Length) { throw "$What record is $($rec.Length) chars, baseline is $($baseline.Length)" }
     $act = ''
-    try { $act = [string](Get-PayloadAction -PayloadText $Text) } catch { $act = '' }
-    return [pscustomobject]@{ Record = $rec; Action = $act.Trim().ToUpper(); ShipId = (Get-FieldValue $rec 'SHIP_NUM_A') }
+    if ($fam.ActionField) {
+        $v = (Get-FieldValue $rec $fam.ActionField.Field).Trim()
+        if ($v -ceq [string]$fam.ActionField.Add) { $act = 'ADD' } elseif ($v -ceq [string]$fam.ActionField.Modify) { $act = 'MODIFY' } else { $act = $v }
+    } else {
+        try { $act = [string](Get-PayloadAction -PayloadText $Text) } catch { $act = '' }
+    }
+    $idField = [string]@($fam.IdFields)[0]
+    return [pscustomobject]@{ Record = $rec; Action = $act.Trim().ToUpper(); ShipId = (Get-FieldValue $rec $idField).Trim() }
+}
+
+# ---------------------------------------------------------------- family contexts (2026-10-06)
+# The helpers above read $fieldMap / $baseline / $compareFields / $covered /
+# $fieldRows from the script scope; a row of another family swaps them for
+# that family's (Use-FamilyContext) before it is processed and the SSM set
+# comes back after it. Each family's context is built once.
+$ssmFamily = Get-HarnessFamily -Config $harnessConfig -Name 'SSM' -HarnessRoot $root
+$script:curFamily = $ssmFamily
+$script:curBaseline = $baseline
+$familyContexts = @{}
+$familyBaselinesToWrite = @{}      # family name -> @{ Path; Record } when the file was missing
+function New-CompareFields { param($Rows, $Family)
+    # Fields compared whole, minus the ones the harness stamps (ids, the
+    # action field) and the date fields (the relative-date policy owns them).
+    $skip = @($Family.IdFields)
+    if ($Family.ActionField) { $skip += [string]$Family.ActionField.Field }
+    $out = @()
+    foreach ($fr in $Rows) {
+        $n = $fr.field.Trim()
+        if ($skip -contains $n) { continue }
+        if ($fr.PSObject.Properties['kind'] -and ([string]$fr.kind).Trim() -match '^(?i)date:') { continue }
+        $out += $n
+    }
+    return $out
+}
+function New-CoveredOffsets { param($Rows, [int]$Length)
+    $cov = New-Object bool[] ($Length + 2)
+    foreach ($fr in $Rows) {
+        for ($k = [int]$fr.offset; $k -lt ([int]$fr.offset + [int]$fr.length); $k++) { if ($k -le $Length) { $cov[$k] = $true } }
+    }
+    return $cov
+}
+function Get-FamilyContext { param([string]$Name)
+    if ($familyContexts.ContainsKey($Name)) { return $familyContexts[$Name] }
+    $fam = Get-HarnessFamily -Config $harnessConfig -Name $Name -HarnessRoot $root
+    $rows = @(Import-Csv -Path $fam.FieldMapPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_.field) })
+    $map = Import-HarnessFieldMap -Path $fam.FieldMapPath
+    $rec = ''
+    if (Test-Path $fam.BaselinePath) {
+        $rec = [System.IO.File]::ReadAllText($fam.BaselinePath, (New-Object System.Text.UTF8Encoding($false, $true)))
+    }
+    $dates = @(); $dateFormats = @{}
+    foreach ($n in @($map.Keys | Sort-Object { $map[$_].Offset })) { if ($map[$n].DateFormat) { $dates += $n; $dateFormats[$n] = [string]$map[$n].DateFormat } }
+    $ctx = @{ Family = $fam; FieldMap = $map; FieldRows = $rows; Baseline = $rec; CompareFields = @(New-CompareFields $rows $fam)
+              Covered = $null; DateFields = $dates; DateFormats = $dateFormats }
+    if ($rec -ne '') { $ctx.Covered = New-CoveredOffsets $rows $rec.Length }
+    $familyContexts[$Name] = $ctx
+    return $ctx
+}
+function Set-FamilyBaseline { param([string]$Name, [string]$Record)
+    $ctx = Get-FamilyContext $Name
+    $ctx.Baseline = $Record
+    $ctx.Covered = New-CoveredOffsets $ctx.FieldRows $Record.Length
+    $familyBaselinesToWrite[$Name] = @{ Path = [string]$ctx.Family.BaselinePath; Record = $Record }
+    $script:baseline = $Record
+    $script:curBaseline = $Record
+    $script:covered = $ctx.Covered
+}
+function Use-FamilyContext { param([string]$Name)
+    if ($Name -eq 'SSM') {
+        $script:curFamily = $ssmFamily; $script:curBaseline = $ssmBaseline
+        $script:fieldMap = $ssmFieldMap; $script:fieldRows = $ssmFieldRows; $script:baseline = $ssmBaseline
+        $script:compareFields = $ssmCompareFields; $script:covered = $ssmCovered
+        return $ssmFamily
+    }
+    $ctx = Get-FamilyContext $Name
+    $script:curFamily = $ctx.Family; $script:curBaseline = $ctx.Baseline
+    $script:fieldMap = $ctx.FieldMap; $script:fieldRows = $ctx.FieldRows; $script:baseline = $ctx.Baseline
+    $script:compareFields = $ctx.CompareFields; $script:covered = $ctx.Covered
+    return $ctx.Family
+}
+function Get-RowFamilyName { param([string]$Sheet, [string]$TestName)
+    $n = 'SSM'
+    if ($SheetFamily.ContainsKey($Sheet)) { $n = [string]$SheetFamily[$Sheet] }
+    foreach ($pat in @($FamilyByName.Keys | Sort-Object)) {
+        if ("$pat" -and $TestName -like $pat) { $n = [string]$FamilyByName[$pat] }
+    }
+    return $n
+}
+function Get-RelativeDatePairs {
+    # FIELD={{TODAY+n|pattern}} for every date field of the family whose
+    # value in $To differs from $From (or every one, with no $From - the
+    # ADD), n being whole days from the ADD's EARLIEST date. The sheet's day
+    # structure survives (pickup-latest the day after pickup-earliest, the
+    # month-later pickup change ...) and the row never goes stale.
+    param([string]$To, [string]$From, [datetime]$Anchor, $Ctx)
+    $pairs = @(); $negative = @()
+    foreach ($n in @($Ctx.DateFields)) {
+        $fmt = [string]$Ctx.DateFormats[$n]
+        $v = Get-FieldValue $To $n
+        if ($From -ne '' -and (Get-FieldValue $From $n) -ceq $v) { continue }
+        $d = ConvertFrom-HarnessDate -Value $v -Label $n -Format $fmt
+        $days = [int][Math]::Round(($d - $Anchor).TotalDays)
+        if ($days -lt 0) { $negative += $n }
+        $tok = Get-DayToken $days
+        if ($fmt -ne (Get-HarnessDateFormat)) { $tok = $tok.Substring(0, $tok.Length - 2) + '|' + $fmt + '}}' }
+        $pairs += ($n + '=' + $tok)
+    }
+    return [pscustomobject]@{ Pairs = $pairs; Negative = $negative }
+}
+function Get-RecordAnchorDate { param([string]$Record, $Ctx)
+    $min = $null
+    foreach ($n in @($Ctx.DateFields)) {
+        $d = ConvertFrom-HarnessDate -Value (Get-FieldValue $Record $n) -Label $n -Format ([string]$Ctx.DateFormats[$n])
+        if ($null -eq $min -or $d -lt $min) { $min = $d }
+    }
+    return $min
 }
 
 # ---------------------------------------------------------------- read the sheets
@@ -502,7 +656,7 @@ foreach ($mt in @(Get-HarnessModifyMsgTypes)) {
 }
 
 $csvHeader = 'scenario_id,enabled,name,description,queue,applicable_statuses,action_sequence,setup_actions,stop_add_actions,fields,add_fields,' +
-             (@($modKinds | ForEach-Object { $_.CsvCol }) -join ',') + ',modify_ship_id,delay_seconds,allow_invalid_dates,expected_status'
+             (@($modKinds | ForEach-Object { $_.CsvCol }) -join ',') + ',modify_ship_id,delay_seconds,allow_invalid_dates,expected_status,family'
 $lines = @($csvHeader)
 $report = @()
 $errors = @()
@@ -532,8 +686,13 @@ $wanted = @{
     statuses = 'statuses'; notes = 'notes'
 }
 foreach ($mk in $modKinds) { $wanted[$mk.SheetCol] = $mk.SheetCol }
+# The owner's 'Modify Nonssm' sheet (2026-10-06) heads its columns Test
+# Case / ADD / Modify / Notes rather than test_name / add_payload /
+# modify_payload / notes: whole-header aliases, matched before the prefixes.
+$headerAliases = @{ 'test case' = 'test_name'; 'test name' = 'test_name'; 'add' = 'add_payload'; 'modify' = 'modify_payload'; 'notes' = 'notes'; 'note' = 'notes' }
 for ($i = 0; $i -lt $header.Count; $i++) {
     $h = ([string]$header[$i]).Trim().ToLower()
+    if ($headerAliases.ContainsKey($h) -and -not $col.ContainsKey($headerAliases[$h])) { $col[$headerAliases[$h]] = $i; continue }
     foreach ($k in $wanted.Keys) {
         if ($h.StartsWith($k) -and -not $col.ContainsKey($k)) { $col[$k] = $i }
     }
@@ -559,6 +718,12 @@ for ($r = 1; $r -lt $rows.Count; $r++) {
         if ($col.ContainsKey('single'))       { $single = ConvertTo-Ascii (Get-Cell $row $col['single']) }
         if ($col.ContainsKey('statuses'))     { $statusText = Get-Cell $row $col['statuses'] }
         if ($notes -eq '.') { $notes = '' }
+
+        # The row's message family (2026-10-06): the sheet's, or by name.
+        $rowFamily = Use-FamilyContext (Get-RowFamilyName -Sheet $curSheet -TestName $testName)
+        $isSsmRow = [bool]$rowFamily.IsDefault
+        $familyCtx = $null
+        if (-not $isSsmRow) { $familyCtx = Get-FamilyContext $rowFamily.Name }
 
         $add = Get-MessageParts (Get-Cell $row $col['add_payload']) 'add_payload'
         if ($null -eq $add) { throw 'add_payload is empty' }
@@ -593,7 +758,7 @@ for ($r = 1; $r -lt $rows.Count; $r++) {
         # message (2026-09-14). Done on the records themselves, before the
         # diffs, so the ADD's fields and every MODIFY's diff follow.
         $destSwaps = @()
-        if ($OriginTestDestinations.Count -gt 0 -and (Test-OriginChangeRow -TestName $testName -WhatChanges $whatChanges)) {
+        if ($isSsmRow -and $OriginTestDestinations.Count -gt 0 -and (Test-OriginChangeRow -TestName $testName -WhatChanges $whatChanges)) {
             $all = @($add) + @($mods)
             foreach ($part in $all) {
                 $d = (Get-FieldValue $part.Record 'DESTINATION')
@@ -613,6 +778,7 @@ for ($r = 1; $r -lt $rows.Count; $r++) {
         # diff undoes them. The PDRY rows: origin BLDV (code BV), destination
         # 21200 - "that particular combination only".
         foreach ($pat in @($LaneRules.Keys | Sort-Object)) {
+            if (-not $isSsmRow) { break }
             if (-not ("$pat" -and $testName -like $pat)) { continue }
             $rule = $LaneRules[$pat]
             $forced = @()
@@ -634,7 +800,7 @@ for ($r = 1; $r -lt $rows.Count; $r++) {
         # with the sheet's Action (owner, 2026-09-15).
         $stopAddKinds = @()
         $setupCount = 0
-        if ($mods.Count -gt 0) {
+        if ($isSsmRow -and $mods.Count -gt 0) {
             $seqSeen = @((Get-FieldValue $add.Record 'LOAD_SEQ_130'))
             $leading = $true
             for ($k = 0; $k -lt $mods.Count; $k++) {
@@ -644,7 +810,7 @@ for ($r = 1; $r -lt $rows.Count; $r++) {
                 if ($leading -and $isNew -and $k -lt ($mods.Count - 1)) { $setupCount++ } else { $leading = $false }
             }
         }
-        if (-not $SetupWithAdd) { $setupCount = 0 }
+        if (-not $SetupWithAdd -or -not $isSsmRow) { $setupCount = 0 }
         elseif ($mods.Count -gt 0) {
             # -SetupAllOn (2026-09-24): the load-sequence rows send every
             # MODIFY before the push - the whole chain is setup, the push is
@@ -693,6 +859,39 @@ for ($r = 1; $r -lt $rows.Count; $r++) {
         # TEST - the first non-setup one. A setup message keeps the ADD's dates.
         $policyAt = $setupCount
         $kind = Get-DateKind -TestName $testName -WhatChanges $whatChanges
+        $effDays = @()
+        $keepOffsets = $false
+        $shared = @(); $modSpecs = @()
+        $allowInvalid = ''
+        if (-not $isSsmRow) {
+          # A NON-SSM ROW (2026-10-06): the sheet's dates, relative to the
+          # ADD's earliest date (TODAY), kept per message; every other field
+          # as the diff has it. No origin / lane / stop / pull policy.
+          $kind = 'relative'
+          $anchor = Get-RecordAnchorDate -Record $add.Record -Ctx $familyCtx
+          $rd = Get-RelativeDatePairs -To $add.Record -From '' -Anchor $anchor -Ctx $familyCtx
+          $shared = @($rd.Pairs) + @(Get-ChangedFields $baseline $add.Record)
+          $negatives = @($rd.Negative)
+          foreach ($mk in $modKinds) { $modSpecs += , @() }
+          for ($k = 0; $k -lt $mods.Count; $k++) {
+              $prevRecK = $add.Record; $prevNameK = 'ADD'
+              if ($k -gt 0) { $prevRecK = $mods[$k - 1].Record; $prevNameK = $modKinds[$k - 1].MsgType }
+              $rdk = Get-RelativeDatePairs -To $mods[$k].Record -From $prevRecK -Anchor $anchor -Ctx $familyCtx
+              $negatives += @($rdk.Negative)
+              $modSpecs[$k] = @($rdk.Pairs) + @(Get-ChangedFields $prevRecK $mods[$k].Record)
+              if ($modSpecs[$k].Count -eq 0) { $warnings += "the $($modKinds[$k].MsgType) is byte-identical to the $prevNameK apart from ids - nothing changes" }
+              if ($rdk.Pairs.Count -gt 0) { $warnings += "$($modKinds[$k].MsgType): sheet dates kept relative to the ADD's earliest date ($(@($rdk.Pairs | ForEach-Object { $_.Split('=')[0] }) -join ', '))" }
+          }
+          if ($negatives.Count -gt 0) {
+              $allowInvalid = 'Y'
+              $warnings += "a sheet date lands BEFORE the ADD's earliest date ($(@($negatives | Sort-Object -Unique) -join ', ')) - row marked allow_invalid_dates=Y"
+          }
+          if ($rowFamily.StatusPush) { $warnings += "family $($rowFamily.Name): the ADD lands at $($rowFamily.AddLandsAt) and the case is pushed up from there - the status matrix, as for an SSM row" }
+          else { $warnings += "family $($rowFamily.Name): the ADD lands at $($rowFamily.AddLandsAt) and is never pushed - the case runs at that one status" }
+          if ($familyBaselinesToWrite.ContainsKey($rowFamily.Name) -and [object]::ReferenceEquals($familyBaselinesToWrite[$rowFamily.Name].Record, $add.Record)) {
+              $warnings += "family $($rowFamily.Name) had no baseline ($($rowFamily.BaselinePath)) - this row's ADD record becomes it (written with -OutPath)"
+          }
+        } else {
         $policyPairs = @()      # what the MODIFY gets from the policy
         $policyOwns  = @()      # fields the sheet diff must not also emit on the MODIFY
         switch ($kind) {
@@ -817,6 +1016,7 @@ for ($r = 1; $r -lt $rows.Count; $r++) {
                 $allowInvalid = 'Y'
             }
         }
+        }   # end of the SSM-only date policy
 
         # A normal-flow row named like an EARLIER row REPLACES it (owner,
         # 2026-09-29: "dont create a new load sequence, replace the 40 with
@@ -846,6 +1046,14 @@ for ($r = 1; $r -lt $rows.Count; $r++) {
         # four). Same for the description body when the sheet has no
         # what_changes column: the test is the same test with new payloads.
         $statuses = ConvertTo-StatusList $statusText
+        if (-not $isSsmRow -and -not $rowFamily.StatusPush) {
+            # A never-pushed family: one status - where its ADD lands. A
+            # statuses cell naming anything else would be refused by the
+            # loader; say so. A pushed family (WRS / WMS since 2026-10-08)
+            # keeps the sheet's cell like an SSM row: blank = all four.
+            if ($statuses -ne '' -and $statuses -ne [string]$rowFamily.AddLandsAt) { $warnings += "statuses cell '$statuses' ignored - a $($rowFamily.Name) case runs at $($rowFamily.AddLandsAt) only" }
+            $statuses = [string]$rowFamily.AddLandsAt
+        }
         $desc = $whatChanges
         if ($single -ne '') { $desc = $single + ' PDCN - ' + $desc }
         if ($notes -ne '') { if ($desc -ne '') { $desc = $desc + ' - ' + $notes } else { $desc = $notes } }
@@ -860,9 +1068,11 @@ for ($r = 1; $r -lt $rows.Count; $r++) {
         if ($group -ne '') { if ($desc -ne '') { $desc = $group + ' - ' + $desc } else { $desc = $group } }
         if ($null -ne $replaces) { $desc = $desc + " - replaces the '$($replaces.Sheet)' row" }
 
+        $familyCell = ''
+        if (-not $isSsmRow) { $familyCell = [string]$rowFamily.Name }
         $cells = @($sid, 'Y', $testName, $desc, $Queue, $statuses, $sequence, ($setupKinds -join ';'), ($stopAddKinds -join ';'), ($shared -join ';'), '')
         foreach ($spec in $modSpecs) { $cells += ($spec -join ';') }
-        $cells += @('', '', $allowInvalid, '')
+        $cells += @('', '', $allowInvalid, '', $familyCell)
         $line = (@($cells | ForEach-Object { ConvertTo-CsvCell $_ }) -join ',')
         if ($lineIndex -lt $lines.Count) { $lines[$lineIndex] = $line } else { $lines += $line }
 
@@ -871,7 +1081,9 @@ for ($r = 1; $r -lt $rows.Count; $r++) {
         $stLabel = $statuses
         if ($stLabel -eq '') { $stLabel = 'all four' }
         $modFieldNames = @($modSpecs[0] | ForEach-Object { $_.Split('=')[0] })
-        $report += ('{0,-42} {1,-32} {2,-26} dates: {3,-8} modify: {4}' -f $sid, $seqLabel, $stLabel, $kind, ($modFieldNames -join ','))
+        $famLabel = ''
+        if (-not $isSsmRow) { $famLabel = ' [' + $rowFamily.Name + ']' }
+        $report += ('{0,-42} {1,-32} {2,-26} dates: {3,-8} modify: {4}{5}' -f $sid, $seqLabel, $stLabel, $kind, ($modFieldNames -join ','), $famLabel)
         for ($k = 1; $k -lt $mods.Count; $k++) {
             $report += ('{0,-42} {1}: {2}' -f '', $modKinds[$k].MsgType.ToLower(), (@($modSpecs[$k] | ForEach-Object { $_.Split('=')[0] }) -join ','))
         }
@@ -884,6 +1096,8 @@ for ($r = 1; $r -lt $rows.Count; $r++) {
     } catch {
         $errors += "$at : $($_.Exception.Message)"
         $report += ('{0,-42} ERROR: {1}' -f $testName, $_.Exception.Message)
+    } finally {
+        [void](Use-FamilyContext 'SSM')
     }
 }
 }
@@ -914,13 +1128,31 @@ if ($seenIds.Count -eq 0) { throw 'no scenario rows found' }
 if ($OutPath -eq '') {
     Write-Host ''
     Write-Host 'No -OutPath given: nothing written. Re-run with -OutPath scenarios.csv [-Force] to write the registry.' -ForegroundColor Cyan
+    if ($familyBaselinesToWrite.Count -gt 0) {
+        Write-Host ("Family baseline(s) not written either ({0}) - they are written with the registry." -f (@($familyBaselinesToWrite.Keys | Sort-Object) -join ', ')) -ForegroundColor Cyan
+    }
     return
 }
 if ((Test-Path $OutPath) -and -not $Force) { throw "$OutPath exists - pass -Force to overwrite it" }
 $text = ($lines -join "`r`n") + "`r`n"
 [System.IO.File]::WriteAllText($OutPath, $text, (New-Object System.Text.UTF8Encoding($false)))
 
-# Prove the file loads exactly the way the generator will read it.
-$loaded = @(Import-HarnessScenarios -Path $OutPath -FieldMap $fieldMap -Config (Import-HarnessConfig -Path (Join-Path $root 'config.json')) -IncludeDisabled)
+# A family that had no baseline file gets the sheet's first ADD record of
+# that family - byte for byte, UTF-8 no BOM, no trailing newline, like every
+# baseline (data, gitignored). Never overwrites one that exists.
+foreach ($fn in @($familyBaselinesToWrite.Keys | Sort-Object)) {
+    $bw = $familyBaselinesToWrite[$fn]
+    if (Test-Path $bw.Path) { continue }
+    $bdir = Split-Path $bw.Path -Parent
+    if ($bdir -and -not (Test-Path $bdir)) { New-Item -ItemType Directory -Force -Path $bdir | Out-Null }
+    Write-PayloadFile -Path $bw.Path -Content ([string]$bw.Record)
+    Write-Host ("Wrote the {0} family baseline from the sheet's first {0} ADD: {1} ({2} chars)" -f $fn, $bw.Path, ([string]$bw.Record).Length) -ForegroundColor Green
+}
+
+# Prove the file loads exactly the way the generator will read it - each
+# family's rows against that family's field map.
+$mapsByFamily = @{ 'SSM' = $fieldMap }
+foreach ($fn in @($familyContexts.Keys)) { $mapsByFamily[$fn] = $familyContexts[$fn].FieldMap }
+$loaded = @(Import-HarnessScenarios -Path $OutPath -FieldMap $fieldMap -FieldMaps $mapsByFamily -Config $harnessConfig -IncludeDisabled)
 Write-Host ''
 Write-Host ("Wrote {0}: {1} row(s), all validated by the scenario loader." -f $OutPath, $loaded.Count) -ForegroundColor Green

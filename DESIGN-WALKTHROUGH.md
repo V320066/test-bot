@@ -1862,7 +1862,7 @@ Parameters: `-RepoRoot`, `-ConfigPath`, `-ScenarioCsv`.
 | `Stop-Work` | | Stops the timer, `EndInvoke`, disposes; re-enables Run; thaws the queue box only when not waiting at the gate. |
 | `Update-Progress` | | Pass/fail counts from `runlog.csv` each tick. |
 | `Show-ManualSteps` / `Hide-ManualSteps` | `$RunId` | The red notice and the red gate checkbox; never keeps the gate shut on a read failure. |
-| `Update-ModifyGate` | | `Send MODIFY` = `AddDone` and ticked and not running. |
+| `Update-ModifyGate` | | `Send MODIFY` = `AddDone` and ticked and not running
 | `$workScript` | `$Sync, $RepoRoot, $Opts` | The runspace body: the ADD phase (generate, prove, PreFlight, send ADDs) or the MODIFY phase (send MODIFYs, PostRun), then the report; output captured with `6>&1` onto the queue. |
 
 ### 21.I `Quick-Test.ps1` and the other scripts

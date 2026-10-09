@@ -26,7 +26,10 @@
 param(
     [string] $RepoRoot   = '',
     [string] $ConfigPath = '',
-    [string] $ScenarioCsv = ''
+    [string] $ScenarioCsv = '',
+    # The non-SSM registry behind the Modify Non-SSM button (2026-10-06):
+    # blank = config.registries.modifyNonSsm (scenarios-nonssm.csv).
+    [string] $NonSsmScenarioCsv = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -75,6 +78,8 @@ $script:ApiToken   = ''
 # ============================================================== config load
 $cfg = $null
 $scenarios = @()
+$scenariosNonSsm = @()
+$script:NonSsmNote = ''
 $envName = 'CONFIG NOT LOADED'
 $loadError = ''
 try {
@@ -83,6 +88,29 @@ try {
     # The same loader the generator uses - the UI does not parse scenarios.csv
     # itself, so a row that fails validation fails identically in both.
     $scenarios = @(Import-HarnessScenarios -Path $ScenarioCsv -FieldMap $fieldMap -Config $cfg)
+    # The NON-SSM registry (owner, 2026-10-06: "modify non ssm is different
+    # workflow so please add another button for that") - the same loader,
+    # each row checked against its own family's field map. A missing file
+    # or map leaves the Modify Non-SSM mode off, with the reason in the log;
+    # it never stops the SSM registry from loading.
+    if (-not $NonSsmScenarioCsv) {
+        $NonSsmScenarioCsv = 'scenarios-nonssm.csv'
+        if ($cfg.PSObject.Properties['registries'] -and $cfg.registries -and $cfg.registries.PSObject.Properties['modifyNonSsm'] -and $cfg.registries.modifyNonSsm) {
+            $NonSsmScenarioCsv = [string]$cfg.registries.modifyNonSsm
+        }
+        $NonSsmScenarioCsv = Resolve-HarnessPath -HarnessRoot $RepoRoot -Path $NonSsmScenarioCsv
+    }
+    try {
+        if (-not (Test-Path $NonSsmScenarioCsv)) { throw "registry not found: $NonSsmScenarioCsv (tools\Import-ScenarioSheet.ps1 -SheetName 'Modify Nonssm' -OutPath scenarios-nonssm.csv)" }
+        $familyMaps = @{ 'SSM' = $fieldMap }
+        foreach ($fn in @(Get-HarnessFamilyNames -Config $cfg | Where-Object { $_ -ne 'SSM' })) {
+            $familyMaps[$fn] = Import-HarnessFieldMap -Path (Get-HarnessFamily -Config $cfg -Name $fn -HarnessRoot $RepoRoot).FieldMapPath
+        }
+        $scenariosNonSsm = @(Import-HarnessScenarios -Path $NonSsmScenarioCsv -FieldMap $fieldMap -FieldMaps $familyMaps -Config $cfg)
+    } catch {
+        $scenariosNonSsm = @()
+        $script:NonSsmNote = "Modify Non-SSM mode is OFF: $($_.Exception.Message)"
+    }
     # The queue sides the operator can pick from (routing.queueLabels: LA, WM
     # and ASB), in config order. The run goes to the one selected in the window -
     # never to config's mq.queue default, which is only what a BLANK queue
@@ -156,6 +184,17 @@ $rbSingle.Text = 'Single test'
 $rbSingle.Location = New-Object System.Drawing.Point(150, 46)
 $rbSingle.Size = New-Object System.Drawing.Size(110, 22)
 $form.Controls.Add($rbSingle)
+
+# The third mode (owner, 2026-10-06): the MODIFY NON-SSM registry - the
+# WRS / WMS families, whose ADD lands at OPEN and is never pushed. Same
+# window, same gate, same scripts: the test cases list switches to
+# scenarios-nonssm.csv and Generate-Payloads is given that file.
+$rbNonSsm = New-Object System.Windows.Forms.RadioButton
+$rbNonSsm.Text = 'Modify Non-SSM'
+$rbNonSsm.Location = New-Object System.Drawing.Point(268, 46)
+$rbNonSsm.Size = New-Object System.Drawing.Size(140, 22)
+$rbNonSsm.Enabled = ($scenariosNonSsm.Count -gt 0)
+$form.Controls.Add($rbNonSsm)
 
 # ---- scenario filter -----------------------------------------------------
 $txtFilter = New-Object System.Windows.Forms.TextBox
@@ -505,16 +544,21 @@ $workScript = {
 }
 
 function Start-Work {
-    param([string]$Phase, [string]$RunId, [string[]]$Only, [string]$StatusOverride, [string]$Queue = '')
+    param([string]$Phase, [string]$RunId, [string[]]$Only, [string]$StatusOverride, [string]$Queue = '',
+          # The registry the run generates from (2026-10-06): the SSM one,
+          # or the non-SSM one behind the Modify Non-SSM mode.
+          [string]$RegistryCsv = '')
 
     $sync['Cancelled'] = $false
     $sync['Completed'] = $false
     $sync['Error'] = ''
     $sync['RunId'] = $RunId
+    $csv = $RegistryCsv
+    if (-not $csv) { $csv = $ScenarioCsv }
 
     $opts = @{
         Phase = $Phase; RunId = $RunId; Only = $Only; StatusOverride = $StatusOverride; Queue = $Queue
-        ConfigPath = $ConfigPath; ScenarioCsv = $ScenarioCsv
+        ConfigPath = $ConfigPath; ScenarioCsv = $csv
         OutRoot = (Join-Path $RepoRoot 'out'); StateDir = (Join-Path $RepoRoot 'state')
         # Every MODIFY kind the core knows (MODIFY, MODIFY2 .. MODIFY5) - read
         # here, where the libraries are loaded; the runspace only runs scripts.
@@ -704,7 +748,23 @@ $btnNone.Add_Click({
 
 $modeChanged = {
     $single = $rbSingle.Checked
+    $nonSsm = $rbNonSsm.Checked
     $cboStatus.Enabled = $single
+    # The test cases page follows the mode: the SSM registry for Full
+    # regression / Single test, the non-SSM registry for Modify Non-SSM.
+    $wantList = $scenarios
+    if ($nonSsm) { $wantList = $scenariosNonSsm }
+    if (-not [object]::ReferenceEquals($script:AllScenarios, $wantList)) {
+        $script:AllScenarios = $wantList
+        Update-ScenarioList
+    }
+    if ($nonSsm) {
+        # Since 2026-10-08 the non-SSM registry is a matrix too (owner: "i
+        # want all status"): the ADD lands at OPEN and the push climbs from
+        # there (setLoadToPlanned, tender, accept) to every applicable status.
+        $lblStatusHint.Text = 'modify non-SSM: ADD lands at OPEN, pushed from there to every applicable status, gate, then MODIFY'
+    }
+    $btnRun.Text = 'Run ADD + Push Status'
     if ($single) {
         $lblStatusHint.Text = 'single test mode: one scenario at this one status'
         # Single-select: keep only the first ticked row.
@@ -714,12 +774,13 @@ $modeChanged = {
                 if ($first -lt 0) { $first = $i } else { $clbScenarios.SetItemChecked($i, $false) }
             }
         }
-    } else {
+    } elseif (-not $nonSsm) {
         $lblStatusHint.Text = 'regression mode: every scenario x every applicable status'
     }
 }
 $rbFull.Add_CheckedChanged($modeChanged)
 $rbSingle.Add_CheckedChanged($modeChanged)
+$rbNonSsm.Add_CheckedChanged($modeChanged)
 
 $clbScenarios.Add_ItemCheck({
     param($sender, $e)
@@ -759,11 +820,14 @@ $btnRun.Add_Click({
     # Messages in the ADD phase = one per scenario-side.
     $script:PhaseTotal = 0
     $queue = Get-SelectedQueue
+    $registry = ''
+    if ($rbNonSsm.Checked) { $registry = $NonSsmScenarioCsv }
     Write-UiLog "Run $runId  -  $($ids.Count) scenario(s): $($ids -join ', ')"
     Write-UiLog "Queue: $queue"
     if ($override) { Write-UiLog "Target status override: $override" }
+    if ($registry) { Write-UiLog "Registry: $registry (modify non-SSM - the ADD lands at OPEN and is pushed from there to each case's status; then the gate, then the MODIFY)" }
     Write-UiLog ''
-    Start-Work -Phase 'ADD' -RunId $runId -Only $ids -StatusOverride $override -Queue $queue
+    Start-Work -Phase 'ADD' -RunId $runId -Only $ids -StatusOverride $override -Queue $queue -RegistryCsv $registry
 })
 
 $btnModify.Add_Click({
@@ -845,7 +909,13 @@ $form.Add_Shown({
     Write-UiLog "Environment : $($cfg.mq.queueManager)  $($cfg.mq.host):$($cfg.mq.port)  $($cfg.mq.channel)"
     Write-UiLog "Queues      : $(@($script:QueueChoices | ForEach-Object { '{0} = {1}' -f $_.Label, $_.Name }) -join ', ')  -  pick one in the Queue box; the run goes there"
     Write-UiLog "Database    : $($cfg.database.user)@$($cfg.database.host):$($cfg.database.port)/$($cfg.database.serviceName)"
-    Write-UiLog "Scenarios   : $($script:AllScenarios.Count) enabled in $ScenarioCsv"
+    Write-UiLog "Scenarios   : $($scenarios.Count) enabled in $ScenarioCsv"
+    if ($scenariosNonSsm.Count -gt 0) {
+        $fams = @($scenariosNonSsm | ForEach-Object { $_.Family } | Sort-Object -Unique) -join ', '
+        Write-UiLog "Non-SSM     : $($scenariosNonSsm.Count) enabled in $NonSsmScenarioCsv (families $fams) - the Modify Non-SSM mode: ADD lands at OPEN, pushed from there to every applicable status, gate, MODIFY"
+    } elseif ($script:NonSsmNote) {
+        Write-UiLog "Non-SSM     : $($script:NonSsmNote)"
+    }
     Write-UiLog ''
 
     # Credentials: prompt at startup only when they are not already

@@ -48,25 +48,51 @@
 # script that dot-sources this one.
 
 # ------------------------------------------------------------------ transitions
-# A shipment sits in PLANNED immediately after creation. TENDER_ACCEPTED is
-# NEVER reachable in one call - there is no direct PLANNED -> TENDER_ACCEPTED
-# path. PLANNED itself means "make no calls at all".
-$script:StatusTransitionMap = @{
-    'PLANNED'         = @()
-    'OPEN'            = @('ProcessLoadReturnToOpen')
-    'TENDERED'        = @('processTender')
-    'TENDER_ACCEPTED' = @('processTender', 'processTenderAccept')
+# An SSM shipment sits in PLANNED immediately after creation. TENDER_ACCEPTED
+# is NEVER reachable in one call - there is no direct PLANNED ->
+# TENDER_ACCEPTED path. PLANNED itself means "make no calls at all".
+#
+# A shipment of a family whose ADD lands at OPEN (WRS / WMS, probed
+# 2026-10-06) starts one rung lower (owner, 2026-10-08: "for modify non ssm
+# testing only open is getting tested for regression testing - i want all
+# status"): OPEN needs no call, PLANNED takes one setLoadToPlanned, and a
+# tender walk is setLoadToPlanned FIRST, then the same tender / accept as an
+# SSM load. The map is keyed by where the load STARTS (config.families.
+# <name>.addLandsAt), then by the target; the SSM map is the PLANNED entry,
+# unchanged.
+$script:StatusTransitionMapFrom = @{
+    'PLANNED' = @{
+        'PLANNED'         = @()
+        'OPEN'            = @('ProcessLoadReturnToOpen')
+        'TENDERED'        = @('processTender')
+        'TENDER_ACCEPTED' = @('processTender', 'processTenderAccept')
+    }
+    'OPEN' = @{
+        'OPEN'            = @()
+        'PLANNED'         = @('setLoadToPlanned')
+        'TENDERED'        = @('setLoadToPlanned', 'processTender')
+        'TENDER_ACCEPTED' = @('setLoadToPlanned', 'processTender', 'processTenderAccept')
+    }
 }
+# The SSM map, by its old name: nothing that reads it moved.
+$script:StatusTransitionMap = $script:StatusTransitionMapFrom['PLANNED']
 
 function Get-StatusTransitionPlan {
-    # The ordered operations that take a freshly-created (PLANNED) shipment to
+    # The ordered operations that take a freshly-created shipment - at
+    # $FromStatus, PLANNED unless the family's ADD lands elsewhere - to
     # $TargetStatus. An empty list is a legitimate answer, not a failure.
-    param([Parameter(Mandatory = $true)][string]$TargetStatus)
-    $t = ([string]$TargetStatus).Trim().ToUpper()
-    if (-not $script:StatusTransitionMap.ContainsKey($t)) {
-        throw "unknown target status '$TargetStatus' - expected one of $((@($script:StatusTransitionMap.Keys) | Sort-Object) -join ', ')"
+    param([Parameter(Mandatory = $true)][string]$TargetStatus, [string]$FromStatus = 'PLANNED')
+    $f = ([string]$FromStatus).Trim().ToUpper()
+    if ($f -eq '') { $f = 'PLANNED' }
+    if (-not $script:StatusTransitionMapFrom.ContainsKey($f)) {
+        throw "no transition map starts at '$FromStatus' - a family's ADD can land at $((@($script:StatusTransitionMapFrom.Keys) | Sort-Object) -join ' or ')"
     }
-    return @($script:StatusTransitionMap[$t])
+    $map = $script:StatusTransitionMapFrom[$f]
+    $t = ([string]$TargetStatus).Trim().ToUpper()
+    if (-not $map.ContainsKey($t)) {
+        throw "unknown target status '$TargetStatus' - expected one of $((@($map.Keys) | Sort-Object) -join ', ')"
+    }
+    return @($map[$t])
 }
 
 # ------------------------------------------------------------------ config
@@ -370,6 +396,11 @@ $script:StatusApiJsonTemplateByOperation = @{
     'processTender'           = 'tender'
     'processTenderAccept'     = 'tenderAccept'
     'ProcessLoadReturnToOpen' = 'returnToOpen'
+    # OPEN -> PLANNED, the first step of every push on a family whose ADD
+    # lands at OPEN (2026-10-08). JSON only: the SOAP service has no known
+    # operation for it, and Invoke-StatusApiOperation refuses it there by
+    # name rather than guessing one.
+    'setLoadToPlanned'        = 'setLoadToPlanned'
 }
 
 function Get-StatusApiJsonTemplateName {
@@ -743,6 +774,31 @@ function Invoke-StatusApiOperation {
             return $failed
         }
     } else {
+        # An operation the SOAP client has no envelope for (setLoadToPlanned:
+        # OPEN -> PLANNED exists only as an APIM JSON template) is a failed
+        # RESULT naming the gap, never a guessed operation name - TS1 answered
+        # "Operation name ... is not defined" to the last guess (2026-09-03).
+        $soapOps = @('processTender', 'processTenderAccept', 'ProcessLoadReturnToOpen')
+        if ($soapOps -notcontains $Operation) {
+            $failed = [pscustomobject]@{
+                Operation       = $Operation
+                ShipmentNumber  = $ShipmentNumber
+                SystemLoadId    = $SystemLoadId
+                Attempt         = 0
+                StatusCode      = 0
+                Ok              = $false
+                IsUserException = $false
+                ElapsedMs       = 0
+                Error           = ("operation $Operation has no SOAP envelope - only the JSON (APIM) status API " +
+                                   "(config.statusApi.byQueue.<queue>.protocol json, json.templates.$Operation) drives it. Nothing sent.")
+                Body            = ''
+            }
+            if ($Logger) { & $Logger $failed }
+            elseif ($Config) {
+                Write-HarnessLog -Config $Config -Message ("statusapi op=$Operation ship=$ShipmentNumber loadId=$SystemLoadId no-soap-envelope error=$($failed.Error)")
+            }
+            return $failed
+        }
         $body = New-StatusApiEnvelope -Operation $Operation -SystemLoadId $SystemLoadId `
                     -SystemPlanId $plan -CarrierCode $carrier -TenderAcceptedBy $by `
                     -ReturnToOpenElement $rtoEl -ReturnToOpenOperationName $rtoOp `
@@ -1380,7 +1436,7 @@ function Invoke-LoadDbReader {
             foreach ($row in $res.Rows) {
                 $v = (Get-FirstValue $row)
                 if ($v -eq '') { continue }
-                if ($v.StartsWith($prefix) -and $v.Substring($prefix.Length) -match '^\d+_\d+$') { $legs += $v }
+                if (Test-LoadDbLegRow -Settings $s -ShipmentNum $v -Prefix $prefix) { $legs += $v }
             }
             return @($legs | Sort-Object)
         }
@@ -1399,11 +1455,31 @@ function Invoke-LoadDbReader {
             foreach ($row in $res.Rows) {
                 $v = (Get-FirstValue $row)
                 if ($v -eq '') { continue }
-                if ($v.StartsWith($prefix) -and $v.Substring($prefix.Length) -match '^\d+_\d+$') { $rows += $row }
+                if (Test-LoadDbLegRow -Settings $s -ShipmentNum $v -Prefix $prefix) { $rows += $row }
             }
             return @($rows | Sort-Object { Get-FirstValue $_ })
         }
     }
+}
+
+function Test-LoadDbLegRow {
+    <#
+        Does a SHPM_NUM the legs LIKE brought back count as one of THIS
+        shipment's legs? It must start with the key's prefix (the part
+        before the %) and what follows must match the settings'
+        LegsRowPattern: ^\d+_\d+$ for the SSM shape S<id>_<n>_<m> (the
+        default, and all the readers ever accepted until 2026-10-08), ^\d+$
+        for WRS (W<id>_<n>), ^$ for a WMS row that IS the key (R14<id>) -
+        config.loadDatabase.legsRowPattern, per family under
+        config.families.<name>.loadDatabase. The guard exists so a LIKE
+        that also catches a longer number (S950025101_1_1 for 95002510)
+        cannot inflate the count.
+    #>
+    param([Parameter(Mandatory = $true)]$Settings, [Parameter(Mandatory = $true)][string]$ShipmentNum, [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Prefix)
+    if (-not $ShipmentNum.StartsWith($Prefix)) { return $false }
+    $pattern = '^\d+_\d+$'
+    if ($Settings.PSObject.Properties['LegsRowPattern'] -and "$($Settings.LegsRowPattern)" -ne '') { $pattern = [string]$Settings.LegsRowPattern }
+    return [bool]($ShipmentNum.Substring($Prefix.Length) -match $pattern)
 }
 
 # ------------------------------------------------------------------ verify
@@ -1675,9 +1751,22 @@ function Set-ShipmentStatus {
         [scriptblock] $HttpInvoker,
         [scriptblock] $Logger,
         [scriptblock] $Sleeper,
-        $Config
+        $Config,
+        # VERIFY ONLY (2026-10-06): no call at all, whatever the target - the
+        # load must ALREADY be at $TargetStatus after its ADD. The non-SSM
+        # families (WRS / WMS) land at OPEN by themselves and are never
+        # pushed; this walks the PLANNED path (resolve the load id, read the
+        # status, fail by name if it is anywhere else) for that status.
+        [switch] $VerifyOnly,
+        # Where the load STARTS - the family's addLandsAt (2026-10-08). SSM
+        # lands at PLANNED (the default, nothing moved); WRS / WMS land at
+        # OPEN and climb OPEN -> PLANNED (setLoadToPlanned) -> TENDERED ->
+        # TENDER_ACCEPTED. The target equal to the start needs no call.
+        [string] $FromStatus = 'PLANNED'
     )
     $target = $TargetStatus.Trim().ToUpper()
+    $from = ([string]$FromStatus).Trim().ToUpper()
+    if ($from -eq '') { $from = 'PLANNED' }
     $result = [pscustomobject]@{
         ShipmentNumber = $ShipmentNumber
         RequiredStatus = $target
@@ -1692,8 +1781,12 @@ function Set-ShipmentStatus {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
 
     $plan = $null
-    try { $plan = @(Get-StatusTransitionPlan -TargetStatus $target) }
+    try { $plan = @(Get-StatusTransitionPlan -TargetStatus $target -FromStatus $from) }
     catch { $sw.Stop(); $result.Error = "$($_.Exception.Message)"; $result.ElapsedMs = [int]$sw.ElapsedMilliseconds; return $result }
+    if ($VerifyOnly) {
+        $plan = @()
+        if ($StatusReader) { $result.Note = "verify only - the ADD lands this family at $target, nothing is called" }
+    }
 
     # PLANNED: no API call at all - a shipment lands there after its ADD. It
     # is still VERIFIED though: "no call needed" is not the same as "assume it
@@ -1750,14 +1843,10 @@ function Set-ShipmentStatus {
     # anything else that is not the target is a hard failure named on the
     # spot rather than a silent wait to timeout.
     $stepStatus = @{
+        'setLoadToPlanned'        = 'PLANNED'
         'processTender'           = 'TENDERED'
         'processTenderAccept'     = 'TENDER_ACCEPTED'
         'ProcessLoadReturnToOpen' = 'OPEN'
-    }
-    $stepFrom = @{
-        'processTender'           = 'PLANNED'
-        'processTenderAccept'     = 'TENDERED'
-        'ProcessLoadReturnToOpen' = 'PLANNED'
     }
 
     # Resolve the carrier UP FRONT, before the first call, whenever this walk
@@ -1769,36 +1858,63 @@ function Set-ShipmentStatus {
     # matters: if the load has no carrier we find out BEFORE tendering, rather
     # than tendering successfully and then failing the accept, which would
     # strand the load in TENDERED with no way back.
+    #
+    # A walk that STARTS at OPEN (a WRS / WMS load, 2026-10-08) has no
+    # carrier to read yet - the owner's own OPEN loads carry none - so there
+    # the read happens right after the setLoadToPlanned step has been
+    # verified and BEFORE the tender: the same rule (no carrier, no tender),
+    # one rung later. $resolveWalkCarrier is that read: a plain scriptblock
+    # run with & (a child scope that reads this one), answering Carrier or
+    # Error - no closure, no shared state.
     $resolvedCarrier = $CarrierCode
-    if ($plan -contains 'processTenderAccept') {
+    $carrierNeeded = [bool]($plan -contains 'processTenderAccept')
+    $carrierDone = -not $carrierNeeded
+    # A STATED carrier (-CarrierCode: the operator's, or a family's
+    # config.families.<name>.statusApi.carrierCode - WMS NFIL, owner
+    # 2026-10-08) is used as given and never read from the load; the
+    # result says so, so the report shows where the carrier came from.
+    if ($carrierNeeded -and "$CarrierCode".Trim() -ne '') {
+        $resolvedCarrier = "$CarrierCode".Trim()
+        $carrierDone = $true
+        $result.Note = "carrier $resolvedCarrier stated by the caller (not read from the load)"
+    }
+    $resolveWalkCarrier = {
         try {
-            $resolvedCarrier = Resolve-CarrierCode -SystemLoadId $result.SystemLoadId `
-                                    -ShipmentNumber $ShipmentNumber -CarrierCode $CarrierCode `
-                                    -CarrierReader $CarrierReader
-        } catch {
+            $c = Resolve-CarrierCode -SystemLoadId $result.SystemLoadId `
+                     -ShipmentNumber $ShipmentNumber -CarrierCode $CarrierCode `
+                     -CarrierReader $CarrierReader
+            return [pscustomobject]@{ Carrier = [string]$c; Error = '' }
+        } catch { return [pscustomobject]@{ Carrier = ''; Error = "$($_.Exception.Message)" } }
+    }
+    if ($carrierNeeded -and -not $carrierDone -and $plan[0] -ne 'setLoadToPlanned') {
+        $cr = & $resolveWalkCarrier
+        if ($cr.Error) {
             $sw.Stop()
-            $result.Error = ("$($_.Exception.Message)  Nothing was sent - the tender was held back rather than " +
+            $result.Error = ("$($cr.Error)  Nothing was sent - the tender was held back rather than " +
                              "leaving the load stranded in TENDERED with no carrier to accept with.")
             $result.ElapsedMs = [int]$sw.ElapsedMilliseconds
             return $result
         }
+        $resolvedCarrier = $cr.Carrier
+        $carrierDone = $true
     }
 
     # The ladder a load climbs: PLANNED -> TENDERED -> TENDER_ACCEPTED for a
-    # tender walk (PLANNED -> OPEN for return-to-open). It is the FULL chain,
-    # not just the steps this target needs, because a load can be further up
-    # it than a step expects. Live run 2026-09-07: on some lanes the carrier
-    # accepts the tender the moment it is offered, so processTender lands the
-    # load on TENDER_ACCEPTED, not TENDERED. That is the service doing the
-    # next step for us, not a failure - so: a step whose status has already
-    # been passed is skipped, a load already at the target is done, and a
-    # load carried PAST the target (TENDERED wanted, 320 found) is failed BY
-    # NAME, because that target is not attainable on that load. The same
-    # ladder makes a re-push after -Resume idempotent: a load already at its
-    # target gets no call at all.
-    $ladder = @($stepFrom[$plan[0]])
-    if ($plan -contains 'processTender') { $ladder = @('PLANNED', 'TENDERED', 'TENDER_ACCEPTED') }
-    else { foreach ($op in $plan) { $ladder += $stepStatus[$op] } }
+    # tender walk (PLANNED -> OPEN for return-to-open; OPEN -> PLANNED ->
+    # TENDERED -> TENDER_ACCEPTED for a load whose ADD landed at OPEN). It is
+    # the FULL chain, not just the steps this target needs, because a load
+    # can be further up it than a step expects. Live run 2026-09-07: on some
+    # lanes the carrier accepts the tender the moment it is offered, so
+    # processTender lands the load on TENDER_ACCEPTED, not TENDERED. That is
+    # the service doing the next step for us, not a failure - so: a step
+    # whose status has already been passed is skipped, a load already at the
+    # target is done, and a load carried PAST the target (TENDERED wanted,
+    # 320 found) is failed BY NAME, because that target is not attainable on
+    # that load. The same ladder makes a re-push after -Resume idempotent: a
+    # load already at its target gets no call at all.
+    $ladder = @($from)
+    foreach ($op in $plan) { $ladder += $stepStatus[$op] }
+    if (($plan -contains 'processTender') -and ($ladder -notcontains 'TENDER_ACCEPTED')) { $ladder += 'TENDER_ACCEPTED' }
     $targetIdx = [array]::IndexOf($ladder, $target)
 
     # Where is the load right now?
@@ -1848,7 +1964,28 @@ function Set-ShipmentStatus {
                 continue
             }
 
-            # $resolvedCarrier was read before the walk started, so the accept
+            # A walk from OPEN reads the carrier here - the load is PLANNED
+            # now (set by the step before, or found there) and the tender is
+            # next. No carrier: the tender is held back, exactly as the
+            # up-front read holds it back on an SSM load.
+            if ($carrierNeeded -and -not $carrierDone -and $op -ne 'setLoadToPlanned') {
+                $cr = & $resolveWalkCarrier
+                if ($cr.Error) {
+                    $sw.Stop()
+                    $result.Calls = $calls
+                    $sofar = 'Nothing was sent'
+                    if ($calls.Count -gt 0) { $sofar = "The load was set to $($ladder[$reachedIdx]) and nothing more was sent" }
+                    $result.StatusReached = $ladder[$reachedIdx]
+                    $result.Error = ("$($cr.Error)  $sofar - the tender was held back rather than " +
+                                     "leaving the load stranded in TENDERED with no carrier to accept with.")
+                    $result.ElapsedMs = [int]$sw.ElapsedMilliseconds
+                    return $result
+                }
+                $resolvedCarrier = $cr.Carrier
+                $carrierDone = $true
+            }
+
+            # $resolvedCarrier was read before the first tender, so the accept
             # reuses that value rather than hitting the database a second time.
             $call = Invoke-StatusApiOperation -Operation $op -SystemLoadId $result.SystemLoadId `
                         -Settings $Settings -ShipmentNumber $ShipmentNumber -SystemPlanId $SystemPlanId `

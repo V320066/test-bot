@@ -433,7 +433,8 @@ It 'Verify-Ids checks each id in its queue''s database and Send-Payloads resolve
     Assert-Match $t 'STATUS PUSHES WILL NOT WORK ON THIS QUEUE' 'said under the header, highlighted'
     Assert-Match $t 'pushed to a TMS that does not hold this load' 'and on every failed push'
     # ... and such a push is not attempted at all (runs 170417 / 171821: 3 x 120 s of polling for a 2xx into the void)
-    Assert-Match $t "if \(\`$script:statusApiMismatch -and \`$required\.ToUpper\(\) -ne 'PLANNED'\) \{" 'fail fast for every status that needs a call'
+    # (since 2026-10-06 only for a case of a PUSHED family; since 2026-10-08 "needs a call" = off the family's landing status - PLANNED for SSM, OPEN for WRS / WMS - Test-RowNeedsCall)
+    Assert-Match $t "if \(\`$script:statusApiMismatch -and \(Test-RowNeedsCall \`$row\)\) \{" 'fail fast for every status that needs a call'
     Assert-Match $t "StatusReached = 'NOT PUSHED'; Ok = \`$false" 'recorded as NOT PUSHED, failed, with the load id'
     Assert-True ($t.IndexOf("StatusReached = 'NOT PUSHED'") -lt $t.IndexOf('$sres = Set-ShipmentStatus -ShipmentNumber $ship -TargetStatus $required')) 'decided before the call'
     Assert-True ($t.IndexOf('$cfg = $resolved[$runQueues[0]]') -lt $t.IndexOf('Get-StatusApiSettings -Config $cfg')) 'and before the status settings'

@@ -627,3 +627,31 @@ It 'the PDRY rows are always origin BLDV (code BV) to destination 21200 - the sh
     Assert-Match $t "\[hashtable\] \`$LaneRules = @\{ '\*PDRY\*' = @\{ ORIGIN_1 = 'BLDV'; ORIGIN_2 = 'BLDV'; CODE_217 = 'BV'; DESTINATION = '21200' \} \}" 'the default rule is the PDRY lane'
     Assert-Match $t 'lane rule ''\$pat''' 'a NOTE in the report names the rule'
 }
+# ---------------------------------------------------------------- the non-SSM registry (owner, 2026-10-06)
+# The 'Modify Nonssm' sheet is its OWN registry (scenarios-nonssm.csv): four
+# WRS rows and one WMS row, each diffed against its family's baseline with
+# its family's field map, dates kept relative to the ADD's earliest date,
+# one status (OPEN, where the ADD lands). Self-skips on a clone without the
+# sheet, like the SSM check above.
+if (Test-Path (Join-Path $RepoRoot 'scenarios-template.xlsx')) {
+    It 'the shipped scenarios-nonssm.csv is byte-for-byte what the tool derives from the Modify Nonssm sheet' {
+        $sheetCopy = Join-Path $TestTmp 'scenarios-template-nonssm.xlsx'
+        Copy-Item -Path (Join-Path $RepoRoot 'scenarios-template.xlsx') -Destination $sheetCopy -Force
+        $out = Join-Path $TestTmp 'sheet-derived-nonssm.csv'
+        & $tool -SheetPath $sheetCopy -SheetName 'Modify Nonssm' -OutPath $out -Force 6>$null
+        $expected = [System.IO.File]::ReadAllText($out)
+        $shipped = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'scenarios-nonssm.csv'))
+        Assert-Equal $expected $shipped 'scenarios-nonssm.csv must be regenerated from the sheet, not hand-edited'
+        Assert-Match $expected ',family\r\n' 'the family column'
+        Assert-Equal 4 ([regex]::Matches($expected, ',WRS\r\n')).Count 'four WRS rows'
+        Assert-Equal 1 ([regex]::Matches($expected, ',WMS\r\n')).Count 'one WMS row'
+        Assert-True ($expected -notmatch '\r\n[^\r\n]*,WM,(PLANNED|TENDERED|TENDER_ACCEPTED)') 'every non-SSM row runs at OPEN alone'
+    }
+
+    It 'the SSM registry is untouched by the family work: the default sheets never include Modify Nonssm, and the SSM rows carry a blank family' {
+        $shipped = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'scenarios.csv'))
+        Assert-Match $shipped ',expected_status,family\r\n' 'the header gained the column'
+        Assert-True ($shipped -notmatch ',(WRS|WMS)\r\n') 'no non-SSM row in the SSM registry'
+        Assert-True ($shipped -notmatch 'modify non-SSM') 'the Modify Nonssm sheet is not read by the default sheet list'
+    }
+}

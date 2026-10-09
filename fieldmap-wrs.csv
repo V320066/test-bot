@@ -1,0 +1,27 @@
+field,offset,length,justify,pad,verified,kind,notes
+SHIP_NUM,1,8,R,0,YES,,"the 8-digit shipment number (starts with 2 in every export: 25575671..25575676) - the FIRST field of the record, no leading zero (owner, 2026-10-06: 'after data is the shipment number starting with 2 and a 8 digit number'). Stored in the WM TMS as SHPM_T.SHPM_NUM = W<8 digits>_1 (probed 2026-10-06)"
+FLAG_10,10,1,L,,UNVERIFIED,,"'1' in every export; meaning unknown. Mapped so a change would be reported by name"
+NUM_13,13,11,R,0,YES,,"11 digits (68293682939, 68588685886 ...) - varies per shipment, meaning unknown (the SSM record's SECOND_NUM twin). Copied from the sheet per row, never derived"
+DESTINATION_1,27,4,L,,YES,,"the brewery code space-padded (STL, GRAN, JKSV) - the DESTINATION of a trade return: the WM TMS stores it in SHPM_T.TO_SHPG_LOC_CD (W28000053_1: TO STL, FRM 71429 - probed 2026-10-08). Named ORIGIN_1 until 2026-10-08 after the SSM record's layout, where the same offset is the origin plant; the owner: 'the origin and destination interchanged accidentally when adding payloads'. STL -> JKSV on the row the sheet calls Origin Change (both occurrences move together)"
+ORIGIN,31,5,R,0,YES,,"5-digit customer location (71429, 40908, 01240) - the ORIGIN of a trade return: SHPM_T.FRM_SHPG_LOC_CD (probed 2026-10-08). Named DESTINATION until 2026-10-08. 71429 -> 01240 on the row the sheet calls Destination Change. Zero-padded (01240 is real)"
+DESTINATION_2,40,4,L,,YES,,the brewery code repeated - must always match DESTINATION_1
+PICKUP_DATE_1,49,8,L,,YES,date:yyyyMMdd,"pickup EARLIEST yyyyMMdd - first of four 14-char stamps at 49/63/77/91, the SAME offsets as the SSM record's. Day offsets from the ADD are kept by the import tool (TODAY+n)"
+PICKUP_TIME_1,57,6,L,,YES,,HHMMSS of the pickup-earliest stamp (000100 in every export)
+PICKUP_DATE_2,63,8,L,,YES,date:yyyyMMdd,pickup LATEST yyyyMMdd - second stamp (the day after PICKUP_DATE_1 in every export)
+PICKUP_TIME_2,71,6,L,,YES,,HHMMSS of the pickup-latest stamp (235901)
+DELIVERY_DATE_1,77,8,L,,YES,date:yyyyMMdd,delivery EARLIEST yyyyMMdd - third stamp (the pickup day in every export)
+DELIVERY_TIME_1,85,6,L,,YES,,HHMMSS of the delivery-earliest stamp (000200)
+DELIVERY_DATE_2,91,8,L,,YES,date:yyyyMMdd,delivery LATEST yyyyMMdd - fourth stamp (pickup + 5..7 days in the exports)
+DELIVERY_TIME_2,99,6,L,,YES,,HHMMSS of the delivery-latest stamp (235902)
+FLAG_105,105,1,L,,UNVERIFIED,,'1' in every export (offset 105-107 is '1  ')
+FLAG_108,108,1,L,,UNVERIFIED,,'1' in every export (108-112 is '1    ')
+WEIGHT,113,5,R,0,YES,,"5-digit weight - lands in SHPM_T.BS_WGT (21000 / 20526 / 19152 / 19780 on the four exports, read back 2026-10-06). 21000 -> 20526 on the Non Alc row"
+FLAG_122,122,1,L,,UNVERIFIED,,"T or D - first char of the TTNNYNNN block at 122-129. T on the ADDs, D on most MODIFYs (and on the Origin Change ADD); meaning unconfirmed, copied from the sheet"
+FLAGS_123,123,3,L,,UNVERIFIED,,"'TNN' in every export - chars 2-4 of the flag block"
+NON_ALC_FLAG,126,1,L,,YES,,"the Y in TTNNYNNN at 126 - the same offset as the SSM record's non-alc flag; Y -> N on the Non Alc row"
+FLAGS_127,127,3,L,,UNVERIFIED,,"'NNN' in every export - the last three chars of the flag block"
+SEQ_130,130,1,L,,UNVERIFIED,,'1' in every export (130); 131-132 are spaces
+STAMP_133,133,14,L,,UNVERIFIED,,"an optional 14-char yyyyMMddHHmmss stamp at 133-146 (blank on the Non Alc / Origin Change rows, 20260930120427 on Destination Change) - looks like a run timestamp; copied verbatim where the sheet has it"
+ZEROS_147,147,14,R,0,UNVERIFIED,,"fourteen zeros at 147-160 in every export"
+STAMP_161,161,14,L,,UNVERIFIED,,"a 14-char yyyyMMddHHmmss stamp at 161-174 (20260831085525 ...) - looks like the export's run timestamp; copied verbatim per row"
+TAIL_175,175,20,L,,UNVERIFIED,,"twenty spaces at 175-194 - the end of the 194-char record"

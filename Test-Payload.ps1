@@ -52,6 +52,27 @@ $fieldMap  = Import-HarnessFieldMap -Path $FieldMapPath
 $baselines = Read-BaselineRecords -TemplatesDir $TemplatesDir -Config $cfg
 $dir       = Resolve-RunDir -OutRoot $OutRoot -RunId $RunId -RunDir $RunDir
 
+# MESSAGE FAMILIES (2026-10-06): a manifest row's Family column names its
+# shape; the proof uses THAT family's envelope, field map, baseline and id
+# fields. SSM (blank) is the map / baseline loaded above, as always. The
+# WMS family has no PCSHeader: its record is the whole message and its
+# action is the SMTStatus attribute, checked against the message kind.
+$familyByName = @{}
+$assetsByFamily = @{}
+function Get-FamilyInfo { param([string]$Name)
+    $n = $Name; if (-not $n) { $n = 'SSM' }
+    if (-not $familyByName.ContainsKey($n)) { $familyByName[$n] = Get-HarnessFamily -Config $cfg -Name $n -HarnessRoot $PSScriptRoot }
+    return $familyByName[$n]
+}
+function Get-FamilyAssets { param([string]$Name)
+    $fam = Get-FamilyInfo $Name
+    if (-not $assetsByFamily.ContainsKey($fam.Name)) {
+        if ($fam.IsDefault) { $assetsByFamily[$fam.Name] = [pscustomobject]@{ Family = $fam; FieldMap = $fieldMap; Baselines = $baselines; Template = '' } }
+        else { $assetsByFamily[$fam.Name] = Get-HarnessFamilyAssets -Family $fam -Config $cfg }
+    }
+    return $assetsByFamily[$fam.Name]
+}
+
 $manifestPath = Join-Path $dir 'manifest.csv'
 if (-not (Test-Path $manifestPath)) { throw "no manifest.csv in $dir - run Generate-Payloads.ps1 first" }
 $manifest = @(Import-Csv -Path $manifestPath)
@@ -82,43 +103,68 @@ foreach ($row in $manifest) {
 
         $text = [System.IO.File]::ReadAllText($path)
 
+        $family = $null; $assets = $null
+        try { $family = Get-FamilyInfo (Get-RowFamily $row); $assets = Get-FamilyAssets $family.Name }
+        catch { $problems += "family: $($_.Exception.Message)" }
+
         # Envelope checks. The manifest's EnvelopeAction says which Action the
         # message must carry: ADD for an ADD, and ADD for a stop-add MODIFY
         # kind (stop_add_actions, 2026-09-14); MODIFY otherwise. A manifest
         # without the column (older runs) falls back to the message kind.
-        $expectedAction = [string]$cfg.envelope.actionModify
         $envAction = (Get-RowValue $row 'EnvelopeAction').Trim().ToUpper()
         if ($envAction -eq '') { if ($row.MsgType -eq 'ADD') { $envAction = 'ADD' } else { $envAction = 'MODIFY' } }
-        if ($envAction -eq 'ADD') { $expectedAction = [string]$cfg.envelope.actionAdd }
-        $action = ''
-        try { $action = Get-PayloadAction -PayloadText $text } catch { $problems += $_.Exception.Message }
-        if ($action -cne $expectedAction) {
-            $problems += "Action is [$action] but $($row.MsgType) requires [$expectedAction] (ADD must keep its three trailing spaces)"
+        if ($family -and $family.RecordIs -eq 'data') {
+            $expectedAction = [string]$family.ActionModify
+            if ($envAction -eq 'ADD') { $expectedAction = [string]$family.ActionAdd }
+            $action = ''
+            try { $action = Get-PayloadAction -PayloadText $text } catch { $problems += $_.Exception.Message }
+            if ($action -cne $expectedAction) {
+                $problems += "Action is [$action] but $($row.MsgType) requires [$expectedAction] (ADD must keep its three trailing spaces)"
+            }
+            if ($text.IndexOf("<SenderID>$($family.SenderId)</SenderID>") -lt 0) { $problems += 'SenderID missing or wrong' }
+            if ($text.IndexOf("<DestinationID>$($family.DestinationId)</DestinationID>") -lt 0) { $problems += 'DestinationID missing or wrong' }
+        } elseif ($family) {
+            # A 'payload' family (WMS) has no PCSHeader at all - a stray one
+            # would mean the wrong template was used.
+            if ($text.IndexOf('<PCSHeader>') -ge 0 -or $text.IndexOf('<Data>') -ge 0) { $problems += "family $($family.Name) is the whole message - a PCSHeader / <Data> envelope must not be around it" }
         }
-        if ($text.IndexOf("<SenderID>$($cfg.envelope.senderId)</SenderID>") -lt 0) { $problems += 'SenderID missing or wrong' }
-        if ($text.IndexOf("<DestinationID>$($cfg.envelope.destinationId)</DestinationID>") -lt 0) { $problems += 'DestinationID missing or wrong' }
 
         # The record itself.
         $record = $null
-        try { $record = Get-PayloadRecord -PayloadText $text } catch { $problems += $_.Exception.Message }
+        if ($assets) {
+            try { $record = Get-FamilyPayloadRecord -Family $family -PayloadText $text } catch { $problems += $_.Exception.Message }
+        }
         if ($null -ne $record) {
             $recLen = $record.Length
-            $baseline = $baselines.Modify
-            if ($row.MsgType -eq 'ADD') { $baseline = $baselines.Add }
+            $famMap = $assets.FieldMap
+            $baseline = $assets.Baselines.Modify
+            if ($row.MsgType -eq 'ADD') { $baseline = $assets.Baselines.Add }
 
             $allowed = @(([string]$row.AppliedFields).Split(';') | Where-Object { $_ })
-            $cmp = Compare-RecordToBaseline -Record $record -Baseline $baseline -FieldMap $fieldMap -AllowedFields $allowed
+            $cmp = Compare-RecordToBaseline -Record $record -Baseline $baseline -FieldMap $famMap -AllowedFields $allowed
             if (-not $cmp.LengthOk) { $problems += $cmp.Violations }
             else {
                 $diffCount = $cmp.DiffCount
                 $problems += @($cmp.Violations)
 
-                # The shipment number must be what the manifest says, in both slots.
-                foreach ($fn in @('SHIP_NUM_A', 'SHIP_NUM_B')) {
-                    $v = Get-RecordField -Record $record -FieldMap $fieldMap -Name $fn
-                    if ($v -cne [string]$row.LegacyShipNum) {
+                # The shipment number must be what the manifest says, in every
+                # slot the family keeps it in (SHIP_NUM_A / SHIP_NUM_B on the
+                # SSM record, SHIP_NUM on WRS, RMR_KEY on WMS - padded to the
+                # field, so the comparison is on the trimmed value).
+                foreach ($fn in @($family.IdFields)) {
+                    $v = Get-RecordField -Record $record -FieldMap $famMap -Name $fn
+                    if ($v.Trim() -cne ([string]$row.LegacyShipNum).Trim()) {
                         $problems += "$fn is [$v] but manifest says [$($row.LegacyShipNum)]"
                     }
+                }
+                # A family whose action is a FIELD (the WMS SMTStatus: NEW on
+                # the ADD, MODIFIED on a MODIFY) is checked here, the way the
+                # <Action> is checked above for the envelope families.
+                if ($family.ActionField) {
+                    $want = [string]$family.ActionField.Modify
+                    if ($envAction -eq 'ADD') { $want = [string]$family.ActionField.Add }
+                    $v = Get-RecordField -Record $record -FieldMap $famMap -Name $family.ActionField.Field
+                    if ($v.Trim() -cne $want) { $problems += "$($family.ActionField.Field) is [$v] but $($row.MsgType) requires [$want]" }
                 }
             }
         }

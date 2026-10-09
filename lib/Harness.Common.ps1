@@ -142,22 +142,46 @@ $script:HarnessDateFormat = 'yyyyMMdd'
 
 function Get-HarnessDateFormat { return $script:HarnessDateFormat }
 
+function Test-HarnessDatePattern {
+    # An 8-char date pattern made of yyyy, dd and MM (the record's yyyyMMdd,
+    # the WMS message's ddMMyyyy, 2026-10-06). Anything else is refused: a
+    # pattern typo would write wrong-year bytes into every payload.
+    param([AllowEmptyString()][string]$Pattern)
+    if ($null -eq $Pattern) { return $false }
+    if ($Pattern.Length -ne 8) { return $false }
+    if ($Pattern -notmatch 'yyyy' -or $Pattern -notmatch 'dd' -or $Pattern -notmatch 'MM') { return $false }
+    return $true
+}
+
 function ConvertTo-HarnessDate {
     # [datetime] -> the record's 8-char date. InvariantCulture so a non-
-    # Gregorian default calendar cannot write wrong-year bytes.
-    param([Parameter(Mandatory = $true)][datetime]$Date)
-    return $Date.ToString($script:HarnessDateFormat, [System.Globalization.CultureInfo]::InvariantCulture)
+    # Gregorian default calendar cannot write wrong-year bytes. -Format names
+    # another 8-char pattern (a field of a non-SSM family, 2026-10-06); blank
+    # = the record's (config.record.dateFormat).
+    param([Parameter(Mandatory = $true)][datetime]$Date, [string]$Format = '')
+    $f = $script:HarnessDateFormat
+    if ($Format) {
+        if (-not (Test-HarnessDatePattern $Format)) { throw "date pattern '$Format' must be an 8-character pattern made of yyyy, dd and MM" }
+        $f = $Format
+    }
+    return $Date.ToString($f, [System.Globalization.CultureInfo]::InvariantCulture)
 }
 
 function ConvertFrom-HarnessDate {
     # The record's 8-char date -> [datetime]. Throws on anything that is not
     # a real date in the record's ordering (so '20261225' - month 25 - throws).
-    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Value, [string]$Label = 'date')
-    if ($Value -notmatch '^\d{8}$') { throw "$Label must be $($script:HarnessDateFormat.ToUpper()) (year, day, month), got '$Value'." }
+    # -Format as for ConvertTo-HarnessDate.
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Value, [string]$Label = 'date', [string]$Format = '')
+    $f = $script:HarnessDateFormat
+    if ($Format) {
+        if (-not (Test-HarnessDatePattern $Format)) { throw "date pattern '$Format' must be an 8-character pattern made of yyyy, dd and MM" }
+        $f = $Format
+    }
+    if ($Value -notmatch '^\d{8}$') { throw "$Label must be $($f.ToUpper()) (year, day, month), got '$Value'." }
     try {
-        return [datetime]::ParseExact($Value, $script:HarnessDateFormat, [System.Globalization.CultureInfo]::InvariantCulture)
+        return [datetime]::ParseExact($Value, $f, [System.Globalization.CultureInfo]::InvariantCulture)
     } catch {
-        throw "$Label '$Value' is not a valid $($script:HarnessDateFormat.ToUpper()) date (year, day, month)."
+        throw "$Label '$Value' is not a valid $($f.ToUpper()) date (year, day, month)."
     }
 }
 
@@ -200,11 +224,27 @@ function Import-HarnessFieldMap {
         if ($padRaw.Length -ge 1) { $pad = $padRaw[0] }
         $name = $f.field.Trim()
         if ($map.ContainsKey($name)) { throw "duplicate field '$name' in $Path" }
+        # kind (optional, 2026-10-06): 'date:<8-char pattern>' marks a date
+        # field and names its pattern (yyyyMMdd on the SSM / WRS records,
+        # ddMMyyyy on the WMS message) - what the import tool turns into
+        # TODAY+n tokens on a non-SSM row. Blank = an ordinary field.
+        $kind = ''
+        if ($f.PSObject.Properties['kind'] -and $f.kind) { $kind = ([string]$f.kind).Trim() }
+        $dateFormat = ''
+        if ($kind -match '^(?i)date:(.+)$') {
+            $dateFormat = $Matches[1].Trim()
+            if (-not (Test-HarnessDatePattern $dateFormat)) { throw "field '$name' in ${Path}: kind '$kind' must be date:<8-char pattern of yyyy, dd and MM>" }
+            if ([int]$f.length -ne 8) { throw "field '$name' in ${Path}: a date field must be 8 wide, not $($f.length)" }
+        } elseif ($kind -ne '') {
+            throw "field '$name' in ${Path}: unknown kind '$kind' (blank or date:<pattern>)"
+        }
         $map[$name] = @{
-            Offset  = [int]$f.offset
-            Length  = [int]$f.length
-            Justify = $justify
-            Pad     = $pad
+            Offset     = [int]$f.offset
+            Length     = [int]$f.length
+            Justify    = $justify
+            Pad        = $pad
+            Kind       = $kind
+            DateFormat = $dateFormat
         }
     }
     if ($map.Count -eq 0) { throw "fieldmap $Path contains no fields" }
@@ -256,13 +296,18 @@ function Resolve-HarnessTokens {
             $result = $result.Replace('{{' + $k + '}}', [string]$TokenMap[$k])
         }
     }
-    $result = [regex]::Replace($result, '\{\{TODAY([+-]\d+)?\}\}', {
+    # {{TODAY+n|ddMMyyyy}} (2026-10-06): the same date in another 8-char
+    # pattern - the WMS message's fields are day-month-year. Without the
+    # suffix the record's pattern applies, exactly as before.
+    $result = [regex]::Replace($result, '\{\{TODAY([+-]\d+)?(?:\|([A-Za-z]{8}))?\}\}', {
         param($m)
         $days = 0
         if ($m.Groups[1].Success) { $days = [int]$m.Groups[1].Value }
+        $fmt = ''
+        if ($m.Groups[2].Success) { $fmt = $m.Groups[2].Value }
         # Real date arithmetic (month/year rollover), then the record's
         # configured ordering. Never string math on the digits.
-        ConvertTo-HarnessDate -Date ((Get-Date).Date.AddDays($days))
+        ConvertTo-HarnessDate -Date ((Get-Date).Date.AddDays($days)) -Format $fmt
     })
     $leftover = [regex]::Matches($result, '\{\{[^{}]*\}\}')
     if ($leftover.Count -gt 0) {
@@ -370,7 +415,12 @@ function Import-HarnessScenarios {
         [Parameter(Mandatory = $true)][string] $Path,
         [hashtable] $FieldMap,
         $Config,
-        [switch] $IncludeDisabled
+        [switch] $IncludeDisabled,
+        # Field maps BY FAMILY (family name -> map, 2026-10-06): a row of a
+        # non-SSM family (the `family` column) is validated against its own
+        # map. -FieldMap stays the SSM map; a family with no map here is not
+        # width-checked on load (the generator checks it when it builds).
+        [hashtable] $FieldMaps
     )
     if (-not (Test-Path $Path)) { throw "scenario file not found: $Path" }
 
@@ -381,6 +431,8 @@ function Import-HarnessScenarios {
     $out       = @()
     $seen      = @{}
     $rowNum    = 0
+    $familyNames = @(Get-HarnessFamilyNames -Config $Config)
+    $familyCache = @{}
 
     foreach ($r in @(Import-Csv -Path $Path)) {
         $rowNum++
@@ -392,6 +444,25 @@ function Import-HarnessScenarios {
         if ($seen.ContainsKey($sid)) { throw "$at : duplicate scenario_id '$sid' (first seen at row $($seen[$sid]))" }
         $seen[$sid] = $rowNum
         $at = "$at scenario '$sid'"
+
+        # family (2026-10-06): which message shape the row's payloads have.
+        # Blank = SSM, the shipped registry. Anything else must be a
+        # config.families entry (when a config is given to check against),
+        # and decides the statuses below: a family that is never pushed
+        # (statusPush false) runs at the one status its ADD lands on; a
+        # pushed one (SSM, and WRS / WMS since 2026-10-08) runs the matrix.
+        $familyCol = (Get-RowValue $r 'family').Trim()
+        $familyName = $script:HarnessDefaultFamily
+        $family = $null
+        if ($familyCol -ne '') {
+            $hit = @($familyNames | Where-Object { $_ -ieq $familyCol })
+            if ($hit.Count -eq 0 -and $Config) { throw "$at : family '$familyCol' is not SSM or a config.families entry ($($familyNames -join ', '))" }
+            if ($hit.Count -gt 0) { $familyName = [string]$hit[0] } else { $familyName = $familyCol }
+        }
+        if ($Config) {
+            if (-not $familyCache.ContainsKey($familyName)) { $familyCache[$familyName] = Get-HarnessFamily -Config $Config -Name $familyName }
+            $family = $familyCache[$familyName]
+        }
 
         try { $enabled = ConvertTo-HarnessBool -Text (Get-RowValue $r 'enabled') -Default $true }
         catch { throw "$at : enabled - $($_.Exception.Message)" }
@@ -419,14 +490,25 @@ function Import-HarnessScenarios {
         $appRaw = (Get-RowValue $r 'applicable_statuses').Trim()
         $legacyRaw = (Get-RowValue $r 'required_status').Trim()
         if ($appRaw -eq '' -and $legacyRaw -ne '') { $appRaw = $legacyRaw }
+        # A family that is never pushed (statusPush false: the ADD itself
+        # lands the load somewhere and nothing moves it) has exactly one
+        # status - where its ADD lands. Blank means that one; naming any
+        # other is a mistake, not a matrix. WRS / WMS were such families
+        # until 2026-10-08; now they are pushed from OPEN and blank means
+        # all four, as for SSM.
+        $noPush = ($family -and -not $family.StatusPush)
         if ($appRaw -eq '') {
-            $applicable = @($statuses)
+            if ($noPush) { $applicable = @([string]$family.AddLandsAt) }
+            else { $applicable = @($statuses) }
         } else {
             foreach ($tok in ($appRaw -split '[;,]')) {
                 $t = $tok.Trim().ToUpper()
                 if ($t -eq '') { continue }
                 if ($statuses -notcontains $t) {
                     throw "$at : applicable_statuses must be a ; list of $($statuses -join '/') - got '$tok'"
+                }
+                if ($noPush -and $t -ne [string]$family.AddLandsAt) {
+                    throw "$at : family $($family.Name) lands at $($family.AddLandsAt) after its ADD and is never pushed, so applicable_statuses must be $($family.AddLandsAt) or blank - got '$tok'"
                 }
                 if ($applicable -contains $t) { throw "$at : applicable_statuses repeats '$t'" }
                 $applicable += $t
@@ -439,9 +521,11 @@ function Import-HarnessScenarios {
             throw "$at : expected_status must be blank, PRESENT, or ABSENT - got '$expected'"
         }
 
+        $idWidth = 8
+        if ($family) { $idWidth = [int]$family.IdWidth }
         $modifyShipId = (Get-RowValue $r 'modify_ship_id').Trim()
-        if ($modifyShipId -ne '' -and $modifyShipId -cne 'NEW' -and $modifyShipId -notmatch '^\d{8}$') {
-            throw "$at : modify_ship_id must be blank, NEW, or 8 digits - got '$modifyShipId'"
+        if ($modifyShipId -ne '' -and $modifyShipId -cne 'NEW' -and $modifyShipId -notmatch "^\d{$idWidth}$") {
+            throw "$at : modify_ship_id must be blank, NEW, or $idWidth digits - got '$modifyShipId'"
         }
 
         $delayCol = (Get-RowValue $r 'delay_seconds').Trim()
@@ -547,8 +631,16 @@ function Import-HarnessScenarios {
         # Field names and value widths. Doing it here means an unknown field or
         # an over-long value fails on load, with the row, instead of part-way
         # through generation with ids already burned.
-        if ($FieldMap) {
-            $tokenMap = @{ SHIPMENT_ID = '00000000'; SCENARIO_ID = $sid }
+        # The row's own family's map: -FieldMaps[family] when given, else
+        # -FieldMap for the SSM family; a non-SSM row with no map of its own
+        # is not width-checked here (the generator will, when it builds).
+        $rowMap = $null
+        if ($FieldMaps -and $FieldMaps.ContainsKey($familyName)) { $rowMap = $FieldMaps[$familyName] }
+        elseif ($FieldMap -and $familyName -ieq $script:HarnessDefaultFamily) { $rowMap = $FieldMap }
+        $mapLabel = 'fieldmap.csv'
+        if ($family -and -not $family.IsDefault) { $mapLabel = "the $($family.Name) field map" }
+        if ($rowMap) {
+            $tokenMap = @{ SHIPMENT_ID = ('0' * $idWidth); SCENARIO_ID = $sid }
             foreach ($col in $specCols) {
                 $spec = Get-RowValue $r $col
                 if ([string]::IsNullOrWhiteSpace($spec)) { continue }
@@ -556,13 +648,13 @@ function Import-HarnessScenarios {
                 try { $pairs = @(ConvertFrom-FieldSpec -Text $spec) }
                 catch { throw "$at : $col - $($_.Exception.Message)" }
                 foreach ($pair in $pairs) {
-                    if (-not $FieldMap.ContainsKey($pair.Field)) {
-                        throw "$at : $col names field '$($pair.Field)', which is not in fieldmap.csv"
+                    if (-not $rowMap.ContainsKey($pair.Field)) {
+                        throw "$at : $col names field '$($pair.Field)', which is not in $mapLabel"
                     }
                     $resolved = ''
                     try { $resolved = Resolve-HarnessTokens -Text ([string]$pair.Value) -TokenMap $tokenMap }
                     catch { throw "$at : $col - $($_.Exception.Message)" }
-                    $width = $FieldMap[$pair.Field].Length
+                    $width = $rowMap[$pair.Field].Length
                     if ($resolved.Length -gt $width) {
                         throw "$at : $col sets $($pair.Field)='$resolved' ($($resolved.Length) chars) but the field is only $width wide"
                     }
@@ -578,6 +670,7 @@ function Import-HarnessScenarios {
             Enabled           = $enabled
             Name              = (Get-RowValue $r 'name').Trim()
             Description       = (Get-RowValue $r 'description')
+            Family            = $familyName
             Queue             = $queueCol
             ApplicableStatuses = $applicable
             ActionSequence    = $sequence
@@ -817,6 +910,288 @@ function Get-QueueLabel {
     $p = $Config.routing.queueLabels.PSObject.Properties[$QueueName]
     if ($p) { return [string]$p.Value }
     return $QueueName
+}
+
+# ---------------------------------------------------------------- message families (2026-10-06)
+# A FAMILY is one message shape: the envelope (or none), the field map, the
+# baseline record, where the shipment id sits and how wide it is, the id band
+# it is allocated from, how the TMS side keys the shipment, and where an ADD
+# lands. The shipped registry is the SSM family - everything the harness did
+# before today, read from the config keys it always had (envelope, fieldmap.csv,
+# templates/record-baseline.txt, idAllocation, loadDatabase.shipmentKeyFormat).
+# The owner's "Modify Nonssm" sheet (2026-10-06: "modify non ssm is different
+# workflow") brought two more, named in config.families:
+#   WRS  trade-return records - SenderID WRS, a 194-char <Data> record whose
+#        8-digit shipment number (starting with 2) is the FIRST field, stored
+#        in SHPM_T as W<8 digits>_1; the ADD lands at OPEN (300), no push.
+#   WMS  an RMRLoadDetails XML (no PCSHeader, no <Data>): the whole message
+#        is the record, its fixed-width attributes are the fields, the 6-digit
+#        RMRKey is the shipment number, stored as R14<6 digits> (BLDV's
+#        prefix); SMTStatus NEW / MODIFIED is the action; lands at OPEN.
+# A scenarios.csv row names its family in the `family` column (blank = SSM).
+$script:HarnessDefaultFamily = 'SSM'
+if (-not (Test-Path 'variable:script:HarnessFamilyAssets')) { $script:HarnessFamilyAssets = @{} }
+
+function Get-HarnessFamilyNames {
+    # SSM first, then every configured family in config order.
+    param($Config)
+    $names = @($script:HarnessDefaultFamily)
+    if ($Config -and $Config.PSObject.Properties['families'] -and $Config.families) {
+        foreach ($p in $Config.families.PSObject.Properties) {
+            if ($p.Name -like '_*') { continue }
+            if ($names -notcontains $p.Name) { $names += [string]$p.Name }
+        }
+    }
+    return $names
+}
+
+function Get-HarnessFamily {
+    <#
+        One family, resolved: every path absolute (against -HarnessRoot, blank
+        = relative paths as written), every default filled in. Throws on an
+        unknown name or a half-configured entry. The SSM family is built from
+        the shipped keys so nothing about the existing registry moves.
+
+        Fields: Name, IsDefault, Description, SenderId, DestinationId,
+        ActionAdd, ActionModify, RecordIs ('data' = inside <Data>, 'payload'
+        = the whole message), TemplatePath (the envelope; '' for payload),
+        FieldMapPath, BaselinePath, IdFields, IdWidth, IdStart, IdMax,
+        IdStateFile, UsesIdPool, ActionField ($null, or Field/Add/Modify -
+        the attribute that says NEW / MODIFIED when there is no <Action>),
+        AddLandsAt, StatusPush, ShipmentKeyFormat, LegsKeyFormat ('' =
+        the section's), DerivedFields.
+    #>
+    param($Config, [string]$Name = '', [string]$HarnessRoot = '')
+    $n = ([string]$Name).Trim()
+    if ($n -eq '') { $n = $script:HarnessDefaultFamily }
+    function Get-FamProp { param($Obj, [string]$Key, $Default)
+        if (-not $Obj) { return $Default }
+        $pp = $Obj.PSObject.Properties[$Key]
+        if ($pp -and $null -ne $pp.Value -and "$($pp.Value)" -ne '') { return $pp.Value }
+        return $Default
+    }
+    function Resolve-FamPath { param([string]$Path)
+        if (-not $Path) { return '' }
+        if (-not $HarnessRoot) { return $Path }
+        return (Resolve-HarnessPath -HarnessRoot $HarnessRoot -Path $Path)
+    }
+    $ld = $null
+    if ($Config -and $Config.PSObject.Properties['loadDatabase']) { $ld = $Config.loadDatabase }
+    if ($n -ieq $script:HarnessDefaultFamily) {
+        $env = $null
+        if ($Config -and $Config.PSObject.Properties['envelope']) { $env = $Config.envelope }
+        $ia = $null
+        if ($Config -and $Config.PSObject.Properties['idAllocation']) { $ia = $Config.idAllocation }
+        $derived = $null
+        if ($Config -and $Config.PSObject.Properties['record'] -and $Config.record -and $Config.record.PSObject.Properties['derivedFields']) { $derived = $Config.record.derivedFields }
+        return [pscustomobject]@{
+            Name = $script:HarnessDefaultFamily; IsDefault = $true
+            Description = 'SSM legacy records (the shipped registry)'
+            SenderId = [string](Get-FamProp $env 'senderId' 'SSM'); DestinationId = [string](Get-FamProp $env 'destinationId' 'ITM')
+            ActionAdd = [string](Get-FamProp $env 'actionAdd' 'ADD   '); ActionModify = [string](Get-FamProp $env 'actionModify' 'MODIFY')
+            RecordIs = 'data'
+            TemplatePath = (Resolve-FamPath 'templates/envelope.xml')
+            FieldMapPath = (Resolve-FamPath 'fieldmap.csv')
+            BaselinePath = (Resolve-FamPath 'templates/record-baseline.txt')
+            IdFields = @('SHIP_NUM_A', 'SHIP_NUM_B'); IdWidth = 8
+            IdStart = [int](Get-FamProp $ia 'start' 0); IdMax = [int](Get-FamProp $ia 'max' 99999999)
+            IdStateFile = 'next_id.txt'; UsesIdPool = $true
+            ActionField = $null
+            AddLandsAt = 'PLANNED'; StatusPush = $true
+            ShipmentKeyFormat = [string](Get-FamProp $ld 'shipmentKeyFormat' '{SHIPMENT_ID}')
+            LegsKeyFormat = [string](Get-FamProp $ld 'legsKeyFormat' '')
+            LegsRowPattern = [string](Get-FamProp $ld 'legsRowPattern' '')
+            CarrierCode = ''
+            DerivedFields = $derived
+        }
+    }
+    $entry = $null
+    if ($Config -and $Config.PSObject.Properties['families'] -and $Config.families) {
+        foreach ($p in $Config.families.PSObject.Properties) {
+            if ($p.Name -like '_*') { continue }
+            if ([string]$p.Name -ieq $n) { $entry = $p.Value; $n = [string]$p.Name }
+        }
+    }
+    if (-not $entry) { throw "unknown message family '$Name' - config.families names $(@(Get-HarnessFamilyNames -Config $Config) -join ', ')" }
+    $env = Get-FamProp $entry 'envelope' $null
+    $recordIs = ([string](Get-FamProp $entry 'recordIs' 'data')).Trim().ToLower()
+    if ($recordIs -notin @('data', 'payload')) { throw "config.families.${n}.recordIs must be data or payload - got '$recordIs'" }
+    $fieldMap = [string](Get-FamProp $entry 'fieldMap' '')
+    if (-not $fieldMap) { throw "config.families.${n}.fieldMap is required (the family's fieldmap CSV)" }
+    $baseline = [string](Get-FamProp $entry 'baseline' '')
+    if (-not $baseline) { throw "config.families.${n}.baseline is required (the family's baseline record file)" }
+    $template = ''
+    if ($recordIs -eq 'data') { $template = [string](Get-FamProp $env 'template' 'templates/envelope.xml') }
+    $idFields = @()
+    $ifp = $entry.PSObject.Properties['idFields']
+    if ($ifp -and $ifp.Value) { $idFields = @($ifp.Value | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ }) }
+    if ($idFields.Count -eq 0) { throw "config.families.${n}.idFields must name the field(s) that carry the shipment number" }
+    $ia = Get-FamProp $entry 'idAllocation' $null
+    if (-not $ia) { throw "config.families.${n}.idAllocation (start, max, width, stateFile) is required" }
+    $width = [int](Get-FamProp $ia 'width' 8)
+    if ($width -lt 1 -or $width -gt 12) { throw "config.families.${n}.idAllocation.width must be 1..12 - got $width" }
+    $start = [int](Get-FamProp $ia 'start' 0); $max = [int](Get-FamProp $ia 'max' 0)
+    if ($start -le 0 -or $max -lt $start) { throw "config.families.${n}.idAllocation needs start > 0 and max >= start - got start $start max $max" }
+    if (([string]$max).Length -gt $width) { throw "config.families.${n}.idAllocation.max ($max) does not fit the id width ($width)" }
+    $stateFile = [string](Get-FamProp $ia 'stateFile' ("next_id_{0}.txt" -f $n.ToLower()))
+    if ($stateFile -eq 'next_id.txt') { throw "config.families.${n}.idAllocation.stateFile must not be next_id.txt - that is the SSM watermark" }
+    $af = Get-FamProp $entry 'actionField' $null
+    $actionField = $null
+    if ($af) {
+        $actionField = [pscustomobject]@{ Field = [string](Get-FamProp $af 'field' ''); Add = [string](Get-FamProp $af 'add' ''); Modify = [string](Get-FamProp $af 'modify' '') }
+        if (-not $actionField.Field -or -not $actionField.Add -or -not $actionField.Modify) { throw "config.families.${n}.actionField needs field, add and modify" }
+    }
+    $lands = ([string](Get-FamProp $entry 'addLandsAt' 'PLANNED')).Trim().ToUpper()
+    if ((Get-HarnessOperationalStatuses) -notcontains $lands) { throw "config.families.${n}.addLandsAt must be one of $((Get-HarnessOperationalStatuses) -join '/') - got '$lands'" }
+    $push = $true
+    $pp = $entry.PSObject.Properties['statusPush']
+    if ($pp -and $null -ne $pp.Value) { $push = [bool]$pp.Value }
+    $fld = Get-FamProp $entry 'loadDatabase' $null
+    $keyFmt = [string](Get-FamProp $fld 'shipmentKeyFormat' (Get-FamProp $ld 'shipmentKeyFormat' '{SHIPMENT_ID}'))
+    if ($keyFmt -notmatch '\{SHIPMENT_ID\}') { throw "config.families.${n}.loadDatabase.shipmentKeyFormat must contain {SHIPMENT_ID} - got '$keyFmt'" }
+    $legsFmt = [string](Get-FamProp $fld 'legsKeyFormat' (Get-FamProp $ld 'legsKeyFormat' ''))
+    if ($legsFmt -and $legsFmt -notmatch '\{SHIPMENT_ID\}') { throw "config.families.${n}.loadDatabase.legsKeyFormat must contain {SHIPMENT_ID} - got '$legsFmt'" }
+    # legsRowPattern (2026-10-08): the regex a SHPM_NUM's suffix after the
+    # legs key's prefix must match to count as one of this shipment's legs.
+    # Blank = the section's (the SSM _<n>_<m> shape) - which is why WRS
+    # (W<id>_<n>) and WMS (R14<id>) need their own: without one every row
+    # of theirs was dropped, Legs read 0 and the Changes cells stayed blank.
+    $legsRowPattern = [string](Get-FamProp $fld 'legsRowPattern' (Get-FamProp $ld 'legsRowPattern' ''))
+    if ($legsRowPattern) {
+        try { [void](New-Object System.Text.RegularExpressions.Regex $legsRowPattern) }
+        catch { throw "config.families.${n}.loadDatabase.legsRowPattern is not a valid regex - got '$legsRowPattern': $($_.Exception.Message)" }
+    }
+    # statusApi.carrierCode (2026-10-08, owner: "when pushing status for
+    # wms you need to give carrier code for wms as NFIL"): a STATED carrier
+    # for this family's pushes - Set-ShipmentStatus -CarrierCode, so the
+    # accept carries it instead of reading the load's CARR_CD. Blank (the
+    # default, SSM and WRS) keeps the read-from-the-load rule.
+    $fsa = Get-FamProp $entry 'statusApi' $null
+    $carrier = ([string](Get-FamProp $fsa 'carrierCode' '')).Trim().ToUpper()
+    if ($carrier -and $carrier -notmatch '^[A-Z0-9]{2,10}$') { throw "config.families.${n}.statusApi.carrierCode must be a 2-10 character carrier code - got '$carrier'" }
+    return [pscustomobject]@{
+        Name = $n; IsDefault = $false
+        Description = [string](Get-FamProp $entry 'description' '')
+        SenderId = [string](Get-FamProp $env 'senderId' ''); DestinationId = [string](Get-FamProp $env 'destinationId' '')
+        ActionAdd = [string](Get-FamProp $env 'actionAdd' 'ADD   '); ActionModify = [string](Get-FamProp $env 'actionModify' 'MODIFY')
+        RecordIs = $recordIs
+        TemplatePath = (Resolve-FamPath $template)
+        FieldMapPath = (Resolve-FamPath $fieldMap)
+        BaselinePath = (Resolve-FamPath $baseline)
+        IdFields = $idFields; IdWidth = $width
+        IdStart = $start; IdMax = $max
+        IdStateFile = $stateFile; UsesIdPool = $false
+        ActionField = $actionField
+        AddLandsAt = $lands; StatusPush = $push
+        ShipmentKeyFormat = $keyFmt
+        LegsKeyFormat = $legsFmt
+        LegsRowPattern = $legsRowPattern
+        CarrierCode = $carrier
+        DerivedFields = (Get-FamProp $entry 'derivedFields' $null)
+    }
+}
+
+function Get-HarnessFamilyAssets {
+    <#
+        A family's field map, baseline record(s) and envelope template, read
+        once per path and cached for the process. -FieldMapPath / -BaselinePath
+        / -TemplatePath override the family's own (the generator's -FieldMapPath
+        and -TemplatesDir for the SSM family). Baselines: { Add; Modify } -
+        the SSM family keeps its optional separate ADD baseline
+        (Read-BaselineRecords); a configured family has one record for both.
+    #>
+    param([Parameter(Mandatory = $true)] $Family, [string]$FieldMapPath = '', [string]$BaselinePath = '', [string]$TemplatePath = '', $Config)
+    $fmPath = $FieldMapPath; if (-not $fmPath) { $fmPath = [string]$Family.FieldMapPath }
+    $blPath = $BaselinePath; if (-not $blPath) { $blPath = [string]$Family.BaselinePath }
+    $tpPath = $TemplatePath; if (-not $tpPath) { $tpPath = [string]$Family.TemplatePath }
+    $key = '{0}|{1}|{2}|{3}' -f $Family.Name, $fmPath, $blPath, $tpPath
+    if ($script:HarnessFamilyAssets.ContainsKey($key)) { return $script:HarnessFamilyAssets[$key] }
+    $fieldMap = Import-HarnessFieldMap -Path $fmPath
+    $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
+    $baselines = $null
+    if ($Family.IsDefault -and (Split-Path $blPath -Leaf) -eq 'record-baseline.txt') {
+        $baselines = Read-BaselineRecords -TemplatesDir (Split-Path $blPath -Parent) -Config $Config
+    } else {
+        if (-not (Test-Path $blPath)) { throw "baseline for family $($Family.Name) not found: $blPath (tools\Import-ScenarioSheet.ps1 writes it from the sheet's first ADD of that family)" }
+        $rec = [System.IO.File]::ReadAllText($blPath, $strictUtf8)
+        if ($rec -match "[`r`n]$") { throw "baseline for family $($Family.Name) ends with a newline: $blPath - the record's bytes are the baseline, nothing may follow them" }
+        $baselines = [pscustomobject]@{ Add = $rec; Modify = $rec }
+    }
+    $template = ''
+    if ($Family.RecordIs -eq 'data') {
+        if (-not (Test-Path $tpPath)) { throw "envelope template for family $($Family.Name) not found: $tpPath" }
+        $template = [System.IO.File]::ReadAllText($tpPath)
+    }
+    foreach ($idf in @($Family.IdFields)) {
+        if (-not $fieldMap.ContainsKey($idf)) { throw "family $($Family.Name): idFields names '$idf', which is not in $fmPath" }
+        if ($fieldMap[$idf].Length -lt $Family.IdWidth) { throw "family $($Family.Name): id field '$idf' is $($fieldMap[$idf].Length) wide but the family's ids are $($Family.IdWidth) digits" }
+    }
+    if ($Family.ActionField -and -not $fieldMap.ContainsKey($Family.ActionField.Field)) { throw "family $($Family.Name): actionField names '$($Family.ActionField.Field)', which is not in $fmPath" }
+    $assets = [pscustomobject]@{ Family = $Family; FieldMap = $fieldMap; Baselines = $baselines; Template = $template
+                                 FieldMapPath = $fmPath; BaselinePath = $blPath; TemplatePath = $tpPath }
+    $script:HarnessFamilyAssets[$key] = $assets
+    return $assets
+}
+
+function Get-RowFamily {
+    # The family a manifest / scenario row belongs to - its Family column,
+    # SSM when there is none (every manifest written before 2026-10-06).
+    param($Row)
+    $f = ''
+    if ($null -ne $Row) { $f = ([string](Get-RowValue $Row 'Family')).Trim() }
+    if ($f -eq '') { return $script:HarnessDefaultFamily }
+    return $f
+}
+
+function Resolve-HarnessConfigForFamily {
+    # The config as it applies to ONE family: config.loadDatabase with the
+    # family's shipmentKeyFormat / legsKeyFormat merged over the section
+    # (how a WRS shipment is found: W<id>_1, not S<id>_1_1). Run it AFTER
+    # Resolve-HarnessConfigForQueue - the queue picks the database, the
+    # family picks the key. Returns the ORIGINAL object for the SSM family.
+    param([Parameter(Mandatory = $true)]$Config, [string]$Family = '')
+    $fam = Get-HarnessFamily -Config $Config -Name $Family
+    if ($fam.IsDefault) { return $Config }
+    $sp = $Config.PSObject.Properties['loadDatabase']
+    if (-not $sp -or -not $sp.Value) { return $Config }
+    $clone = $Config.PSObject.Copy()
+    $sec = $sp.Value.PSObject.Copy()
+    foreach ($pair in @(@('shipmentKeyFormat', $fam.ShipmentKeyFormat), @('legsKeyFormat', $fam.LegsKeyFormat), @('legsRowPattern', $fam.LegsRowPattern))) {
+        $k = $pair[0]; $v = [string]$pair[1]
+        if ($v -eq '') { continue }
+        if ($sec.PSObject.Properties[$k]) { $sec.PSObject.Properties[$k].Value = $v }
+        else { $sec | Add-Member -NotePropertyName $k -NotePropertyValue $v }
+    }
+    $clone.PSObject.Properties['loadDatabase'].Value = $sec
+    $clone | Add-Member -NotePropertyName '_resolvedForFamily' -NotePropertyValue $fam.Name -Force
+    return $clone
+}
+
+function Get-FamilyPayloadRecord {
+    # The record of a payload of this family: inside <Data> for a 'data'
+    # family, the whole message for a 'payload' one (the WMS XML).
+    param([Parameter(Mandatory = $true)] $Family, [string]$PayloadText)
+    if ($Family.RecordIs -eq 'payload') { return $PayloadText }
+    return (Get-PayloadRecord -PayloadText $PayloadText)
+}
+
+function New-FamilyPayload {
+    # A payload of this family around a record: the envelope with the
+    # family's SenderID / DestinationID and the Action for a 'data' family;
+    # the record itself, untouched, for a 'payload' one.
+    param([Parameter(Mandatory = $true)] $Family, [string]$Template, [string]$Action, [string]$Record)
+    if ($Family.RecordIs -eq 'payload') { return $Record }
+    return (New-EnvelopeXml -Template $Template -SenderId $Family.SenderId -DestinationId $Family.DestinationId -Action $Action -Record $Record)
+}
+
+function Get-FamilyIdFieldDefaults {
+    # FIELD={{SHIPMENT_ID}} for every id field of the family - what stamps
+    # the shipment number on every message (the SSM family's fieldDefaults
+    # SHIP_NUM_A / SHIP_NUM_B, generalised).
+    param([Parameter(Mandatory = $true)] $Family)
+    $pairs = @()
+    foreach ($f in @($Family.IdFields)) { $pairs += [pscustomobject]@{ Field = $f; Value = '{{SHIPMENT_ID}}' } }
+    return $pairs
 }
 
 function Assert-NotProdQueueManager {
@@ -1232,9 +1607,32 @@ function Reserve-ShipmentIds {
     # the persisted watermark (state/next_id.txt) covers the rest. Both files
     # are updated BEFORE the ids are used - ids are burned at allocation time
     # and never recycled, even if the run then fails.
-    param($Config, [string]$StateDir, [int]$Count)
+    param($Config, [string]$StateDir, [int]$Count,
+          # A non-SSM family (2026-10-06) draws from ITS OWN band and
+          # watermark file (config.families.<name>.idAllocation: start, max,
+          # width, stateFile - WRS 8 digits starting with 2, WMS 6 digits),
+          # never from the pool. Absent / SSM = the shipped behaviour.
+          $Family)
     if ($Count -le 0) { return @() }
     if (-not (Test-Path $StateDir)) { New-Item -ItemType Directory -Force -Path $StateDir | Out-Null }
+
+    if ($Family -and -not $Family.IsDefault) {
+        $wmPath = Join-Path $StateDir ([string]$Family.IdStateFile)
+        $n = [int]$Family.IdStart
+        if (Test-Path $wmPath) {
+            $raw = "$(Get-Content -Path $wmPath -Raw)".Trim()
+            if ($raw -match '^\d+$') { $n = [int]$raw }
+            else { throw "watermark file $wmPath is corrupt or empty ('$raw') - fix or delete it" }
+        }
+        if (($n + $Count - 1) -gt [int]$Family.IdMax) {
+            throw "id watermark for family $($Family.Name) would exceed its idAllocation.max ($($Family.IdMax))"
+        }
+        Set-Content -Path $wmPath -Value ($n + $Count) -Encoding ASCII   # burn first
+        $fmt = '0' * [int]$Family.IdWidth
+        $out = @()
+        for ($i = 0; $i -lt $Count; $i++) { $out += ($n + $i).ToString($fmt) }
+        return $out
+    }
 
     $ids = @()
     $poolPath = Join-Path $StateDir 'id-pool.txt'
@@ -1786,6 +2184,10 @@ function Get-LoadDbSettings {
     if ($legsSql -and -not $legsFmt) { throw "config.$Section.legsKeyFormat is needed with queries.legsSql (e.g. S{SHIPMENT_ID}_%)" }
     if ($legDetailsSql -and -not $legsFmt) { throw "config.$Section.legsKeyFormat is needed with queries.legDetailsSql (e.g. S{SHIPMENT_ID}_%)" }
     if ($legsFmt -and $legsFmt -notmatch '\{SHIPMENT_ID\}') { throw "config.$Section.legsKeyFormat must contain {SHIPMENT_ID} - got '$legsFmt'" }
+    # legsRowPattern: the regex a row's suffix (after the key's prefix) must
+    # match to count as a leg. Default = the SSM shape _<n>_<m>.
+    $legsRowPattern = [string](Get-LdProp $s 'legsRowPattern' '^\d+_\d+$')
+    try { [void](New-Object System.Text.RegularExpressions.Regex $legsRowPattern) } catch { throw "config.$Section.legsRowPattern is not a valid regex - got '$legsRowPattern': $($_.Exception.Message)" }
     foreach ($pair in @(@('loadIdSql', $loadIdSql), @('statusSql', $statusSql), @('carrierSql', $carrierSql),
                         @('loadFactsSql', $factsSql), @('legsSql', $legsSql), @('legDetailsSql', $legDetailsSql))) {
         if ($pair[1] -and (([regex]::Matches($pair[1], '\?')).Count -ne 1)) {
@@ -1838,6 +2240,15 @@ function Get-LoadDbSettings {
         LoadFactsSql      = $factsSql
         LegsSql           = $legsSql
         LegsKeyFormat     = $legsFmt
+        # Which rows the legs LIKE brings back COUNT as this shipment's legs
+        # (2026-10-08): a regex on what follows the key's prefix (the part
+        # before the %). The SSM shape is S<digits>_<n>_<m>, so the default
+        # is ^\d+_\d+$ - what the readers always required. A family whose
+        # legs are keyed differently (WRS W<id>_<n>, WMS R14<id>) sets its
+        # own in config.families.<name>.loadDatabase.legsRowPattern; until
+        # it did, every WRS / WMS row was dropped and Legs read 0 with the
+        # Changes cells blank (run-20261008-212802).
+        LegsRowPattern    = $legsRowPattern
         LegDetailsSql     = $legDetailsSql
         ChangeFacts       = $changeFacts
         # Enough is known to build the two queries every status push needs.

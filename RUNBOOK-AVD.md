@@ -194,6 +194,46 @@ follows it; headless equivalent `Generate-Payloads -Queue WM`), Send ADD, read
 the CSV, tick, Send MODIFY. The `PassFail` column in the CSV is yours; the
 harness never writes it and keeps whatever you type when it updates the file.
 
+### Modify Non-SSM (the WRS / WMS families, 2026-10-06)
+
+The second registry, `scenarios-nonssm.csv`, generated from the workbook's
+`Modify Nonssm` sheet. Its ADDs land at OPEN by themselves; since
+2026-10-08 every row runs at all four statuses (owner: "i want all
+status"), pushed UP from OPEN - PLANNED is one `setLoadToPlanned` call on
+the WM queue's APIM endpoint, TENDERED that plus the tender,
+TENDER_ACCEPTED plus the accept, OPEN no call at all - each verified in
+the WM load database, then the gate, the MODIFYs, the status after them.
+The carrier is read from the load once it is PLANNED; a load that
+`setLoadToPlanned` leaves without one fails its TENDER_ACCEPTED case by
+name at PLANNED (nothing tendered). After the last MODIFY a non-SSM run
+waits 250 s (`timing.afterLastModifySettleByFamily`, owner 2026-10-08)
+before the status read, then PostRun and the report follow; the WM
+queue's 150 s is for SSM runs.
+
+```powershell
+# regenerate the registry from a COPY of the workbook (the owner keeps it open);
+# a missing family baseline (templates/record-baseline-wrs.txt / -wms.xml) is
+# written from the sheet's first ADD of that family
+Copy-Item .\scenarios-template.xlsx $env:TEMP\sheet.xlsx
+.\tools\Import-ScenarioSheet.ps1 -SheetPath $env:TEMP\sheet.xlsx -SheetName 'Modify Nonssm' -OutPath scenarios-nonssm.csv -Force
+
+.\Generate-Payloads.ps1 -ScenarioCsv scenarios-nonssm.csv -Queue WM   # row x status (20 cases); ids from state\next_id_wrs.txt / next_id_wms.txt
+.\Test-Payload.ps1  -RunId <RunId>
+.\Verify-Ids.ps1    -Mode PreFlight -RunId <RunId>   # each id checked with its family's TMS key (W<id>_1, R14<id>)
+.\Send-Payloads.ps1 -RunId <RunId> -MsgTypes ADD     # ADDs, the WM settle, then each case pushed up from OPEN and verified (OPEN: no call)
+.\Send-Payloads.ps1 -RunId <RunId> -MsgTypes MODIFY -Resume
+.\Verify-Ids.ps1    -Mode PostRun  -RunId <RunId>
+.\Publish-RunReport.ps1 -RunId <RunId>
+```
+
+In the window: the **Modify Non-SSM** button switches the test cases page
+to that registry; **Run ADD + Push Status** (every ticked row at all four
+statuses, as in Full regression), read the CSV, tick, **Send MODIFY**.
+The mode is off (with the reason in the startup log) when the registry
+file is missing. A single non-SSM case at one status is headless only:
+`Generate-Payloads -ScenarioCsv scenarios-nonssm.csv -Only <id> -Statuses
+<status>`.
+
 ### Never reusing a shipment id
 
 Three independent nets, in the order they fire:

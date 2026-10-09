@@ -1144,6 +1144,70 @@ in the wrong state - a MODIFY against the wrong state is worse than no MODIFY,
 because it looks like a real test result. The other queue side of the same
 scenario is unaffected.
 
+## Message families - SSM, WRS, WMS (2026-10-06)
+
+Everything above describes the SSM record. The owner's `Modify Nonssm`
+sheet brought two other message shapes, and the harness now models a
+shape as a FAMILY (`config.families`; SSM is the default, built from the
+keys that always existed - nothing about the SSM path moved):
+
+| | SSM | WRS | WMS |
+|---|---|---|---|
+| envelope | PCSHeader SSM/ITM + `<Data>` | PCSHeader **WRS**/ITM + `<Data>` | none - the whole `MessageData` XML is the record (`recordIs: payload`) |
+| record | 3341 chars, `fieldmap.csv` | 194 chars, `fieldmap-wrs.csv` | 860 chars, `fieldmap-wms.csv` (offsets into the message; the attributes are fixed-width) |
+| shipment id | `SHIP_NUM_A` / `SHIP_NUM_B`, 8 digits at 2 / 18 | `SHIP_NUM`, 8 digits at 1, starts with 2 | `RMR_KEY`, 6 digits + a space (`RMRKey="639829 "`) |
+| action | `<Action>` ADD / MODIFY | `<Action>` | `SMTStatus` NEW / MODIFIED (`actionField`) |
+| dates | yyyyMMdd | yyyyMMdd (the stamps at the SSM offsets) | **ddMMyyyy** (`kind: date:ddMMyyyy` in the map; `{{TODAY+n\|ddMMyyyy}}`) |
+| ids | 10450001.. (+ pool), `next_id.txt` | 28000001.., `next_id_wrs.txt` | 800001.., `next_id_wms.txt` |
+| TMS key | `S<id>_1_1` | `W<id>_1` | `R14<id>` (BLDV's prefix - the sheet's payload since 2026-10-08; GRAN R90, JKSV R7) |
+| after ADD | PLANNED, then pushed | **OPEN**, then pushed UP (since 2026-10-08) | **OPEN**, then pushed UP (since 2026-10-08) |
+| registry | `scenarios.csv` | `scenarios-nonssm.csv` | `scenarios-nonssm.csv` |
+
+The "after ADD" facts were PROBED, not assumed (2026-10-06): the owner's
+own sends of the sheet's payloads sit in the WM TMS as `W25575671_1`..
+`W25575676_1` and `R90639829`, every one at `CUR_OPTLSTAT_ID` 300 with no
+carrier. Until 2026-10-08 that was the whole story (`statusPush false`:
+verified at OPEN with `Set-ShipmentStatus -VerifyOnly`, one case per row,
+"verified at OPEN" in `status-results.csv`). Then the owner: "for modify
+non ssm testing only open is getting tested for regression testing - i
+want all status" - so both families are now PUSHED, and the push starts
+where the ADD left the load. The transition map is keyed by the start
+(`Get-StatusTransitionPlan -FromStatus`; `Set-ShipmentStatus -FromStatus`
+gets the family's `addLandsAt` from Send-Payloads, both paths): from OPEN
+the ladder is OPEN -> PLANNED -> TENDERED -> TENDER_ACCEPTED, with OPEN
+needing no call, PLANNED one `setLoadToPlanned` (the APIM JSON template
+the 2026-10-05 brief carried "for completeness"), TENDERED that then the
+tender, TENDER_ACCEPTED then the accept - each step verified by the
+CUR_OPTLSTAT_ID poll as ever, a load found further up met where it is, a
+load off the ladder (TENDERED when PLANNED is wanted) refused by name. The
+carrier is read AFTER the planning step and before the tender, because an
+OPEN load has none; no carrier at PLANNED = the tender held back, the case
+failed at PLANNED by name, as the up-front read does on an SSM load.
+`setLoadToPlanned` has no SOAP envelope - on a SOAP queue it fails by name
+with nothing sent, never a guessed operation name (TS1, 2026-09-03). The
+SSM map is the PLANNED entry, byte for byte what it was. `statusPush
+false` keeps its meaning for a family that must never be pushed; no
+shipped family uses it. A non-SSM case is therefore ADD, the settle wait,
+the push from OPEN, the gate, the MODIFY round, the status after MODIFY -
+exactly an SSM case one rung lower. Send-Payloads builds one reader set per family
+(`Resolve-HarnessConfigForFamily` merges the family's key formats over
+`loadDatabase`, AFTER the queue resolution picked the database), and the
+parallel worker does the same per item. Verify-Ids groups ids by queue
+and family and checks each with its key.
+
+A row names its family in the `family` column (blank = SSM; the loader
+validates against config and width-checks against the family's map via
+`-FieldMaps`); the manifest carries `Family`; `Get-RowFamily` reads it
+back (old manifests = SSM). The import tool reads the `Modify Nonssm`
+sheet as WRS (`-SheetFamily`) with its `*WMS*` row as WMS
+(`-FamilyByName`), diffs each row against its family's baseline, keeps the
+sheet's dates RELATIVE to the ADD's earliest date (TODAY+n per message,
+in the field's own pattern) and applies none of the SSM rules; a missing
+family baseline is written from the sheet's first ADD of that family with
+`-OutPath`. Baselines are data (gitignored); the tests run on the
+SYNTHETIC fixtures `tests/fixtures/family-*`. A new shape is a
+`config.families` entry + a field map + a baseline - no code.
+
 ## The UI - `ui\Start-Harness.ps1`
 
 A single ~650x550 form, launched through `ui\Start-Harness.cmd` (WinForms

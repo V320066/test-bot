@@ -49,6 +49,14 @@ It 'the transition map is exactly the documented one' {
     Assert-Equal 'processTender;processTenderAccept' ((Get-StatusTransitionPlan -TargetStatus 'TENDER_ACCEPTED') -join ';')
     Assert-Equal 'processTender' ((Get-StatusTransitionPlan -TargetStatus 'tendered') -join ';') 'case-insensitive'
     Assert-Throws { Get-StatusTransitionPlan -TargetStatus 'SHIPPED' } 'unknown target status'
+    # From OPEN (a WRS / WMS load, 2026-10-08: "i want all status"): one rung lower, setLoadToPlanned first.
+    Assert-Equal 0 (@(Get-StatusTransitionPlan -TargetStatus 'OPEN' -FromStatus 'OPEN')).Count 'OPEN from OPEN makes no calls'
+    Assert-Equal 'setLoadToPlanned' ((Get-StatusTransitionPlan -TargetStatus 'PLANNED' -FromStatus 'OPEN') -join ';')
+    Assert-Equal 'setLoadToPlanned;processTender' ((Get-StatusTransitionPlan -TargetStatus 'TENDERED' -FromStatus 'open') -join ';')
+    Assert-Equal 'setLoadToPlanned;processTender;processTenderAccept' ((Get-StatusTransitionPlan -TargetStatus 'TENDER_ACCEPTED' -FromStatus 'OPEN') -join ';')
+    Assert-Equal 'processTender' ((Get-StatusTransitionPlan -TargetStatus 'TENDERED' -FromStatus '') -join ';') 'blank from = PLANNED, the SSM map'
+    Assert-Equal 'processTender' ((Get-StatusTransitionPlan -TargetStatus 'TENDERED' -FromStatus 'PLANNED') -join ';')
+    Assert-Throws { Get-StatusTransitionPlan -TargetStatus 'TENDERED' -FromStatus 'TENDERED' } 'no transition map starts at'
 }
 
 # ---------------------------------------------------------------- envelopes
@@ -834,7 +842,8 @@ It 'a regression run keeps every stage wait at 150 s or more; a single test keep
     Assert-Match $t '\$setupGap = Get-SetupGapSeconds\s+\$setupGapKey = ''timing\.setupGapSeconds''\s+#[^\n]*\n\s+\$floorR = Get-RegressionFloorSeconds\s+if \(\$floorR -gt \$setupGap\) \{ \$setupGap = \$floorR' 'the setup gap (60 -> 150 in a regression run)'
     Assert-Match $t 'if \(\$floorR -gt \$settle\) \{ \$settle = \$floorR; \$settleKey = "timing\.regressionMinimumSeconds[^"]*" \}\s+\$floor = Get-AddSettleFloor' 'the ADD settle, before the per-queue minimum (WM 160 still wins)'
     Assert-Match $t 'if \(\$oneCase -ge 0\) \{ \$roundGap = \$oneCase \}\s+#[^\n]*\n\s+\$floorR = Get-RegressionFloorSeconds\s+if \(\$floorR -gt \$roundGap\) \{ \$roundGap = \$floorR \}' 'the MODIFY round gap'
-    Assert-Match $t 'this run is a single test case'' \}\s+#[^\n]*\n\s+\$floorR = Get-RegressionFloorSeconds\s+if \(\$floorR -gt \$settle\) \{ \$settle = \$floorR;[^\n]*\n[\s\S]{0,700}if \(\$closedInModifyPhase -eq 0\)' 'the after-last-MODIFY settle'
+    # (since 2026-10-08 the family's own wait sits between the single-test rule and the floor - see the afterLastModifySettleByFamily test)
+    Assert-Match $t 'this run is a single test case'' \}\s+(?:#[^\n]*\n\s*)+\$byF = Get-FamilySettleSeconds[^\n]*\n\s+if \(\$byF\.Seconds -gt 0\)[^\n]*\n\s+#[^\n]*\n\s+\$floorR = Get-RegressionFloorSeconds\s+if \(\$floorR -gt \$settle\) \{ \$settle = \$floorR;[^\n]*\n[\s\S]{0,700}if \(\$closedInModifyPhase -eq 0\)' 'the after-last-MODIFY settle'
     Assert-True ($t -notmatch 'pushedSoFar[\s\S]{0,300}Get-RegressionFloorSeconds') 'never the push gap'
     $r = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'tests/Run-Tests.ps1'))
     Assert-Match $r 'regressionMinimumSeconds = 0' 'Run-Tests zeroes it'
@@ -1069,7 +1078,8 @@ It 'a missing status API secret stops a run BEFORE its first ADD, and the token 
     }
     # Send-Payloads: the secret is resolved before the first message, like the database password.
     $sp = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
-    Assert-Match $sp "\`$statusSettings = Get-StatusApiSettings -Config \`$cfg\s+Write-Host[^\n]*\n(?:\s*#[^\n]*\n)*\s*\`$needsCall = @\(\`$manifest \| Where-Object \{[^\n]*-notin @\('', 'PLANNED'\) \}\)\.Count\s+if \(\`$needsCall -gt 0 -and -not \`$StatusToken -and -not \(Test-StatusApiTokenAvailable -Settings \`$statusSettings\)\) \{" 'checked right after the settings, before any send'
+    # (since 2026-10-06 the family lines sit between the header and the check; since 2026-10-08 a case counts when it is off its family's landing status and the family is pushed - Test-RowNeedsCall)
+    Assert-Match $sp "\`$statusSettings = Get-StatusApiSettings -Config \`$cfg\s+Write-Host[^\n]*\n(?:\s*\`$otherFams[^\n]*\n\s*foreach[^\n]*\n(?:[^\n]*\n){0,3}?\s*\}\n)?(?:\s*#[^\n]*\n)*\s*\`$needsCall = @\(\`$manifest \| Where-Object \{ Test-RowNeedsCall \`$_ \}\)\.Count\s+if \(\`$needsCall -gt 0 -and -not \`$StatusToken -and -not \(Test-StatusApiTokenAvailable -Settings \`$statusSettings\)\) \{" 'checked right after the settings, before any send'
     Assert-True ($sp.IndexOf('$needsCall = @($manifest') -lt $sp.IndexOf('$readers = New-LoadDbReaders')) 'before the readers, and therefore before the first message'
     Assert-Match $sp 'is not set, and \$needsCall case\(s\) in this run need a status call\. Nothing was sent\.' 'the message says nothing went out'
     Assert-Match $sp 'cmdkey /generic:\$tgt /user:api /pass' 'and names the fix'
@@ -1190,4 +1200,227 @@ It 'the WM queue has its own wait after the last MODIFY round: 150 s replaces th
     # Order at the call site: shipped value, then the queue's own value, then the single-test rule, then the floors.
     Assert-Match $t "\`$settleKey = 'timing\.afterLastModifySettleSeconds'\s+(?:#[^\n]*\n\s+)+\`$byQ = Get-QueueSettleFloor -Key 'afterLastModifySettleByQueue' -Queues @\(\`$closedNow \| ForEach-Object \{ \[string\]\`$_\.Queue \}\)\s+if \(\`$byQ\.Seconds -gt 0\) \{ \`$settle = \`$byQ\.Seconds;[^\n]*\n\s+#[^\n]*\n\s+\`$oneCase = Get-SingleTestSettleSeconds" 'replaces the shipped value, before the single-test rule'
     Assert-True ($t.IndexOf("Get-QueueSettleFloor -Key 'afterLastModifySettleByQueue'") -lt $t.IndexOf('$floorM = Get-ModifySettleFloor -Queues @($closedNow')) 'and before the floors, which may still raise it'
+}
+
+# ---------------------------------------------------------------- walks from OPEN (2026-10-08)
+function New-FakeApim {
+    # A fake APIM plus a fake WM database that move together, keyed on the
+    # body's updateTypeCode, with a carrier that appears only once the load
+    # is PLANNED (the owner's OPEN loads carry none - probed 2026-10-06).
+    param([string]$Start = 'OPEN', [string]$CarrierWhenPlanned = 'WENL')
+    $state = [pscustomobject]@{ Status = $Start; Bodies = @(); CarrierWhenPlanned = $CarrierWhenPlanned; CarrierReads = 0 }
+    $apim = {
+        param($Url, $Body, $TimeoutSec, $Protocol)
+        $state.Bodies += $Body
+        if ($Protocol -ne 'json') { throw "the WM settings must choose json, got '$Protocol'" }
+        if ($Body -match '"updateTypeCode":"TenderAccept"') { $state.Status = 'TENDER_ACCEPTED' }
+        elseif ($Body -match '"updateTypeCode":"LoadReturnToOpen"') { $state.Status = 'OPEN' }
+        elseif ($Body -match '"updateTypeCode":"SetLoadToPlanned"') { $state.Status = 'PLANNED' }
+        elseif ($Body -match '"updateTypeCode":"Tender"') { $state.Status = 'TENDERED' }
+        return [pscustomobject]@{ StatusCode = 200; Body = '{"status":"accepted"}'; Transport = '' }
+    }.GetNewClosure()
+    $db = { param($Ship) return $state.Status }.GetNewClosure()
+    $carrier = {
+        param($LoadId)
+        $state.CarrierReads++
+        if ($state.Status -eq 'OPEN') { return '' }
+        return $state.CarrierWhenPlanned
+    }.GetNewClosure()
+    return [pscustomobject]@{ Invoker = $apim; Reader = $db; CarrierReader = $carrier; State = $state }
+}
+
+It 'a load whose ADD landed at OPEN is pushed up from there: setLoadToPlanned, then tender, then accept, each verified - the carrier read after the planning step (owner, 2026-10-08: "i want all status")' {
+    $wm = Get-WmStatusSettings
+    foreach ($target in 'PLANNED', 'TENDERED', 'TENDER_ACCEPTED', 'OPEN') {
+        $f = New-FakeApim
+        $res = Set-ShipmentStatus -ShipmentNumber '28000001' -TargetStatus $target -Settings $wm -FromStatus 'OPEN' `
+                    -SystemLoadId '23737571' -HttpInvoker $f.Invoker -StatusReader $f.Reader -CarrierReader $f.CarrierReader `
+                    -Sleeper $script:NoSleep -Token 'k'
+        Assert-True $res.Ok "$target from OPEN: $($res.Error)"
+        Assert-Equal $target $res.StatusReached
+        $types = @($f.State.Bodies | ForEach-Object { if ($_ -match '"updateTypeCode":"([A-Za-z]+)"') { $Matches[1] } })
+        switch ($target) {
+            'OPEN'            { Assert-Equal '' ($types -join ';') 'OPEN is where the ADD left it - no call' }
+            'PLANNED'         { Assert-Equal 'SetLoadToPlanned' ($types -join ';') 'one planning call' }
+            'TENDERED'        { Assert-Equal 'SetLoadToPlanned;Tender' ($types -join ';') 'planned first, then tendered' }
+            'TENDER_ACCEPTED' { Assert-Equal 'SetLoadToPlanned;Tender;TenderAccept' ($types -join ';') 'all three, in order' }
+        }
+        Assert-Equal $types.Count @($res.Calls).Count 'every call on the result'
+        if ($target -eq 'TENDER_ACCEPTED') {
+            Assert-Match ([string]$f.State.Bodies[2]) '"carrierId":"WENL"' 'the accept carried the carrier the planning step put on the load'
+            Assert-Equal 1 $f.State.CarrierReads 'read once, after the planning step, before the tender'
+        } else {
+            Assert-Equal 0 $f.State.CarrierReads 'no accept, no carrier lookup'
+        }
+    }
+    # The planning body is the owner's template with the load id in, as an array.
+    $f = New-FakeApim
+    $null = Set-ShipmentStatus -ShipmentNumber '28000001' -TargetStatus 'PLANNED' -Settings $wm -FromStatus 'OPEN' `
+                -SystemLoadId '23737571' -HttpInvoker $f.Invoker -StatusReader $f.Reader -Sleeper $script:NoSleep -Token 'k'
+    Assert-Equal '[{"documentActionCode":"CHANGE_BY_REFRESH","transportLoadUpdateId":"23737571","updateTypeCode":"SetLoadToPlanned","setLoadToPlanned":{"transportLoadId":["23737571"],"autoTenderLoad":false}}]' ([string]$f.State.Bodies[0])
+}
+
+It 'a walk from OPEN holds the tender back when the load has no carrier once PLANNED - the load is left PLANNED, nothing more sent' {
+    $wm = Get-WmStatusSettings
+    $f = New-FakeApim -CarrierWhenPlanned ''
+    $res = Set-ShipmentStatus -ShipmentNumber '28000001' -TargetStatus 'TENDER_ACCEPTED' -Settings $wm -FromStatus 'OPEN' `
+                -SystemLoadId '23737571' -HttpInvoker $f.Invoker -StatusReader $f.Reader -CarrierReader $f.CarrierReader `
+                -Sleeper $script:NoSleep -Token 'k'
+    Assert-True (-not $res.Ok)
+    Assert-Equal 1 @($f.State.Bodies).Count 'the planning call went out, the tender never did'
+    Assert-Match ([string]$f.State.Bodies[0]) 'SetLoadToPlanned'
+    Assert-Equal 'PLANNED' $res.StatusReached 'where it was left, by name'
+    Assert-Match $res.Error 'carrier' 'the carrier rule'
+    Assert-Match $res.Error 'set to PLANNED and nothing more was sent' 'what happened, honestly'
+    Assert-Match $res.Error 'tender was held back' 'and why'
+    # TENDERED (no accept in the plan) never looks the carrier up - as on the SSM path.
+    $f2 = New-FakeApim -CarrierWhenPlanned ''
+    $res2 = Set-ShipmentStatus -ShipmentNumber '28000001' -TargetStatus 'TENDERED' -Settings $wm -FromStatus 'OPEN' `
+                -SystemLoadId '23737571' -HttpInvoker $f2.Invoker -StatusReader $f2.Reader -CarrierReader $f2.CarrierReader `
+                -Sleeper $script:NoSleep -Token 'k'
+    Assert-True $res2.Ok $res2.Error
+    Assert-Equal 0 $f2.State.CarrierReads
+}
+
+It 'a walk from OPEN meets the load where it is: already PLANNED skips the planning step, already at the target sends nothing, past it or off the ladder is refused by name' {
+    $wm = Get-WmStatusSettings
+    # Found PLANNED (a re-push after -Resume, or TMS planned it itself): the tender goes straight out.
+    $f = New-FakeApim -Start 'PLANNED'
+    $res = Set-ShipmentStatus -ShipmentNumber '28000001' -TargetStatus 'TENDERED' -Settings $wm -FromStatus 'OPEN' `
+                -SystemLoadId '23737571' -HttpInvoker $f.Invoker -StatusReader $f.Reader -CarrierReader $f.CarrierReader -Sleeper $script:NoSleep -Token 'k'
+    Assert-True $res.Ok $res.Error
+    Assert-Equal 1 @($f.State.Bodies).Count
+    Assert-Match ([string]$f.State.Bodies[0]) '"updateTypeCode":"Tender"'
+    Assert-Match $res.Note 'setLoadToPlanned skipped - the load was already at PLANNED'
+    # Already at the target: nothing sent.
+    $f = New-FakeApim -Start 'TENDERED'
+    $res = Set-ShipmentStatus -ShipmentNumber '28000001' -TargetStatus 'TENDERED' -Settings $wm -FromStatus 'OPEN' `
+                -SystemLoadId '23737571' -HttpInvoker $f.Invoker -StatusReader $f.Reader -Sleeper $script:NoSleep -Token 'k'
+    Assert-True $res.Ok; Assert-Equal 0 @($f.State.Bodies).Count; Assert-Match $res.Note 'already at TENDERED before any call'
+    # Past it: TENDERED wanted, TENDER_ACCEPTED found - failed by name, nothing sent.
+    $f = New-FakeApim -Start 'TENDER_ACCEPTED'
+    $res = Set-ShipmentStatus -ShipmentNumber '28000001' -TargetStatus 'TENDERED' -Settings $wm -FromStatus 'OPEN' `
+                -SystemLoadId '23737571' -HttpInvoker $f.Invoker -StatusReader $f.Reader -Sleeper $script:NoSleep -Token 'k'
+    Assert-True (-not $res.Ok); Assert-Equal 0 @($f.State.Bodies).Count; Assert-Match $res.Error 'PAST the required TENDERED'
+    # Off the ladder: PLANNED wanted (OPEN -> PLANNED), TENDERED found.
+    $f = New-FakeApim -Start 'TENDERED'
+    $res = Set-ShipmentStatus -ShipmentNumber '28000001' -TargetStatus 'PLANNED' -Settings $wm -FromStatus 'OPEN' `
+                -SystemLoadId '23737571' -HttpInvoker $f.Invoker -StatusReader $f.Reader -Sleeper $script:NoSleep -Token 'k'
+    Assert-True (-not $res.Ok); Assert-Equal 0 @($f.State.Bodies).Count
+    Assert-Match $res.Error 'already at TENDERED before any call - not on the OPEN -> PLANNED ladder'
+    # And OPEN found when OPEN is wanted: verified, no call (the ADD-landed case).
+    $f = New-FakeApim -Start 'OPEN'
+    $res = Set-ShipmentStatus -ShipmentNumber '28000001' -TargetStatus 'OPEN' -Settings $wm -FromStatus 'OPEN' `
+                -SystemLoadId '23737571' -HttpInvoker $f.Invoker -StatusReader $f.Reader -Sleeper $script:NoSleep -Token 'k'
+    Assert-True $res.Ok; Assert-Equal 'OPEN' $res.StatusReached; Assert-Equal 0 @($f.State.Bodies).Count
+    # A load NOT at OPEN when OPEN is wanted fails by name, still without a call.
+    $f = New-FakeApim -Start 'PLANNED'
+    $res = Set-ShipmentStatus -ShipmentNumber '28000001' -TargetStatus 'OPEN' -Settings $wm -FromStatus 'OPEN' `
+                -SystemLoadId '23737571' -HttpInvoker $f.Invoker -StatusReader $f.Reader -Sleeper $script:NoSleep -Token 'k'
+    Assert-True (-not $res.Ok); Assert-Equal 0 @($f.State.Bodies).Count; Assert-Match $res.Error 'reached PLANNED.*instead of OPEN'
+}
+
+It 'the SSM walk from PLANNED is untouched by the from-status: the same ladders, the same calls, the carrier still read up front' {
+    $f = New-FakeSystem
+    $res = Set-ShipmentStatus -ShipmentNumber '10000001' -TargetStatus 'TENDER_ACCEPTED' -Settings $script:Set -FromStatus 'PLANNED' `
+                -SystemLoadId '23354896' -HttpInvoker $f.Invoker -StatusReader $f.Reader -CarrierReader $f.CarrierReader -Sleeper $script:NoSleep
+    Assert-True $res.Ok $res.Error
+    Assert-Equal 2 $f.State.Bodies.Count 'tender, accept - never a planning call on an SSM load'
+    Assert-True (($f.State.Bodies -join '') -notmatch 'setLoadToPlanned') 'no planning call on the SOAP side'
+    $f = New-FakeSystem -Start 'OPEN'
+    $res = Set-ShipmentStatus -ShipmentNumber '10000001' -TargetStatus 'TENDERED' -Settings $script:Set `
+                -SystemLoadId '23354896' -HttpInvoker $f.Invoker -StatusReader $f.Reader -Sleeper $script:NoSleep
+    Assert-True (-not $res.Ok); Assert-Match $res.Error 'PLANNED -> TENDERED -> TENDER_ACCEPTED ladder' 'an SSM load found at OPEN is still off its ladder (run-20261005-193738)'
+    Assert-Equal 0 $f.State.Bodies.Count
+}
+
+It 'setLoadToPlanned has no SOAP envelope: a walk from OPEN on the SOAP (TS1) settings fails by name with nothing sent, never a guessed operation' {
+    $r = New-Responder @(@{ Code = 200; Body = $script:OkBody })
+    $res = Set-ShipmentStatus -ShipmentNumber '28000001' -TargetStatus 'TENDERED' -Settings $script:Set -FromStatus 'OPEN' `
+                -SystemLoadId '23737571' -HttpInvoker $r.Invoker -StatusReader { param($S) '300' } -Sleeper $script:NoSleep -Token 'x'
+    Assert-True (-not $res.Ok)
+    Assert-Equal 0 $r.State.Calls.Count 'no HTTP call'
+    Assert-Match $res.Error 'operation setLoadToPlanned has no SOAP envelope' 'named'
+    Assert-Match $res.Error 'Nothing sent'
+    Assert-Equal 'setLoadToPlanned' $res.Calls[0].Operation 'the refused step is on the result'
+    Assert-Throws { New-StatusApiEnvelope -Operation 'setLoadToPlanned' -SystemLoadId '1' } 'setLoadToPlanned' 'and the envelope builder itself refuses it'
+}
+
+It 'Send-Payloads walks every case up from where its family lands: -FromStatus on both push paths, and only a case off its landing status needs a call or a secret' {
+    $t = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
+    Assert-Match $t 'function Get-RowLandsAt \{ param\(\$Row\)[\s\S]{0,400}return \[string\]\(Get-RowFamilyInfo \$Row\)\.AddLandsAt' 'the landing status comes from the family'
+    Assert-Match $t 'function Test-RowNeedsCall \{ param\(\$Row\)[\s\S]{0,400}\$s -ne \(Get-RowLandsAt \$Row\)' 'a call is needed at any status but the landing one'
+    Assert-Match $t '\$needsCall = @\(\$manifest \| Where-Object \{ Test-RowNeedsCall \$_ \}\)\.Count' 'the secret check uses it'
+    Assert-Match $t 'if \(\$script:statusApiMismatch -and \(Test-RowNeedsCall \$row\)\)' 'so does the fail-fast'
+    Assert-Match $t '-VerifyOnly:\(-not \$pushed\) -FromStatus \(Get-RowLandsAt \$row\)' 'the sequential push starts where the ADD landed'
+    Assert-Match $t 'FromStatus = \(Get-RowLandsAt \$Rows\[\$i\]\)' 'the parallel worker is told the same'
+    Assert-Match $t '-VerifyOnly:\(\[bool\]\$item\.VerifyOnly\) -FromStatus \$from' 'and passes it on'
+}
+
+It 'a non-SSM run waits 250 s after the last MODIFY before the status read and the report - the family''s own wait, single test and matrix alike (owner, 2026-10-08)' {
+    # "after modify sent in non modify ssm wait for 250 secs then generate report"
+    Assert-Equal 250 ([int]$script:Cfg.timing.afterLastModifySettleByFamily.WRS) 'config.json: WRS 250'
+    Assert-Equal 250 ([int]$script:Cfg.timing.afterLastModifySettleByFamily.WMS) 'config.json: WMS 250'
+    Assert-True (-not $script:Cfg.timing.afterLastModifySettleByFamily.PSObject.Properties['SSM']) 'SSM not listed - keeps the queue / shipped waits'
+    $cfg = $script:Cfg
+    $t = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
+    $fn = [regex]::Match($t, '(?s)function Get-FamilySettleSeconds \{.*?\n\}\n').Value
+    Assert-True ($fn.Length -gt 0) 'the family resolver exists'
+    . ([scriptblock]::Create($fn))
+    Assert-Equal 250 ([int](Get-FamilySettleSeconds -Key 'afterLastModifySettleByFamily' -Families @('WRS')).Seconds) 'WRS: 250'
+    Assert-Equal 'WMS' ([string](Get-FamilySettleSeconds -Key 'afterLastModifySettleByFamily' -Families @('wms')).Family) 'case-insensitive, config spelling back'
+    Assert-Equal 250 ([int](Get-FamilySettleSeconds -Key 'afterLastModifySettleByFamily' -Families @('SSM', 'WRS')).Seconds) 'a mixed run takes the listed value'
+    Assert-Equal 0 ([int](Get-FamilySettleSeconds -Key 'afterLastModifySettleByFamily' -Families @('SSM')).Seconds) 'SSM alone: none'
+    Assert-Equal 0 ([int](Get-FamilySettleSeconds -Key 'nothingHere' -Families @('WRS')).Seconds) 'an absent key is 0'
+    # Order at the call site: shipped value, the queue's own value, the single-test rule, THEN the family's own value (so it stands in a single test), then the floors (which only raise).
+    Assert-Match $t "\`$oneCase = Get-SingleTestSettleSeconds\s+if \(\`$oneCase -ge 0\) \{ \`$settle = \`$oneCase;[^\n]*\n(?:\s*#[^\n]*\n)+\s*\`$byF = Get-FamilySettleSeconds -Key 'afterLastModifySettleByFamily' -Families @\(\`$closedNow \| ForEach-Object \{ Get-RowFamily \`$_ \}\)\s+if \(\`$byF\.Seconds -gt 0\) \{ \`$settle = \`$byF\.Seconds;" 'after the single-test rule, replacing it'
+    Assert-True ($t.IndexOf("Get-FamilySettleSeconds -Key 'afterLastModifySettleByFamily'") -gt $t.IndexOf("Get-QueueSettleFloor -Key 'afterLastModifySettleByQueue'")) 'after the queue''s own value - the family is the more specific rule'
+    Assert-True ($t.IndexOf("Get-FamilySettleSeconds -Key 'afterLastModifySettleByFamily'") -lt $t.LastIndexOf('$floorR = Get-RegressionFloorSeconds')) 'before the floors'
+    Assert-Match $t 'before the status read and the report"' 'the wait precedes the status read, which the report follows'
+    # The floors cannot lower it: 250 is above the 150 regression floor and the WM 140 MODIFY minimum.
+    Assert-True (250 -gt [int]$cfg.timing.regressionMinimumSeconds -and 250 -gt [int]$cfg.timing.modifySettleMinimumByQueue.'PCS.WM.I2.PAYLOAD') 'nothing raises it past 250'
+}
+
+It 'a family''s STATED carrier (WMS NFIL, owner 2026-10-08) reaches the accept as given - never read from the load, said in the Note; SSM and WRS still read theirs' {
+    $wm = Get-WmStatusSettings
+    # A WMS load from OPEN to TENDER_ACCEPTED: the carrier reader is never called, the accept carries NFIL.
+    $f = New-FakeApim -CarrierWhenPlanned ''
+    $res = Set-ShipmentStatus -ShipmentNumber '800001' -TargetStatus 'TENDER_ACCEPTED' -Settings $wm -FromStatus 'OPEN' -CarrierCode 'NFIL' `
+                -SystemLoadId '23764999' -HttpInvoker $f.Invoker -StatusReader $f.Reader -CarrierReader $f.CarrierReader -Sleeper $script:NoSleep -Token 'k'
+    Assert-True $res.Ok "walk ok: $($res.Error)"
+    Assert-Equal 'TENDER_ACCEPTED' $res.StatusReached
+    Assert-Equal 0 $f.State.CarrierReads 'the load''s carrier column is never read when the carrier is stated'
+    Assert-Match ([string]$f.State.Bodies[2]) '"carrierId":"NFIL"' 'the accept carries the stated carrier'
+    Assert-Match $res.Note 'carrier NFIL stated by the caller' 'and the result says where it came from'
+    # The stated value is trimmed, and the same walk WITHOUT it still reads the load (and fails here, the load having none).
+    $f2 = New-FakeApim -CarrierWhenPlanned ''
+    $res2 = Set-ShipmentStatus -ShipmentNumber '800001' -TargetStatus 'TENDER_ACCEPTED' -Settings $wm -FromStatus 'OPEN' -CarrierCode ' ' `
+                -SystemLoadId '23764999' -HttpInvoker $f2.Invoker -StatusReader $f2.Reader -CarrierReader $f2.CarrierReader -Sleeper $script:NoSleep -Token 'k'
+    Assert-True (-not $res2.Ok) 'a blank stated carrier is no carrier'
+    Assert-Equal 1 $f2.State.CarrierReads
+    Assert-Match $res2.Error 'no carrier on load'
+    # TENDERED with a stated carrier: no accept, so the carrier is neither read nor noted.
+    $f3 = New-FakeApim -CarrierWhenPlanned ''
+    $res3 = Set-ShipmentStatus -ShipmentNumber '800001' -TargetStatus 'TENDERED' -Settings $wm -FromStatus 'OPEN' -CarrierCode 'NFIL' `
+                -SystemLoadId '23764999' -HttpInvoker $f3.Invoker -StatusReader $f3.Reader -CarrierReader $f3.CarrierReader -Sleeper $script:NoSleep -Token 'k'
+    Assert-True $res3.Ok $res3.Error
+    Assert-True (($f3.State.Bodies -join '') -notmatch 'NFIL') 'the tender template names no carrier - it goes out as for every family'
+    Assert-True ($res3.Note -notmatch 'stated') 'nothing to say'
+    # The SSM walk from PLANNED with a stated carrier: used up front, the reader untouched.
+    $fs = New-FakeSystem -Carrier ''
+    $rs = Set-ShipmentStatus -ShipmentNumber '10000001' -TargetStatus 'TENDER_ACCEPTED' -Settings $script:Set -CarrierCode 'NFIL' `
+                -SystemLoadId '23354896' -HttpInvoker $fs.Invoker -StatusReader $fs.Reader -CarrierReader $fs.CarrierReader -Sleeper $script:NoSleep
+    Assert-True $rs.Ok $rs.Error
+    Assert-Match $fs.State.Bodies[1] '<ns0:CarrierCode>NFIL</ns0:CarrierCode>'
+    # Send-Payloads hands the family's value to both push paths.
+    $t = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
+    Assert-Match $t 'function Get-RowCarrierCode \{ param\(\$Row\)[\s\S]{0,500}return \[string\]\(Get-RowFamilyInfo \$Row\)\.CarrierCode' 'from the family'
+    Assert-Match $t '-FromStatus \(Get-RowLandsAt \$row\) -CarrierCode \(Get-RowCarrierCode \$row\)' 'the sequential push'
+    Assert-Match $t 'CarrierCode = \(Get-RowCarrierCode \$Rows\[\$i\]\)' 'the parallel work item'
+    Assert-Match $t '-FromStatus \$from -CarrierCode \(\[string\]\$item\.CarrierCode\)' 'and the worker'
+    # The shipped config: WMS states NFIL, nobody else states anything.
+    $cfg = $script:Cfg
+    Assert-Equal 'NFIL' ([string]$cfg.families.WMS.statusApi.carrierCode)
+    Assert-True (-not $cfg.families.WRS.PSObject.Properties['statusApi']) 'WRS: none'
+    Assert-True (-not $cfg.statusApi.PSObject.Properties['defaults'].Value.PSObject.Properties['carrierCode']) 'and still no carrier default on the section'
 }

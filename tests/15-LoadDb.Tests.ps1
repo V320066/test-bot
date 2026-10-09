@@ -451,7 +451,9 @@ It 'the four facts ride on status-results.csv, status-after-modify.csv and the r
     Assert-Match $p "'Carrier / Service after ADD', 'Legs after ADD', 'Changes after ADD',\s*'Carrier / Service after MODIFY', 'Legs after MODIFY', 'Changes after MODIFY'" 'and into the Results sheet, with the Changes columns beside the legs'
     Assert-Match $t 'ChangesAfterAdd = \$changes' 'the after-push Changes cell -> the regression CSV'
     Assert-Match $t 'ChangesAfterModify = \$changes' 'the after-MODIFY Changes cell -> the regression CSV'
-    Assert-Equal 2 ([regex]::Matches($t, '-LegDetailsReader \$legDetailsReader')).Count 'both facts reads pass the leg details reader'
+    # (since 2026-10-06 through the row's FAMILY reader set - Get-FamilyReaders - so a WRS / WMS case reads its own key)
+    Assert-Equal 2 ([regex]::Matches($t, '-LegDetailsReader \$frLegDetails')).Count 'both facts reads pass the leg details reader'
+    Assert-Equal 2 ([regex]::Matches($t, '\$fr = Get-FamilyReaders \$[Rr]ow\s+\$frFacts = \$null; \$frLegs = \$null; \$frLegDetails = \$null')).Count 'both taken from the row''s family reader set'
 }
 
 It 'the leg details reader returns the whole SHPM_T rows of the shipment, filtered and ordered like the legs reader' {
@@ -696,8 +698,10 @@ It 'a failed status push in the ADD phase is reported but does not throw - the A
     # MODIFY phase is where they surface as skipped (failed) cases.
     $t = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
     Assert-Match $t '\$script:pushFailed\+\+' 'push failures have their own counter'
-    Assert-Match $t 'pushed to \{1\}: FAILED[\s\S]{0,400}\$script:pushFailed\+\+' 'a failed push increments pushFailed, not failed'
-    Assert-True ($t -notmatch 'pushed to \{1\}: FAILED[\s\S]{0,400}\$script:failed\+\+') 'and never the message counter'
+    # (the verb is {3}: "pushed to" for an SSM case, "verified at" for a never-pushed family - 2026-10-06)
+    Assert-Match $t '\{3\} \{1\}: FAILED[\s\S]{0,400}\$script:pushFailed\+\+' 'a failed push increments pushFailed, not failed'
+    Assert-True ($t -notmatch '\{3\} \{1\}: FAILED[\s\S]{0,400}\$script:failed\+\+') 'and never the message counter'
+    Assert-Match $t "\`$verb = 'pushed to'\s+if \(-not \(Test-RowPushed \`$Row\)\) \{ \`$verb = 'verified at' \}" 'the verb follows the family'
     Assert-Match $t 'if \(\$script:failed -gt 0\) \{ throw' 'the run still throws for failed MESSAGES'
     Assert-Match $t 'Status pushes: \{0\} failed' 'and says how many pushes failed'
     # The skipped-MODIFY path still counts as a failed message (tests above).
@@ -839,4 +843,41 @@ It 'a sqlserver load section needs no driver jar or JVM: settings, connection st
     Assert-Match $t "if \(\(Get-SettingsDbType \`$Settings\) -eq 'sqlserver'\) \{\s+# SqlClient: the " 'Start-DbQueryServer: one connection for the run'
     Assert-True ($t.IndexOf("Get-SettingsDbType `$Settings) -eq 'sqlserver'") -lt $t.IndexOf('load database: oracleJdbcJar not found')) 'engine checked before any jar check'
     Assert-Match $t "if \(\`$Server\.PSObject\.Properties\['Type'\] -and \`$Server\.Type -eq 'sqlserver'\) \{\s+if \(-not \(Test-DbQueryServerAlive \`$Server\)\)" 'Invoke-DbQueryServerRequest dispatches to SqlClient'
+}
+It 'the leg readers keep the rows a family''s legsRowPattern names: WRS W<id>_<n> and WMS R14<id> count, the SSM _<n>_<m> default is unchanged (run-20261008-212802: Legs 0, Changes blank on every non-SSM case)' {
+    # The shipped section: the SSM shape, and a bad regex is refused up front.
+    $s = Get-LoadDbSettings -Config (New-LoadCfg)
+    Assert-Equal '^\d+_\d+$' $s.LegsRowPattern 'config.json loadDatabase.legsRowPattern = the SSM shape'
+    Assert-Equal '^\d+_\d+$' (Get-LoadDbSettings -Config (New-LoadCfg -Mutate { param($c) $c.loadDatabase.PSObject.Properties.Remove('legsRowPattern') })).LegsRowPattern 'absent = the same default'
+    Assert-Throws { Get-LoadDbSettings -Config (New-LoadCfg -Mutate { param($c) $c.loadDatabase.legsRowPattern = '^(\d+$' }) } 'legsRowPattern is not a valid regex'
+    Assert-Throws { Get-HarnessFamily -Config (New-LoadCfg -Mutate { param($c) $c.families.WRS.loadDatabase.legsRowPattern = '[' }) -Name 'WRS' } 'config.families.WRS.loadDatabase.legsRowPattern is not a valid regex'
+    # The row test itself.
+    Assert-True (Test-LoadDbLegRow -Settings $s -ShipmentNum 'S95002510_1_1' -Prefix 'S95002510_') 'an SSM leg'
+    Assert-True (-not (Test-LoadDbLegRow -Settings $s -ShipmentNum 'S950025101_1_1' -Prefix 'S95002510_')) 'a longer number is not a leg of the shorter'
+    Assert-True (-not (Test-LoadDbLegRow -Settings $s -ShipmentNum 'W28000053_1' -Prefix 'W28000053_')) 'a WRS row under the SSM pattern: dropped - the 2026-10-08 blank'
+    Assert-True (Test-LoadDbLegRow -Settings ([pscustomobject]@{ Other = 1 }) -ShipmentNum 'S1_1_1' -Prefix 'S1_') 'settings without the field fall back to the SSM shape'
+    # WRS through the real family resolution: W28000053_1 counts, W280000531_1 does not, and the LIKE key is the family's.
+    $wrsCfg = Resolve-HarnessConfigForFamily -Config (New-LoadCfg) -Family 'WRS'
+    Assert-Equal '^\d+$' (Get-LoadDbSettings -Config $wrsCfg).LegsRowPattern 'the family''s pattern reaches the settings'
+    $f = New-FakeQuery -Lines @("COLS`tSHPM_NUM", "ROW`tW28000053_1", "ROW`tW280000531_1", "ROW`tW28000053_1_1", "ROW`tW28000053_2", "END`t4")
+    $rd = New-LoadDbReaders -Config $wrsCfg -QueryInvoker $f.Invoker
+    $legs = @(& $rd.LegsReader '28000053')
+    Assert-Equal 'W28000053_1,W28000053_2' ($legs -join ',') 'the WRS legs, and only them'
+    Assert-Equal 'W28000053_%' ($f.State.Calls[0].Binds -join ',') 'bound with the WRS legs key'
+    $f2 = New-FakeQuery -Lines @("COLS`tSHPM_NUM`tFRM_SHPG_LOC_CD`tTO_SHPG_LOC_CD`tRFRC_NUM3", "ROW`tW28000053_1`t71429`tSTL`tY", "ROW`tW280000531_1`tX`tY`tZ", "END`t2")
+    $rd2 = New-LoadDbReaders -Config $wrsCfg -QueryInvoker $f2.Invoker
+    $rows = @(& $rd2.LegDetailsReader '28000053')
+    Assert-Equal 1 $rows.Count 'the leg details row survives too'
+    Assert-Equal 'W28000053_1' $rows[0].SHPM_NUM
+    Assert-Equal 'Y' $rows[0].RFRC_NUM3 'so the alc Changes cell has a value to show'
+    # WMS: the row IS the key; a second leg as _<n> is allowed; a longer RMR key is not.
+    $wmsCfg = Resolve-HarnessConfigForFamily -Config (New-LoadCfg) -Family 'WMS'
+    Assert-Equal '^(_\d+)?$' (Get-LoadDbSettings -Config $wmsCfg).LegsRowPattern
+    $f3 = New-FakeQuery -Lines @("COLS`tSHPM_NUM", "ROW`tR14639829", "ROW`tR146398291", "ROW`tR14639829_2", "END`t3")
+    $rd3 = New-LoadDbReaders -Config $wmsCfg -QueryInvoker $f3.Invoker
+    Assert-Equal 'R14639829,R14639829_2' (@(& $rd3.LegsReader '639829') -join ',')
+    Assert-Equal 'R14639829%' ($f3.State.Calls[0].Binds -join ',')
+    # And the SSM reader is exactly what it was.
+    $f4 = New-FakeQuery -Lines @("COLS`tSHPM_NUM", "ROW`tS95002510_2_1", "ROW`tS95002510_1_1", "ROW`tS950025101_1_1", "ROW`tS95002510_X", "END`t4")
+    Assert-Equal 'S95002510_1_1,S95002510_2_1' (@(& (New-LoadDbReaders -Config (New-LoadCfg) -QueryInvoker $f4.Invoker).LegsReader '95002510') -join ',')
 }

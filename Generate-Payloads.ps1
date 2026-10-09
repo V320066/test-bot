@@ -73,6 +73,40 @@ $fieldMap  = Import-HarnessFieldMap -Path $FieldMapPath
 $baselines = Read-BaselineRecords -TemplatesDir $TemplatesDir -Config $cfg
 $template  = [System.IO.File]::ReadAllText((Join-Path $TemplatesDir 'envelope.xml'))
 
+# MESSAGE FAMILIES (2026-10-06): a row's `family` column picks its message
+# shape - envelope, field map, baseline, id band, where the id sits. The SSM
+# family (blank) is the map / baseline / template loaded above, from this
+# script's own parameters as always; every other family's assets come from
+# config.families through the library, read once and cached. Nothing about
+# the shipped registry moves.
+$familyByName = @{}
+$assetsByFamily = @{}
+function Get-FamilyInfo { param([string]$Name)
+    $n = $Name; if (-not $n) { $n = 'SSM' }
+    if (-not $familyByName.ContainsKey($n)) { $familyByName[$n] = Get-HarnessFamily -Config $cfg -Name $n -HarnessRoot $PSScriptRoot }
+    return $familyByName[$n]
+}
+function Get-FamilyAssets { param([string]$Name)
+    $fam = Get-FamilyInfo $Name
+    if (-not $assetsByFamily.ContainsKey($fam.Name)) {
+        if ($fam.IsDefault) {
+            $assetsByFamily[$fam.Name] = [pscustomobject]@{ Family = $fam; FieldMap = $fieldMap; Baselines = $baselines; Template = $template }
+        } else {
+            $assetsByFamily[$fam.Name] = Get-HarnessFamilyAssets -Family $fam -Config $cfg
+        }
+    }
+    return $assetsByFamily[$fam.Name]
+}
+# The field maps of every family the CSV names, so the loader can width-check
+# each row against its own map before a single id is burned.
+$fieldMapsByFamily = @{ 'SSM' = $fieldMap }
+if (Test-Path $ScenarioCsv) {
+    foreach ($fcol in @(Import-Csv -Path $ScenarioCsv | ForEach-Object { (Get-RowValue $_ 'family').Trim() } | Where-Object { $_ } | Sort-Object -Unique)) {
+        $famX = Get-FamilyInfo $fcol
+        if (-not $famX.IsDefault) { $fieldMapsByFamily[$famX.Name] = (Get-FamilyAssets $famX.Name).FieldMap }
+    }
+}
+
 if (-not $RunId) { $RunId = New-RunId }
 $runDir = Join-Path $OutRoot $RunId
 if (Test-Path (Join-Path $runDir 'manifest.csv')) {
@@ -84,6 +118,10 @@ Write-Host ''
 Write-Host "Generate-Payloads  RunId $RunId" -ForegroundColor White
 Write-Host "  scenarios: $ScenarioCsv" -ForegroundColor DarkGray
 Write-Host "  baseline : $($baselines.Modify.Length) chars (MODIFY)$(if ($baselines.Add.Length -ne $baselines.Modify.Length -or -not [object]::ReferenceEquals($baselines.Add,$baselines.Modify)) { ', separate ADD baseline' })" -ForegroundColor DarkGray
+foreach ($fk in @($assetsByFamily.Keys | Where-Object { $_ -ne 'SSM' } | Sort-Object)) {
+    $fa = $assetsByFamily[$fk]
+    Write-Host ("  family   : {0} - {1}-char baseline {2}, field map {3}, ids {4} digits from {5}" -f $fk, $fa.Baselines.Modify.Length, $fa.BaselinePath, (Split-Path $fa.FieldMapPath -Leaf), $fa.Family.IdWidth, $fa.Family.IdStateFile) -ForegroundColor DarkGray
+}
 
 # ---------------------------------------------------------------- scenarios
 # The loader validates EVERY row - duplicate ids, unknown field names,
@@ -91,7 +129,7 @@ Write-Host "  baseline : $($baselines.Modify.Length) chars (MODIFY)$(if ($baseli
 # modify_ship_id, delay_seconds, expected_status - and names the CSV row it
 # failed on. It runs BEFORE id allocation on purpose: ids are burned at
 # allocation time and never recycled, so a bad file must fail at zero cost.
-$allScenarios = @(Import-HarnessScenarios -Path $ScenarioCsv -FieldMap $fieldMap -Config $cfg -IncludeDisabled)
+$allScenarios = @(Import-HarnessScenarios -Path $ScenarioCsv -FieldMap $fieldMap -FieldMaps $fieldMapsByFamily -Config $cfg -IncludeDisabled)
 $scenarios    = @($allScenarios | Where-Object { $_.Enabled })
 $disabled     = @($allScenarios | Where-Object { -not $_.Enabled })
 if ($disabled.Count -gt 0) {
@@ -171,14 +209,25 @@ if ($plan.Count -eq 0) {
            'Check the applicable_statuses column.')
 }
 Write-Host "  cases    : $($plan.Count) (scenario x status x queue side)" -ForegroundColor Cyan
-$idsNeeded = 0
+# One id queue PER FAMILY: the SSM band (pool, then next_id.txt) as always;
+# a configured family its own band and watermark file (2026-10-06).
+$idsNeededByFamily = [ordered]@{}
 foreach ($p in $plan) {
-    $idsNeeded++
-    if ($p.Scenario.ModifyShipId -ceq 'NEW') { $idsNeeded++ }
+    $fk = [string](Get-FamilyInfo $p.Scenario.Family).Name
+    if (-not $idsNeededByFamily.Contains($fk)) { $idsNeededByFamily[$fk] = 0 }
+    $idsNeededByFamily[$fk]++
+    if ($p.Scenario.ModifyShipId -ceq 'NEW') { $idsNeededByFamily[$fk]++ }
 }
-$idQueue = New-Object System.Collections.Queue
-foreach ($id in @(Reserve-ShipmentIds -Config $cfg -StateDir $StateDir -Count $idsNeeded)) { $idQueue.Enqueue($id) }
-Write-Host "  ids      : $idsNeeded allocated ($($plan.Count) scenario-sides)" -ForegroundColor DarkGray
+$idQueues = @{}
+$idsNeeded = 0
+foreach ($fk in @($idsNeededByFamily.Keys)) {
+    $q = New-Object System.Collections.Queue
+    foreach ($id in @(Reserve-ShipmentIds -Config $cfg -StateDir $StateDir -Count ([int]$idsNeededByFamily[$fk]) -Family (Get-FamilyInfo $fk))) { $q.Enqueue($id) }
+    $idQueues[$fk] = $q
+    $idsNeeded += [int]$idsNeededByFamily[$fk]
+}
+Write-Host ("  ids      : {0} allocated ({1} scenario-sides){2}" -f $idsNeeded, $plan.Count,
+    $(if ($idsNeededByFamily.Count -gt 1) { ' - ' + (@($idsNeededByFamily.Keys | ForEach-Object { '{0} x {1}' -f $idsNeededByFamily[$_], $_ }) -join ', ') } else { '' })) -ForegroundColor DarkGray
 
 # ---------------------------------------------------------------- helpers
 function Get-ConfigFieldDefaults {
@@ -197,7 +246,10 @@ $defaultsAdd    = @(Get-ConfigFieldDefaults -Section $cfg.fieldDefaultsAdd)
 $defaultsModify = @(Get-ConfigFieldDefaults -Section $cfg.fieldDefaultsModify)
 
 function New-RecordFromBaseline {
-    param([string]$Baseline, $FieldPairs, [hashtable]$TokenMap, [bool]$AllowInvalidDates)
+    # -FieldMap / -Family (2026-10-06): the row's own family's map and its
+    # derived-field rule; absent = the SSM map and config.record.derivedFields.
+    param([string]$Baseline, $FieldPairs, [hashtable]$TokenMap, [bool]$AllowInvalidDates, [hashtable]$FieldMap, $Family)
+    if (-not $FieldMap) { $FieldMap = $fieldMap }
 
     # Last write wins, but insertion order is kept for the AppliedFields proof.
     $resolved = [ordered]@{}
@@ -216,7 +268,7 @@ function New-RecordFromBaseline {
 
     $rec = $Baseline
     foreach ($k in $resolved.Keys) {
-        $rec = Set-RecordField -Record $rec -FieldMap $fieldMap -Name $k -Value ([string]$resolved[$k])
+        $rec = Set-RecordField -Record $rec -FieldMap $FieldMap -Name $k -Value ([string]$resolved[$k])
     }
 
     # Derived fields (config record.derivedFields): a field that must ALWAYS
@@ -229,17 +281,18 @@ function New-RecordFromBaseline {
     # byte-identical - but when written it goes into AppliedFields, because
     # Test-Payload must be able to account for every changed byte.
     $derivedSection = $null
-    if ($cfg.record.PSObject.Properties['derivedFields']) { $derivedSection = $cfg.record.derivedFields }
+    if ($Family -and -not $Family.IsDefault) { $derivedSection = $Family.DerivedFields }
+    elseif ($cfg.record.PSObject.Properties['derivedFields']) { $derivedSection = $cfg.record.derivedFields }
     if ($derivedSection) {
         foreach ($dp in $derivedSection.PSObject.Properties) {
             if ($dp.Name -like '_*') { continue }
             $target = [string]$dp.Name; $source = [string]$dp.Value
             if ($resolved.Contains($target)) { continue }        # explicit wins
-            if (-not $fieldMap.ContainsKey($target)) { throw "record.derivedFields: '$target' is not in fieldmap.csv" }
-            if (-not $fieldMap.ContainsKey($source)) { throw "record.derivedFields: source '$source' for '$target' is not in fieldmap.csv" }
-            $want = Get-RecordField $rec $fieldMap $source
-            if ((Get-RecordField $rec $fieldMap $target) -ne $want) {
-                $rec = Set-RecordField -Record $rec -FieldMap $fieldMap -Name $target -Value $want
+            if (-not $FieldMap.ContainsKey($target)) { throw "record.derivedFields: '$target' is not in fieldmap.csv" }
+            if (-not $FieldMap.ContainsKey($source)) { throw "record.derivedFields: source '$source' for '$target' is not in fieldmap.csv" }
+            $want = Get-RecordField $rec $FieldMap $source
+            if ((Get-RecordField $rec $FieldMap $target) -ne $want) {
+                $rec = Set-RecordField -Record $rec -FieldMap $FieldMap -Name $target -Value $want
                 $resolved[$target] = $want
             }
         }
@@ -267,6 +320,14 @@ for ($pi = 0; $pi -lt $plan.Count; $pi++) {
     $sid = $p.ScenarioId
     $queueLabel = Get-QueueLabel -Config $cfg -QueueName $p.Queue
 
+    # The row's family: its assets (map, baseline, envelope), its id queue,
+    # its Action strings and - for a non-SSM family - its id fields in place
+    # of config.fieldDefaults (SHIP_NUM_A / SHIP_NUM_B are SSM fields).
+    $family  = Get-FamilyInfo $s.Family
+    $assets  = Get-FamilyAssets $family.Name
+    $famMap  = $assets.FieldMap
+    $idQueue = $idQueues[$family.Name]
+
     $shipId = [string]$idQueue.Dequeue()
     $modShipId = $shipId
     if ($s.ModifyShipId -ceq 'NEW') { $modShipId = [string]$idQueue.Dequeue() }
@@ -288,26 +349,37 @@ for ($pi = 0; $pi -lt $plan.Count; $pi++) {
     # for. Each MODIFYn stacks on top of the previous MODIFY's edits - it is
     # the n-th MODIFY of the in-a-row shape, not an independent message, so
     # a later MODIFY's pairs are applied AFTER every earlier one's.
-    $byType = @{
-        ADD = [pscustomobject]@{ MsgType='ADD'; ShipId=$shipId; Action=[string]$cfg.envelope.actionAdd; Baseline=$baselines.Add;
-                                 Pairs=@($defaultsBoth + $defaultsAdd + $sharedPairs + $addPairs) }
+    $famBoth = $defaultsBoth; $famAdd = $defaultsAdd; $famModify = $defaultsModify
+    if (-not $family.IsDefault) {
+        $famBoth = @(Get-FamilyIdFieldDefaults -Family $family); $famAdd = @(); $famModify = @()
+        # A family whose action is a FIELD (the WMS SMTStatus) stamps it per
+        # message kind; the envelope Action is still recorded for the manifest.
+        if ($family.ActionField) {
+            $famAdd    = @([pscustomobject]@{ Field = $family.ActionField.Field; Value = $family.ActionField.Add })
+            $famModify = @([pscustomobject]@{ Field = $family.ActionField.Field; Value = $family.ActionField.Modify })
+        }
     }
-    $stacked = @($defaultsBoth + $defaultsModify + $sharedPairs)
+    $byType = @{
+        ADD = [pscustomobject]@{ MsgType='ADD'; ShipId=$shipId; Action=[string]$family.ActionAdd; Baseline=$assets.Baselines.Add;
+                                 Pairs=@($famBoth + $famAdd + $sharedPairs + $addPairs) }
+    }
+    $stacked = @($famBoth + $famModify + $sharedPairs)
     foreach ($mt in (Get-HarnessModifyMsgTypes)) {
         $stacked = @($stacked) + @(ConvertFrom-FieldSpec -Text (Get-RowValue $s.Row0 (Get-HarnessModifyFieldColumn $mt)))
         # A stop-add message (stop_add_actions) travels with Action ADD, the
         # way real traffic introduces a new destination; everything else
         # about it is the n-th MODIFY.
-        $action = [string]$cfg.envelope.actionModify
-        if ($s.StopAddActions -contains $mt) { $action = [string]$cfg.envelope.actionAdd }
-        $byType[$mt] = [pscustomobject]@{ MsgType=$mt; ShipId=$modShipId; Action=$action; Baseline=$baselines.Modify;
+        $action = [string]$family.ActionModify
+        if ($s.StopAddActions -contains $mt) { $action = [string]$family.ActionAdd }
+        $byType[$mt] = [pscustomobject]@{ MsgType=$mt; ShipId=$modShipId; Action=$action; Baseline=$assets.Baselines.Modify;
                                           Pairs=@($stacked) }
     }
     $messages = @()
     foreach ($mt in $s.ActionSequence) { $messages += $byType[$mt] }
 
-    Write-Host ("[{0}/{1}] {2} -> {3}  ship {4}{5}" -f ($pi + 1), $plan.Count, $testCaseId, $queueLabel, $shipId,
-        $(if ($modShipId -ne $shipId) { " (MODIFY uses $modShipId)" } else { '' })) -ForegroundColor White
+    Write-Host ("[{0}/{1}] {2} -> {3}  ship {4}{5}{6}" -f ($pi + 1), $plan.Count, $testCaseId, $queueLabel, $shipId,
+        $(if ($modShipId -ne $shipId) { " (MODIFY uses $modShipId)" } else { '' }),
+        $(if (-not $family.IsDefault) { "  [$($family.Name)]" } else { '' })) -ForegroundColor White
 
     for ($mi = 0; $mi -lt $messages.Count; $mi++) {
         $msg = $messages[$mi]
@@ -315,11 +387,12 @@ for ($pi = 0; $pi -lt $plan.Count; $pi++) {
         $tokenMap = @{ SHIPMENT_ID = $msg.ShipId; SCENARIO_ID = $sid }
 
         $built = New-RecordFromBaseline -Baseline $msg.Baseline -FieldPairs $msg.Pairs `
-                    -TokenMap $tokenMap -AllowInvalidDates $allowInvalid
+                    -TokenMap $tokenMap -AllowInvalidDates $allowInvalid -FieldMap $famMap -Family $family
 
-        $xml = New-EnvelopeXml -Template $template `
-                -SenderId ([string]$cfg.envelope.senderId) -DestinationId ([string]$cfg.envelope.destinationId) `
-                -Action $msg.Action -Record $built.Record
+        # The envelope of the family: SenderID / DestinationID / Action
+        # around the record (SSM, WRS), or the record as the whole message
+        # (WMS - no PCSHeader, nothing escaped).
+        $xml = New-FamilyPayload -Family $family -Template $assets.Template -Action $msg.Action -Record $built.Record
 
         # The status is in the filename too: the same scenario now appears
         # once per status, and without it the four files differ only by an
@@ -339,7 +412,7 @@ for ($pi = 0; $pi -lt $plan.Count; $pi++) {
         if ($msg.MsgType -eq 'ADD') { $phase = 'ADD' }
         elseif ($s.SetupActions -contains $msg.MsgType) { $phase = 'SETUP' }
         $envelopeAction = 'MODIFY'
-        if ($msg.Action -ceq [string]$cfg.envelope.actionAdd) { $envelopeAction = 'ADD' }
+        if ($msg.Action -ceq [string]$family.ActionAdd) { $envelopeAction = 'ADD' }
 
         $manifest += [pscustomobject]@{
             RunId             = $RunId
@@ -361,6 +434,7 @@ for ($pi = 0; $pi -lt $plan.Count; $pi++) {
             ActionSequence    = ($s.ActionSequence -join ';')
             Phase             = $phase
             EnvelopeAction    = $envelopeAction
+            Family            = $family.Name
         }
         $tag = ''
         if ($phase -eq 'SETUP') { $tag = '  (setup - sent with the ADD, before the status push)' }

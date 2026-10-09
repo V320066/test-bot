@@ -343,16 +343,72 @@ $loadIdMap = @{}
 $loadIdReader = $null; $statusReader = $null; $carrierReader = $null
 $factsReader = $null; $legsReader = $null; $legDetailsReader = $null
 $readers = $null
+
+# MESSAGE FAMILIES (2026-10-06): a manifest row's Family column (blank =
+# SSM) says how the TMS keys its shipment (S<id>_1_1 / W<id>_1 / R14<id>)
+# where its ADD lands (PLANNED for SSM, OPEN for WRS / WMS - the rung the
+# push walks up from, Set-ShipmentStatus -FromStatus, 2026-10-08) and
+# whether the case is PUSHED at all (statusPush false = only VERIFIED where
+# the ADD landed, Set-ShipmentStatus -VerifyOnly). Each non-SSM family gets
+# its own reader set over the same database with its own key format, built
+# up front with the SSM set.
+$script:familyInfo = @{}
+function Get-RowFamilyInfo { param($Row)
+    $n = Get-RowFamily $Row
+    if (-not $script:familyInfo.ContainsKey($n)) { $script:familyInfo[$n] = Get-HarnessFamily -Config $cfg -Name $n -HarnessRoot $PSScriptRoot }
+    return $script:familyInfo[$n]
+}
+$readersByFamily = @{}
+function Get-FamilyReaders { param($Row)
+    # The reader set for a row's family: the run's SSM set, or the family's
+    # own (same database, that family's shipmentKeyFormat); $null reader-less.
+    $n = Get-RowFamily $Row
+    if ($n -eq 'SSM') { return $readers }
+    if ($readersByFamily.ContainsKey($n)) { return $readersByFamily[$n] }
+    return $null
+}
+function Test-RowPushed { param($Row)
+    # Is this case driven by a status call at all? SSM: yes (PLANNED aside);
+    # a statusPush=false family: never - verified where its ADD landed.
+    return [bool](Get-RowFamilyInfo $Row).StatusPush
+}
+function Get-RowLandsAt { param($Row)
+    # Where this case's ADD leaves the load (the family's addLandsAt: SSM
+    # PLANNED, WRS / WMS OPEN) - the status that needs no call, and the rung
+    # the push walks up from (Set-ShipmentStatus -FromStatus, 2026-10-08).
+    return [string](Get-RowFamilyInfo $Row).AddLandsAt
+}
+function Get-RowCarrierCode { param($Row)
+    # A carrier the family STATES for its pushes (config.families.<name>.
+    # statusApi.carrierCode - WMS NFIL, owner 2026-10-08); '' for SSM / WRS,
+    # whose carrier is read from the load. Handed to Set-ShipmentStatus
+    # -CarrierCode on both push paths; only the accept carries it.
+    return [string](Get-RowFamilyInfo $Row).CarrierCode
+}
+function Test-RowNeedsCall { param($Row)
+    # A pushed family's case at any status but its landing one.
+    if (-not (Test-RowPushed $Row)) { return $false }
+    $s = ([string](Get-RowValue $Row 'Status')).Trim().ToUpper()
+    return ($s -ne '' -and $s -ne (Get-RowLandsAt $Row))
+}
+$manifestFamilies = @($manifestAll | ForEach-Object { Get-RowFamily $_ } | Sort-Object -Unique)
 if ($wantsStatus -and -not $SkipStatusPush -and -not $DryRun) {
     $statusSettings = Get-StatusApiSettings -Config $cfg
     Write-Host "  status : pushing to required_status via $($statusSettings.Environment) [$($statusSettings.Protocol)] ($($statusSettings.BaseUrl))" -ForegroundColor Cyan
+    $otherFams = @($manifestFamilies | Where-Object { $_ -ne 'SSM' } | ForEach-Object { Get-HarnessFamily -Config $cfg -Name $_ -HarnessRoot $PSScriptRoot })
+    foreach ($nf in $otherFams) {
+        if ($nf.StatusPush) { Write-Host "  family : $($nf.Name) - the ADD lands at $($nf.AddLandsAt); pushed from there ($(@(Get-StatusTransitionPlan -TargetStatus 'TENDER_ACCEPTED' -FromStatus $nf.AddLandsAt) -join ', ') for TENDER_ACCEPTED), then the MODIFY" -ForegroundColor Cyan }
+        else { Write-Host "  family : $($nf.Name) - the ADD lands at $($nf.AddLandsAt), nothing is pushed; verified there, then the MODIFY" -ForegroundColor Cyan }
+    }
     # The status API secret, resolved BEFORE the first message for the same
     # reason the database password is: a prompt must never land in the
     # middle of a run (and in the UI's runspace there is no console to
     # prompt on - run-20261005 died at the first OPEN push, 180 s and 12
     # ADDs in, because no APIM key was stored). Not resolvable here = the
     # run stops now, with nothing sent and the exact command to fix it.
-    $needsCall = @($manifest | Where-Object { ([string](Get-RowValue $_ 'Status')).Trim().ToUpper() -notin @('', 'PLANNED') }).Count
+    # A case of a never-pushed family, or one at the status its ADD lands on
+    # (PLANNED for SSM, OPEN for WRS / WMS), needs no call and no secret.
+    $needsCall = @($manifest | Where-Object { Test-RowNeedsCall $_ }).Count
     if ($needsCall -gt 0 -and -not $StatusToken -and -not (Test-StatusApiTokenAvailable -Settings $statusSettings)) {
         $tgt = Get-StatusApiCredentialTarget -Settings $statusSettings
         $what = 'Basic auth token'; if ($statusSettings.Protocol -eq 'json') { $what = 'subscription key' }
@@ -370,6 +426,16 @@ if ($wantsStatus -and -not $SkipStatusPush -and -not $DryRun) {
         $loadIdReader = $readers.LoadIdReader; $statusReader = $readers.StatusReader; $carrierReader = $readers.CarrierReader
         $factsReader = $readers.FactsReader; $legsReader = $readers.LegsReader; $legDetailsReader = $readers.LegDetailsReader
         Write-Host "  loaddb : $($readers.Description)" -ForegroundColor Cyan
+        # One reader set per non-SSM family in the run: the same database,
+        # the family's own key; the password the SSM set resolved, so no
+        # second prompt. Built here, before the first message.
+        foreach ($fn in @($manifestFamilies | Where-Object { $_ -ne 'SSM' })) {
+            try {
+                $fcfg = Resolve-HarnessConfigForFamily -Config $cfg -Family $fn
+                $readersByFamily[$fn] = New-LoadDbReaders -Config $fcfg -HarnessRoot $PSScriptRoot -Password (Get-LoadDbReaderSecret -Id $readers.Id)
+                Write-Host "  loaddb : family $fn - $($readersByFamily[$fn].Description)" -ForegroundColor Cyan
+            } catch { Write-Host "  loaddb : family $fn NOT USABLE - $($_.Exception.Message)" -ForegroundColor Yellow }
+        }
     } else {
         Write-Host '  loaddb : none - every status push will report UNVERIFIED and its MODIFY will be skipped' -ForegroundColor Yellow
     }
@@ -617,6 +683,31 @@ function Get-QueueSettleFloor {
     return $best
 }
 
+function Get-FamilySettleSeconds {
+    # timing.<Key> maps a message FAMILY name (config.families; SSM for the
+    # default; keys starting with _ are notes) to seconds. Returns the
+    # largest value among $Families and the family that set it; Seconds 0
+    # when none applies. Owner, 2026-10-08: "after modify sent in non
+    # modify ssm wait for 250 secs then generate report" -
+    # timing.afterLastModifySettleByFamily.
+    param([Parameter(Mandatory = $true)][string]$Key, [string[]]$Families = @())
+    $best = @{ Seconds = 0; Family = '' }
+    $tp = $cfg.PSObject.Properties['timing']
+    if (-not ($tp -and $tp.Value -and $tp.Value.PSObject.Properties[$Key])) { return $best }
+    $map = $tp.Value.$Key
+    if ($null -eq $map) { return $best }
+    foreach ($f in @($Families | Where-Object { $_ } | Sort-Object -Unique)) {
+        foreach ($p in $map.PSObject.Properties) {
+            if ($p.Name -like '_*') { continue }
+            if ([string]$p.Name -ine [string]$f) { continue }
+            $secs = 0
+            try { $secs = [int]$p.Value } catch { $secs = 0 }
+            if ($secs -gt $best.Seconds) { $best = @{ Seconds = $secs; Family = [string]$p.Name } }
+        }
+    }
+    return $best
+}
+
 function Test-SingleTestRun {
     # ONE test case in the whole manifest (one scenario at one status - the
     # UI's Single test mode). Everything else is a regression run.
@@ -679,9 +770,12 @@ function Get-SetupGapSeconds {
 function Read-StatusName {
     # One read of the load's status by shipment number, decoded by name.
     # NOT FOUND when the shipment is not on the TMS side; UNVERIFIED when the
-    # read itself failed (the reason goes into Notes, verbatim).
-    param([string]$Ship)
-    return (Read-ShipmentStatusName -ShipmentNumber $Ship -Settings $statusSettings -StatusReader $statusReader)
+    # read itself failed (the reason goes into Notes, verbatim). -Row picks
+    # the family's reader set (its key format); absent = the SSM set.
+    param([string]$Ship, $Row)
+    $sr = $statusReader
+    if ($Row) { $fr = Get-FamilyReaders $Row; if ($fr) { $sr = $fr.StatusReader } else { $sr = $null } }
+    return (Read-ShipmentStatusName -ShipmentNumber $Ship -Settings $statusSettings -StatusReader $sr)
 }
 
 # The "Changes" cells (owner, 2026-09-30: "add rows in the result doc of
@@ -703,18 +797,31 @@ function Get-CaseChangeLabels {
         $groups = @()
         if ($readers -and $readers.Settings -and $readers.Settings.PSObject.Properties['ChangeFacts']) { $groups = @($readers.Settings.ChangeFacts) }
         if ($groups.Count -gt 0) {
-            if (-not $script:changeFieldMap) { $script:changeFieldMap = Import-HarnessFieldMap -Path (Join-Path $PSScriptRoot 'fieldmap.csv') }
+            # The row's family's map, baseline and record extraction
+            # (2026-10-06): a group whose fields the family's map does not
+            # name simply never matches - the WRS record shares the origin /
+            # destination / date / alc names, the WMS message none.
+            $fam = Get-RowFamilyInfo $Row
+            $changeMap = $null; $baseline = ''
+            if ($fam.IsDefault) {
+                if (-not $script:changeFieldMap) { $script:changeFieldMap = Import-HarnessFieldMap -Path (Join-Path $PSScriptRoot 'fieldmap.csv') }
+                $changeMap = $script:changeFieldMap
+                $basePath = Join-Path $PSScriptRoot 'templates\record-baseline.txt'
+                if (Test-Path $basePath) { $baseline = [System.IO.File]::ReadAllText($basePath) }
+            } else {
+                $fa = Get-HarnessFamilyAssets -Family $fam -Config $cfg
+                $changeMap = $fa.FieldMap
+                $baseline = [string]$fa.Baselines.Modify
+            }
             $recs = @()
             foreach ($m in @($manifestAll | Where-Object { ('{0}|{1}|{2}' -f $_.ScenarioId, (Get-RowValue $_ 'Status'), $_.Queue) -eq $key } | Sort-Object { [int]$_.Seq })) {
                 $p = Join-Path $dir ([string]$m.File)
-                if (Test-Path $p) { $recs += [string](Get-PayloadRecord -PayloadText ([System.IO.File]::ReadAllText($p))) }
+                if (Test-Path $p) { $recs += [string](Get-FamilyPayloadRecord -Family $fam -PayloadText ([System.IO.File]::ReadAllText($p))) }
             }
             # A one-message case (the MODIFY-only row) is compared with the
             # baseline record, so it too says what it sets.
-            $baseline = ''
-            $basePath = Join-Path $PSScriptRoot 'templates\record-baseline.txt'
-            if ($recs.Count -eq 1 -and (Test-Path $basePath)) { $baseline = [System.IO.File]::ReadAllText($basePath) }
-            $labels = @(Get-CaseChangeGroups -Records $recs -FieldMap $script:changeFieldMap -ChangeFacts $groups -Baseline $baseline)
+            if ($recs.Count -ne 1) { $baseline = '' }
+            $labels = @(Get-CaseChangeGroups -Records $recs -FieldMap $changeMap -ChangeFacts $groups -Baseline $baseline)
         }
     } catch { $labels = @() }
     $script:caseChangeGroups[$key] = $labels
@@ -737,9 +844,13 @@ function Write-CaseOutcome {
     $sres = $Result
     # What TMS made of the load now that it is at its status: carrier,
     # service (the 'service id' the owner reads in TMS), stops, legs. Read
-    # once, recorded, never judged; blank without the facts queries.
+    # once, recorded, never judged; blank without the facts queries. Through
+    # the row's family's readers (its key format).
+    $fr = Get-FamilyReaders $Row
+    $frFacts = $null; $frLegs = $null; $frLegDetails = $null
+    if ($fr) { $frFacts = $fr.FactsReader; $frLegs = $fr.LegsReader; $frLegDetails = $fr.LegDetailsReader }
     $facts = Read-LoadFacts -ShipmentNumber $ship -SystemLoadId ([string]$sres.SystemLoadId) `
-                 -FactsReader $factsReader -LegsReader $legsReader -LegDetailsReader $legDetailsReader
+                 -FactsReader $frFacts -LegsReader $frLegs -LegDetailsReader $frLegDetails
     # And what this case CHANGES, as TMS holds it now - only its own groups.
     $changeFacts = @(); if ($readers -and $readers.Settings.PSObject.Properties['ChangeFacts']) { $changeFacts = @($readers.Settings.ChangeFacts) }
     $changes = Format-ChangeFacts -Facts $facts -Groups (Get-CaseChangeLabels $Row) -ChangeFacts $changeFacts
@@ -769,10 +880,12 @@ function Write-CaseOutcome {
     # regression Notes and on screen, never into Error.
     $pushNote = ''
     if ($sres.PSObject.Properties['Note'] -and $sres.Note) { $pushNote = [string]$sres.Note; $notes += "push: $pushNote" }
+    $verb = 'pushed to'
+    if (-not (Test-RowPushed $Row)) { $verb = 'verified at' }
     if ($sres.Ok) {
         $noteSuffix = ''
         if ($pushNote) { $noteSuffix = " - $pushNote" }
-        Write-Host ("  {0,-34} pushed to {1}: reached {2} (load {3}){4}" -f $tcId, $required, $reached, $sres.SystemLoadId, $noteSuffix) -ForegroundColor Green
+        Write-Host ("  {0,-34} {5} {1}: reached {2} (load {3}){4}" -f $tcId, $required, $reached, $sres.SystemLoadId, $noteSuffix, $verb) -ForegroundColor Green
     } else {
         # Not fatal to the run: this case is failed and its MODIFY
         # will be skipped, while the other cases carry on.
@@ -780,7 +893,7 @@ function Write-CaseOutcome {
         if ($script:statusApiMismatch -and $why -notlike 'not pushed:*') { $why += " | pushed to a TMS that does not hold this load - see the STATUS PUSHES WILL NOT WORK line under the header (config.statusApi.byQueue)" }
         $statusBlocked[$sideKey] = $why
         $notes += "push: $why"
-        Write-Host ("  {0,-34} pushed to {1}: FAILED - {2}" -f $tcId, $required, $sres.Error) -ForegroundColor Red
+        Write-Host ("  {0,-34} {3} {1}: FAILED - {2}" -f $tcId, $required, $sres.Error, $verb) -ForegroundColor Red
         $script:pushFailed++
     }
     return @{
@@ -804,9 +917,10 @@ function Get-KnownLoadId {
     }
     $ship = [string]$Row.LegacyShipNum
     if ($loadIdMap.ContainsKey($ship)) { return [string]$loadIdMap[$ship] }
-    if (-not $loadIdReader) { return '' }
+    $fr = Get-FamilyReaders $Row
+    if (-not $fr -or -not $fr.LoadIdReader) { return '' }
     try {
-        $ids = @(& $loadIdReader $ship | Where-Object { "$_" -ne '' })
+        $ids = @(& $fr.LoadIdReader $ship | Where-Object { "$_" -ne '' })
         if ($ids.Count -eq 1) { return [string]$ids[0] }
     } catch { }
     return ''
@@ -829,10 +943,18 @@ $cfg = Import-HarnessConfig -Path $ConfigPath
 # the main thread resolved them (2026-10-05: the WM queue's JSON endpoint).
 if ($Queue) { $cfg = Resolve-HarnessConfigForQueue -Config $cfg -Queue $Queue }
 $settings = Get-StatusApiSettings -Config $cfg
-$readers = $null
-$loadIdReader = $null; $statusReader = $null; $carrierReader = $null
-try { $readers = New-LoadDbReaders -Config $cfg -HarnessRoot $RepoRoot -Password $LoadDbPassword } catch { $readers = $null }
-if ($readers) { $loadIdReader = $readers.LoadIdReader; $statusReader = $readers.StatusReader; $carrierReader = $readers.CarrierReader }
+# One reader set per message family (2026-10-06): the family's key format
+# over the same database. Built on first use; closed together.
+$readerSets = @{}
+function Get-WorkerReaders { param([string]$Family)
+    $n = $Family; if (-not $n) { $n = 'SSM' }
+    if (-not $readerSets.ContainsKey($n)) {
+        $fcfg = $cfg
+        if ($n -ne 'SSM') { $fcfg = Resolve-HarnessConfigForFamily -Config $cfg -Family $n }
+        try { $readerSets[$n] = New-LoadDbReaders -Config $fcfg -HarnessRoot $RepoRoot -Password $LoadDbPassword } catch { $readerSets[$n] = $null }
+    }
+    return $readerSets[$n]
+}
 try {
     while ($true) {
         if ($Sync['Cancel']['Cancelled']) { break }
@@ -843,20 +965,25 @@ try {
         if ($null -eq $item) { break }
         $out = @{ Index = [int]$item.Index; AfterAddName = ''; AfterAddError = ''; Result = $null; Error = ''; Worker = $WorkerIndex }
         try {
+            $readers = Get-WorkerReaders ([string]$item.Family)
+            $loadIdReader = $null; $statusReader = $null; $carrierReader = $null
+            if ($readers) { $loadIdReader = $readers.LoadIdReader; $statusReader = $readers.StatusReader; $carrierReader = $readers.CarrierReader }
             $after = Read-ShipmentStatusName -ShipmentNumber ([string]$item.Ship) -Settings $settings -StatusReader $statusReader
             $out.AfterAddName = [string]$after.Name; $out.AfterAddError = [string]$after.Error
             $known = ''
             if ($LoadIdMap -and $LoadIdMap.ContainsKey([string]$item.Ship)) { $known = [string]$LoadIdMap[[string]$item.Ship] }
+            $from = [string]$item.FromStatus; if (-not $from) { $from = 'PLANNED' }
             $out.Result = Set-ShipmentStatus -ShipmentNumber ([string]$item.Ship) -TargetStatus ([string]$item.Required) `
                             -Settings $settings -SystemLoadId $known -Token $Token -Config $cfg `
-                            -LoadIdReader $loadIdReader -StatusReader $statusReader -CarrierReader $carrierReader
+                            -LoadIdReader $loadIdReader -StatusReader $statusReader -CarrierReader $carrierReader `
+                            -VerifyOnly:([bool]$item.VerifyOnly) -FromStatus $from -CarrierCode ([string]$item.CarrierCode)
         } catch {
             $out.Error = "$($_.Exception.Message)"
         }
         $Sync['Results'].Enqueue($out)
     }
 } finally {
-    if ($readers) { Close-LoadDbReaders -Readers $readers }
+    foreach ($rs in @($readerSets.Values)) { if ($rs) { Close-LoadDbReaders -Readers $rs } }
 }
 '@
 
@@ -874,7 +1001,9 @@ function Invoke-ParallelStatusPush {
     if (-not $cancel) { $cancel = [hashtable]::Synchronized(@{ Cancelled = $false }) }
     $work = [System.Collections.Queue]::Synchronized((New-Object System.Collections.Queue))
     for ($i = 0; $i -lt $Rows.Count; $i++) {
-        $work.Enqueue(@{ Index = $i; Ship = [string]$Rows[$i].LegacyShipNum; Required = (Get-RowValue $Rows[$i] 'Status') })
+        $work.Enqueue(@{ Index = $i; Ship = [string]$Rows[$i].LegacyShipNum; Required = (Get-RowValue $Rows[$i] 'Status')
+                         Family = (Get-RowFamily $Rows[$i]); VerifyOnly = (-not (Test-RowPushed $Rows[$i]))
+                         FromStatus = (Get-RowLandsAt $Rows[$i]); CarrierCode = (Get-RowCarrierCode $Rows[$i]) })
     }
     $results = [System.Collections.Queue]::Synchronized((New-Object System.Collections.Queue))
     $sync = [hashtable]::Synchronized(@{ Work = $work; Results = $results; Cancel = $cancel })
@@ -1160,26 +1289,35 @@ if (-not $cancelled -and $statusSettings -and $adds.Count -gt 0) {
                 if (-not $tcId) { $tcId = Get-TestCaseId -ScenarioId ([string]$row.ScenarioId) -Status $required }
 
                 # 1. Where did the ADD leave it? (Normally PLANNED. Recorded as read.)
-                $afterAdd = Read-StatusName -Ship $ship
+                $afterAdd = Read-StatusName -Ship $ship -Row $row
                 Write-Host ("  {0,-34} ship {1}  after ADD: {2}" -f $tcId, $ship, $afterAdd.Name) -ForegroundColor DarkGray
 
                 # 2. Push to the case's status and verify in the load database.
+                #    The walk starts where the family's ADD lands (SSM
+                #    PLANNED; WRS / WMS OPEN, climbing through setLoadToPlanned
+                #    first - 2026-10-08). A never-pushed family (statusPush
+                #    false) is only VERIFIED at that status - no call.
                 $known = ''
                 if ($loadIdMap.ContainsKey($ship)) { $known = $loadIdMap[$ship] }
-                if ($script:statusApiMismatch -and $required.ToUpper() -ne 'PLANNED') {
+                $pushed = Test-RowPushed $row
+                $fr = Get-FamilyReaders $row
+                $rLoadId = $null; $rStatus = $null; $rCarrier = $null
+                if ($fr) { $rLoadId = $fr.LoadIdReader; $rStatus = $fr.StatusReader; $rCarrier = $fr.CarrierReader }
+                if ($script:statusApiMismatch -and (Test-RowNeedsCall $row)) {
                     # FAIL FAST (2026-09-30, runs 170417 / 171821): a status
                     # that needs a call would go to a TMS that does not hold
                     # this load - 2xx, nothing moves, 120 s of polling for
                     # nothing. Record the load id and the reason and move on;
                     # PLANNED needs no call and is still verified below.
                     $lid = $known
-                    if (-not $lid -and $loadIdReader) { try { $ids = @(& $loadIdReader $ship | Where-Object { "$_" -ne '' }); if ($ids.Count -eq 1) { $lid = [string]$ids[0] } } catch { } }
+                    if (-not $lid -and $rLoadId) { try { $ids = @(& $rLoadId $ship | Where-Object { "$_" -ne '' }); if ($ids.Count -eq 1) { $lid = [string]$ids[0] } } catch { } }
                     $sres = [pscustomobject]@{ SystemLoadId = $lid; StatusReached = 'NOT PUSHED'; Ok = $false; ElapsedMs = 0
                                                Error = "not pushed: $script:statusApiMismatch" }
                 } else {
                     $sres = Set-ShipmentStatus -ShipmentNumber $ship -TargetStatus $required `
                                 -Settings $statusSettings -SystemLoadId $known -Token $StatusToken -Config $cfg `
-                                -LoadIdReader $loadIdReader -StatusReader $statusReader -CarrierReader $carrierReader
+                                -LoadIdReader $rLoadId -StatusReader $rStatus -CarrierReader $rCarrier `
+                                -VerifyOnly:(-not $pushed) -FromStatus (Get-RowLandsAt $row) -CarrierCode (Get-RowCarrierCode $row)
                 }
                 $lastCaseCalled = [bool]($sres -and $sres.PSObject.Properties['Calls'] -and @($sres.Calls).Count -gt 0)
                 $regressionRows += (Write-CaseOutcome -Row $row -AfterAdd $afterAdd -Result $sres)
@@ -1341,6 +1479,15 @@ if (-not $cancelled -and $statusSettings -and $closedNow.Count -gt 0 -and $statu
     # A single test case: 60 s after the MODIFY stage (owner, 2026-09-29).
     $oneCase = Get-SingleTestSettleSeconds
     if ($oneCase -ge 0) { $settle = $oneCase; $settleKey = 'timing.singleTestSettleSeconds - this run is a single test case' }
+    # A message FAMILY's own wait (owner, 2026-10-08: "after modify sent in
+    # non modify ssm wait for 250 secs then generate report"):
+    # timing.afterLastModifySettleByFamily, family -> seconds, REPLACES
+    # whatever the rules above chose for a run whose closed cases belong to
+    # that family (WRS / WMS: 250), single test and matrix alike - the
+    # report follows the status read this wait precedes. The floors below
+    # still only raise it. SSM is not listed and keeps the waits above.
+    $byF = Get-FamilySettleSeconds -Key 'afterLastModifySettleByFamily' -Families @($closedNow | ForEach-Object { Get-RowFamily $_ })
+    if ($byF.Seconds -gt 0) { $settle = $byF.Seconds; $settleKey = "timing.afterLastModifySettleByFamily - $($byF.Seconds)s after the last MODIFY of a $($byF.Family) case, before the status read and the report" }
     # Regression runs: no stage wait under 150 s (owner, 2026-09-30).
     $floorR = Get-RegressionFloorSeconds
     if ($floorR -gt $settle) { $settle = $floorR; $settleKey = "timing.regressionMinimumSeconds - no regression stage wait under ${floorR}s" }
@@ -1372,14 +1519,18 @@ if (-not $cancelled -and $statusSettings -and $closedNow.Count -gt 0 -and $statu
         $tcId = (Get-RowValue $row 'TestCaseId')
         if (-not $tcId) { $tcId = Get-TestCaseId -ScenarioId ([string]$row.ScenarioId) -Status $required }
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $after = Read-StatusName -Ship $ship
+        $after = Read-StatusName -Ship $ship -Row $row
         $sw.Stop()
         $changed = ($required -ne '' -and $after.Name -ne $required.ToUpper())
         # What TMS made of the load after the MODIFYs - the same four facts
         # as after the push, so the two can be read side by side: the
         # service it was re-rated to, and whether a second leg exists.
+        # Through the row's family's readers (its key format).
+        $fr = Get-FamilyReaders $row
+        $frFacts = $null; $frLegs = $null; $frLegDetails = $null
+        if ($fr) { $frFacts = $fr.FactsReader; $frLegs = $fr.LegsReader; $frLegDetails = $fr.LegDetailsReader }
         $facts = Read-LoadFacts -ShipmentNumber $ship -SystemLoadId (Get-KnownLoadId $row) `
-                     -FactsReader $factsReader -LegsReader $legsReader -LegDetailsReader $legDetailsReader
+                     -FactsReader $frFacts -LegsReader $frLegs -LegDetailsReader $frLegDetails
         # The same "what changed" groups as after the push, read now.
         $changeFacts = @(); if ($readers -and $readers.Settings.PSObject.Properties['ChangeFacts']) { $changeFacts = @($readers.Settings.ChangeFacts) }
         $changes = Format-ChangeFacts -Facts $facts -Groups (Get-CaseChangeLabels $row) -ChangeFacts $changeFacts
@@ -1432,4 +1583,5 @@ if ($cancelled) { Write-Host "Run CANCELLED after $($script:sent) message(s). Re
 if ($script:failed -gt 0) { throw "$($script:failed) message(s) failed - see $runlogPath" }
 } finally {
     if ($readers) { Close-LoadDbReaders -Readers $readers }
+    foreach ($rs in @($readersByFamily.Values)) { if ($rs) { Close-LoadDbReaders -Readers $rs } }
 }

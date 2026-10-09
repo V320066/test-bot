@@ -1,0 +1,24 @@
+field,offset,length,justify,pad,verified,kind,notes
+BREWERY_CODE_CTL,118,4,L,,YES,,"ControlData BreweryCode (GRAN). The WMS message has no <Data>: the WHOLE 860-char MessageData XML is the record and its fixed-width attribute VALUES are the fields - offsets are 1-based into the message text (owner's export, 2026-10-06)"
+FILLER_SPACE_27,139,27,L,,YES,,FillerSpace27 - 27 spaces
+INTERFACE_INSTANCE,187,50,L,,YES,,"InterfaceInstance (IF179[MCA(GRAN)-SMT(CORP)] space-padded to 50)"
+INTERFACE_RUN_MODE,257,1,L,,YES,,InterfaceRunMode (O)
+INTERFACE_RUN_TIMESTAMP,283,20,L,,YES,,"InterfaceRunTimeStamp (MM-dd-yyyy-HH:mm:ss plus a space) - the export's own stamp, copied verbatim"
+ORIGINAL_RUN_ID,320,8,R,0,YES,,OriginalRunId (00000000)
+RUN_PARAMETER,344,50,L,,YES,,"RunParameter (GRAN 12089633 space-padded to 50) - the second token is NOT the shipment key (no SHPM_T row carries it; the RMRKey is the key)"
+BREWERY_CODE,443,4,L,,YES,,"RMRLoadDetails BreweryCode (BLDV since the owner's replacement payload of 2026-10-08; GRAN before) - the brewery's prefix (14 for BLDV, 90 for GRAN, 7 for JKSV) is what the TMS puts between the R and the RMRKey in SHPM_T.SHPM_NUM (R14299417 for the new payload's 299417, probed 2026-10-08), so config.families.WMS.loadDatabase.shipmentKeyFormat is R14{SHIPMENT_ID} and holds for BLDV exports only"
+DESTINATION,462,5,R,0,YES,,Destination (52400) - lands in SHPM_T.TO_SHPG_LOC_CD
+DESTINATION_CITY,486,35,L,,YES,,DestinationCity space-padded to 35
+DESTINATION_NAME,540,35,L,,YES,,DestinationName space-padded to 35
+DESTINATION_STATE,595,2,L,,YES,,DestinationState (MO)
+FROM_CODE,609,3,L,,YES,,FromCode (235)
+ORIGIN,622,5,R,0,YES,,Origin (21200) - lands in SHPM_T.FRM_SHPG_LOC_CD... as the brewery code GRAN on the probed row; copied from the sheet
+RMR_KEY,637,7,L,,YES,,"RMRKey - the 6-digit shipment number followed by ONE space (639829 ); the harness stamps its 6-digit id here (owner, 2026-10-06: 'in wms test case the RMR key is the 6 digit shipment number'). Stored as SHPM_T.SHPM_NUM = R<brewery prefix><6 digits>: R14299417 for the BLDV payload (probed 2026-10-08), R90639829 for the earlier GRAN one (2026-10-06)"
+REQUEST_DATE,659,8,L,,YES,date:ddMMyyyy,"RequestDate - DAY-MONTH-YEAR (02092026 = 2 Sep 2026: the probed row's FRM_DLVY_DTT), unlike the SSM / WRS records. The import tool keeps its day offset from ShipDate as TODAY+n|ddMMyyyy"
+REQUEST_TIME,682,4,L,,YES,,RequestTime HHmm (0800)
+REQUESTED_BY,701,20,L,,YES,,RequestedBy - 20 spaces in the export
+SMT_STATUS,734,10,L,,YES,,"SMTStatus - NEW on the ADD, MODIFIED on the MODIFY: this message has no <Action>, so this attribute IS the action (config.families.WMS.actionField); Test-Payload checks it per message kind"
+SCHEDULED_DATE,761,8,L,,YES,date:ddMMyyyy,"ScheduledDate ddMMyyyy (01092026 -> 01102026 on the PickUp Change_WMS MODIFY: a month later) - lands in FRM_PKUP_DTT on the probed row"
+SCHEDULED_TIME,786,4,L,,YES,,ScheduledTime HHmm (0800 -> 1000 on the PickUp Change_WMS MODIFY)
+SHIP_DATE,802,8,L,,YES,date:ddMMyyyy,ShipDate ddMMyyyy (01092026) - the anchor the import tool measures the other dates from (TODAY)
+SHIP_TIME,822,4,L,,YES,,ShipTime HHmm (0800)
