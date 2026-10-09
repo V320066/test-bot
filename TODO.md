@@ -165,6 +165,13 @@ false`, OPEN only); the owner wants the matrix there too.
   `-MsgTypes ADD -Resume` to push - the ladder makes the re-push
   idempotent). Also seen again: S02 / S03 @TENDER_ACCEPTED (the lane
   changes) fell back to OPEN after their MODIFY, as on 212802.
+  **PARKED by the owner (2026-10-09: "the wrs is working and only wms is
+  not working - we will work on that later")**: WRS is accepted as
+  working; the WMS planning question waits for the owner. Until then a
+  non-SSM matrix run carries the three failing WMS cases (PLANNED,
+  TENDERED, TENDER_ACCEPTED - OPEN passes); to leave them out, set the
+  WMS row's `enabled` to N on the `Modify Nonssm` sheet and regenerate -
+  never by hand in the CSV (tests/16).
 
 **Not done / still owed:** (1) ~~the first LIVE walk from OPEN~~ - DONE
 by the owner the same evening: `run-20261008-212802`, 16 WRS cases, all
