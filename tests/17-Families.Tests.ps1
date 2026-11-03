@@ -25,6 +25,10 @@ $script:TestConfig17 = New-TestConfig -Name 'testconfig-17.json' -Mutate {
     $c.families.WMS.baseline = $wmsFixture
     $c.statusApi.verify.timeoutSeconds = 1
     $c.statusApi.verify.pollIntervalSeconds = 0
+    # The SOAP planning operation unnamed (2026-11-02): the refusals below
+    # are about a status API that cannot plan a load, whatever config.json
+    # carries once the name has been probed.
+    $c.statusApi.operations.setLoadToPlanned.operationName = ''
 }
 $cfg17 = Import-HarnessConfig -Path $script:TestConfig17
 
@@ -99,8 +103,8 @@ It 'Resolve-HarnessConfigForFamily swaps the TMS key: W<id>_1 for WRS, R14<id> f
     Assert-Equal 'R14800001' (ConvertTo-LoadDbShipmentKey -Settings $wmsSet -ShipmentNumber '800001')
     Assert-Equal '^(_\d+)?$' $wmsSet.LegsRowPattern 'a WMS row is its key'
     # The queue resolution still comes first: the family only touches the key.
-    $both = Resolve-HarnessConfigForFamily -Config (Resolve-HarnessConfigForQueue -Config $real -Queue 'PCS.WM.I2.PAYLOAD') -Family 'WRS'
-    Assert-Equal 'sqlserver' $both.loadDatabase.type 'the WM queue''s database'
+    $both = Resolve-HarnessConfigForFamily -Config (Resolve-HarnessConfigForQueue -Config $real -Queue (Get-AzureQueuePair).Azure) -Family 'WRS'
+    Assert-Equal 'sqlserver' $both.loadDatabase.type 'the Azure queue''s database (whichever WM-side queue carries AZURE_TMS today)'
     Assert-Equal 'W{SHIPMENT_ID}_1' $both.loadDatabase.shipmentKeyFormat 'with the WRS key'
     Assert-True ([object]::ReferenceEquals($real, (Resolve-HarnessConfigForFamily -Config $real -Family ''))) 'SSM returns the original object'
 }
@@ -354,6 +358,80 @@ It 'Send-Payloads pushes a family up from where its ADD landed (OPEN) and gates 
     $blocked = @{ 'W01_WEIGHT|OPEN|PCS.WM.I2.PAYLOAD' = 'shipment 28000001 reached PLANNED instead of OPEN' }
     $d = Get-StatusSkipDecision -MsgType 'MODIFY' -SideKey 'W01_WEIGHT|OPEN|PCS.WM.I2.PAYLOAD' -Blocked $blocked
     Assert-True $d.Skip 'a case not found at OPEN after its ADD has its MODIFY withheld, like a failed push'
+}
+
+It 'Send-Payloads refuses BEFORE its first ADD a run whose pushes need a call this queue''s status API cannot make (setLoadToPlanned on the SOAP side), naming the queue that can' {
+    # run-20261013-144723: four WRS cases went to the SOAP-side queue (the
+    # Queue box stood on WM while the Azure JSON API was on ASB); the ADDs
+    # went out, 150 s passed, and 3 of 4 pushes failed by name at
+    # "setLoadToPlanned has no SOAP envelope". Decidable from config before
+    # anything is sent - like the missing secret.
+    # Three configs: SOAP everywhere (the test default - no byQueue); the
+    # Azure JSON API on ASB through the shipped profile; the same on WM.
+    # All three with the SOAP planning operation UNNAMED (config.statusApi
+    # .operations.setLoadToPlanned, 2026-11-02) - the state these refusals
+    # exist for; with it named every queue can plan and nothing is refused.
+    $real = Get-Content -Path (Join-Path $RepoRoot 'config.json') -Raw | ConvertFrom-Json
+    $cfgJsonAsb = New-TestConfig -Name 'testconfig-17-json-asb.json' -Mutate {
+        param($c)
+        $c.statusApi.operations.setLoadToPlanned.operationName = ''
+        $c.families.WRS.baseline = $wrsFixture
+        $c.families.WMS.baseline = $wmsFixture
+        $c.routing | Add-Member -NotePropertyName 'queueProfiles' -NotePropertyValue ([pscustomobject]@{ 'PCS.WM.I2.PAYLOAD_ASB' = 'AZURE_TMS' }) -Force
+        $c.statusApi.byQueue = [pscustomobject]@{ 'AZURE_TMS' = $real.statusApi.byQueue.AZURE_TMS }
+    }
+    $cfgJsonWm = New-TestConfig -Name 'testconfig-17-json-wm.json' -Mutate {
+        param($c)
+        $c.statusApi.operations.setLoadToPlanned.operationName = ''
+        $c.families.WRS.baseline = $wrsFixture
+        $c.families.WMS.baseline = $wmsFixture
+        $c.routing | Add-Member -NotePropertyName 'queueProfiles' -NotePropertyValue ([pscustomobject]@{ 'PCS.WM.I2.PAYLOAD' = 'AZURE_TMS' }) -Force
+        $c.statusApi.byQueue = [pscustomobject]@{ 'AZURE_TMS' = $real.statusApi.byQueue.AZURE_TMS }
+    }
+    $csv = New-FamilyCsv 'refuse.csv' @($wrsRowAll)
+    $run = Join-Path $outRoot17 'run-17-refuse'
+    $wmWatermark = Join-Path $state17 'next_id_wrs.txt'
+    $before = (Get-Content $wmWatermark -Raw).Trim()
+    # 1. GENERATE refuses first - no id allocated, no run directory - when the case's queue cannot drive its walk.
+    $errG = ''
+    try { & $gen -ConfigPath $cfgJsonAsb -ScenarioCsv $csv -OutRoot $outRoot17 -StateDir $state17 -RunId 'run-17-refuse' -Queue WM -Statuses TENDERED 6>$null } catch { $errG = "$_" }
+    Assert-Match $errG "^this run's queue PCS\.WM\.I2\.PAYLOAD \(WM\) has the SOAP status API \(TS1\), which cannot make 1 of the calls the pushes need, so 1 case\(s\) could never reach their status\. No payload was written and no shipment id was allocated\." 'Generate: refused by name, before anything'
+    Assert-Match $errG 'setLoadToPlanned \(needed by W01_WEIGHT@TENDERED\): it is driven by the status API of: ASB = PCS\.WM\.I2\.PAYLOAD_ASB \[AZURE_TMS\] - generate the run with -Queue ASB \(the UI''s Queue box\)' 'the queue that can, by label, name and profile'
+    Assert-Match $errG 'or, if the queue manager has moved that route to WM, move the profile first: tools\\Swap-WmAsbQueues\.ps1 -Queue WM' 'and the swap, for the day the queue manager flips'
+    Assert-Equal $before ((Get-Content $wmWatermark -Raw).Trim()) 'the WRS watermark did not move'
+    Assert-True (-not (Test-Path (Join-Path $run 'manifest.csv'))) 'no manifest (the run folder itself is made before the plan)'
+    Assert-Equal 0 @(Get-ChildItem -Path $run -Filter '*.xml' -ErrorAction SilentlyContinue).Count 'no payload'
+    $errG2 = ''
+    try { & $gen -ConfigPath $script:TestConfig17 -ScenarioCsv $csv -OutRoot $outRoot17 -StateDir $state17 -RunId 'run-17-refuse' -Queue WM -Statuses TENDERED 6>$null } catch { $errG2 = "$_" }
+    Assert-Match $errG2 'setLoadToPlanned \(needed by W01_WEIGHT@TENDERED\): no queue in config routing\.queueLabels has a status API that drives it' 'SOAP everywhere: no queue can plan the load'
+    Assert-Equal $before ((Get-Content $wmWatermark -Raw).Trim()) 'still no id burned'
+    # OPEN needs no call: generated as before, on any queue.
+    & $gen -ConfigPath $script:TestConfig17 -ScenarioCsv $csv -OutRoot $outRoot17 -StateDir $state17 -RunId 'run-17-open' -Queue WM -Statuses OPEN 6>$null
+    Assert-Equal 'W01_WEIGHT@OPEN' (Get-RunManifest (Join-Path $outRoot17 'run-17-open'))[0].TestCaseId
+    # 2. SEND refuses too - a manifest generated while WM carried the profile, sent after the queue manager flipped it to ASB.
+    & $gen -ConfigPath $cfgJsonWm -ScenarioCsv $csv -OutRoot $outRoot17 -StateDir $state17 -RunId 'run-17-refuse' -Queue WM -Statuses TENDERED 6>$null
+    & $prove -ConfigPath $cfgJsonWm -OutRoot $outRoot17 -RunId 'run-17-refuse' 6>$null
+    Assert-Equal 'W01_WEIGHT@TENDERED' (Get-RunManifest $run)[0].TestCaseId
+    $err = ''
+    try { & $send -SkipIdCheck -ConfigPath $script:TestConfig17 -OutRoot $outRoot17 -RunId 'run-17-refuse' -MsgTypes ADD -StatusToken 'x' 6>$null } catch { $err = "$_" }
+    Assert-Match $err "this run's queue PCS\.WM\.I2\.PAYLOAD \(WM\) has the SOAP status API \(TS1\), which cannot make 1 of the calls the pushes need, so 1 case\(s\) could never reach their status\. Nothing was sent\." 'Send: refused by name'
+    Assert-Match $err 'setLoadToPlanned \(needed by W01_WEIGHT@TENDERED\): no queue in config routing\.queueLabels has a status API that drives it'
+    Assert-True (-not (Test-Path (Join-Path $run 'runlog.csv')) -or @(Import-Csv (Join-Path $run 'runlog.csv')).Count -eq 0) 'nothing was put'
+    $err2 = ''
+    try { & $send -SkipIdCheck -ConfigPath $cfgJsonAsb -OutRoot $outRoot17 -RunId 'run-17-refuse' -MsgTypes ADD -StatusToken 'x' 6>$null } catch { $err2 = "$_" }
+    Assert-Match $err2 'it is driven by the status API of: ASB = PCS\.WM\.I2\.PAYLOAD_ASB \[AZURE_TMS\] - generate the run with -Queue ASB' 'Send names the queue that can'
+    Assert-True (-not (Test-Path (Join-Path $run 'runlog.csv')) -or @(Import-Csv (Join-Path $run 'runlog.csv')).Count -eq 0) 'still nothing put'
+    # A -DryRun walks it regardless (it sends nothing and pushes nothing).
+    $out = & $send -SkipIdCheck -ConfigPath $script:TestConfig17 -OutRoot $outRoot17 -RunId 'run-17-refuse' -DryRun 6>&1 | Out-String
+    Assert-Match $out 'Done: 2 sent, 0 skipped, 0 failed'
+    # Both scripts ask the ONE lib question; the sender after the secret check and before the readers, from its ADD rows.
+    $sp = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
+    Assert-True ($sp.IndexOf('$gap = Get-StatusApiOperationGap') -gt $sp.IndexOf('$needsCall = @($manifest') -and $sp.IndexOf('$gap = Get-StatusApiOperationGap') -lt $sp.IndexOf('$readers = New-LoadDbReaders')) 'between the secret check and the readers'
+    Assert-Match $sp "\`$gapCases = @\(\`$manifest \| Where-Object \{ \`$_\.MsgType -eq 'ADD' \}" 'ADD rows only'
+    Assert-Match $sp "Get-StatusApiOperationGap -Config \`$cfgUnresolved -Cases \`$gapCases -HarnessRoot \`$PSScriptRoot -Consequence 'Nothing was sent\.'" 'of the UNRESOLVED config'
+    $gp = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Generate-Payloads.ps1'))
+    Assert-True ($gp.IndexOf('$gap = Get-StatusApiOperationGap') -gt $gp.IndexOf('$plan += [pscustomobject]@{') -and $gp.IndexOf('$gap = Get-StatusApiOperationGap') -lt $gp.IndexOf('Reserve-ShipmentIds -Config $cfg')) 'the generator asks after the plan and BEFORE Reserve-ShipmentIds'
+    Assert-Match $gp "-Consequence 'No payload was written and no shipment id was allocated\.'"
 }
 
 It 'the UI has the Modify Non-SSM mode: its own registry from config, the same scripts, the same gate' {

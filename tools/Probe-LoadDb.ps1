@@ -51,8 +51,9 @@ param(
     [string]   $LoadId = '',
     [int]      $SampleRows = 8,
     # Probe the load database of THIS queue (config.loadDatabase.byQueue,
-    # 2026-09-30) - e.g. PCS.WM.I2.PAYLOAD, the Azure SQL TMS. Blank = the
-    # shipped section.
+    # 2026-09-30) - the queue carrying the AZURE_TMS profile
+    # (routing.queueProfiles, 2026-10-13; tools\Swap-WmAsbQueues.ps1 -Show
+    # says which) gets the Azure SQL TMS. Blank = the shipped section.
     [string]   $Queue = ''
 )
 
@@ -69,7 +70,7 @@ if (-not $ConfigPath) { $ConfigPath = Join-Path $repoRoot 'config.json' }
 $cfg = Import-HarnessConfig -Path $ConfigPath
 if ($Queue) {
     $qcfg = Resolve-HarnessConfigForQueue -Config $cfg -Queue $Queue
-    if (-not $qcfg.PSObject.Properties['_resolvedForQueue']) { throw "queue '$Queue' has no entry of its own under config.loadDatabase.byQueue (or its host is blank) - the shipped section would be probed; drop -Queue for that" }
+    if (-not $qcfg.PSObject.Properties['_resolvedForQueue']) { throw "queue '$Queue' has no entry of its own under config.loadDatabase.byQueue - neither by name nor through a profile in routing.queueProfiles (or its host is blank) - the shipped section would be probed; drop -Queue for that, or tools\Swap-WmAsbQueues.ps1 -Show to see which queue carries AZURE_TMS" }
     foreach ($n in @(Get-QueueDbNotes -Config $cfg -Queue $Queue)) { Write-Host "  $n" -ForegroundColor Cyan }
     $cfg = $qcfg
 }

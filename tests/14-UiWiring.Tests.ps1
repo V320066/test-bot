@@ -301,7 +301,7 @@ It 'the UI shows the manual step when the gate opens: banner in the log, red not
     Assert-Match $u '\$chkVerified\.ForeColor = \[System\.Drawing\.Color\]::Firebrick' 'the gate checkbox turns red'
     Assert-Match $u 'I have done the MANUAL STEP above' 'and says what ticking it means'
     Assert-Match $u 'function Hide-ManualSteps' 'and a reset'
-    Assert-Match $u '\$sync\[''AddDone''\] = \$false\s+Hide-ManualSteps\s+\$txtLog\.Clear\(\)' 'a new run clears it before the log'
+    Assert-Match $u '\$sync\[''AddDone''\] = \$false\s+\$sync\[''PushPending''\] = \$false\s+Hide-ManualSteps\s+\$txtLog\.Clear\(\)' 'a new run clears it (and both gates) before the log'
     Assert-Match $u '\} catch \{\s+Write-UiLog "\(manual-step check skipped' 'a read failure never keeps the gate shut'
 }
 
@@ -321,4 +321,37 @@ It 'the UI grows the window for the log pane after the controls are in, and the 
     Assert-True ($u -notmatch 'LogHeightNormal') 'no reset to a design height any more'
     Assert-Match $u 'if \(-not \$script:ManualShown\) \{ \$txtLog\.Height = \[Math\]::Max\(60, \$txtLog\.Height - 30\); \$script:ManualShown = \$true \}' 'the notice takes 30 px off the CURRENT log height, once'
     Assert-Match $u 'if \(\$script:ManualShown\) \{ \$txtLog\.Height = \$txtLog\.Height \+ 30; \$script:ManualShown = \$false \}' 'and Hide-ManualSteps gives them back'
+}
+
+# ---------------------------------------------------------------- the first gate: the stop before the status push (owner, 2026-10-30)
+It 'the UI has a FIRST gate: when the ADD phase stops before the push it shows the check list, reads Push Status, runs the push stage (-MsgTypes ADD -Resume), and only then opens Send MODIFY' {
+    # Owner, 2026-10-30: "in regression testing for modify after sending
+    # setup messages stop the process and ask me to check then we can go
+    # ahead and change operational status and then send modify". The
+    # sender stops and leaves check-before-push.csv; the window turns that
+    # into a gate with the same box and button, and the push stage is the
+    # same script a headless operator runs. No business logic here: the
+    # decision to stop, the list and the re-plan are all the sender's.
+    $u = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'ui/Start-Harness.ps1'))
+    Assert-Match $u '\$sync\[''PushPending''\] = \$false' 'the gate state, off by default'
+    # The ADD path: the check list's presence after Send-Payloads -MsgTypes ADD means the push is owed.
+    Assert-Match $u '\} elseif \(Test-Path \$Opts\.PrePushCheckPath\) \{[\s\S]{0,700}\$Sync\[''PushPending''\] = \$true\s+\$Sync\[''AddDone''\] = \$false' 'stopped before the push: first gate, not the MODIFY gate'
+    Assert-Match $u 'PrePushCheckPath = \(Get-PrePushCheckPath -RunDir \(Join-Path \(Join-Path \$RepoRoot ''out''\) \$RunId\)\)' 'the path is resolved where the libraries are loaded - the runspace only runs scripts'
+    Assert-True ($u.IndexOf('Get-PrePushCheckPath -RunDir (Join-Path $Opts.OutRoot') -lt 0) 'the runspace never calls a lib function'
+    # The push stage: the same sender, -MsgTypes ADD -Resume, nothing re-sent; still-there = cancelled, the gate stays.
+    Assert-Match $u 'elseif \(\$Opts\.Phase -eq ''PUSH''\) \{[\s\S]{0,1200}Send-Payloads\.ps1''\) -ConfigPath \$Opts\.ConfigPath `\s+-OutRoot \$Opts\.OutRoot -RunId \$Opts\.RunId -MsgTypes @\(''ADD''\) `\s+-Resume -CancelFlag \$Sync' 'the push stage is the ADD phase resumed - the headless command'
+    Assert-Match $u '\$Sync\[''PushPending''\] = \[bool\]\(Test-Path \$Opts\.PrePushCheckPath\)\s+\$Sync\[''AddDone''\] = -not \$Sync\[''PushPending''\]' 'the MODIFY gate opens only once the list is gone (the pushes began)'
+    Assert-Match $u 'if \(\$Sync\[''PushPending''\]\) \{ return \}\s+\$Sync\[''Phase''\] = ''Writing report''' 'no interim report at the first gate - the check list is what to read'
+    # The window: the list in the log, the manual step at its stage, the box and button relabelled.
+    Assert-Match $u 'function Show-PrePushCheck[\s\S]{0,1500}Format-PrePushCheckLines -Rows @\(Import-Csv -Path \$path\)' 'the list is formatted by the same lib function the console uses'
+    Assert-Match $u 'if \(\$sync\[''PushPending''\] -and -not \$sync\[''Cancelled''\]\) \{\s+Show-PrePushCheck -RunId \(\[string\]\$sync\[''RunId''\]\)\s+Show-ManualSteps -RunId \(\[string\]\$sync\[''RunId''\]\) -Stage ''beforeStatusPush''\s+\$chkVerified\.Enabled = \$true' 'first gate: the list, the PDRY step (loads PLANNED), the box'
+    Assert-Match $u 'Show-ManualSteps -RunId \(\[string\]\$sync\[''RunId''\]\) -Stage ''afterStatusPush''' 'second gate: the after-push steps only'
+    Assert-Match $u 'if \(\$sync\[''PushPending''\]\) \{ \$btnModify\.Text = ''Push Status'' \} else \{ \$btnModify\.Text = ''Send MODIFY'' \}' 'the button says which gate it is'
+    Assert-Match $u '\$btnModify\.Enabled = \(\(\$sync\[''AddDone''\] -or \$sync\[''PushPending''\]\) -and \$chkVerified\.Checked -and -not \$running\)' 'either gate needs the box ticked and nothing running'
+    Assert-Match $u '\$btnModify\.Add_Click\(\{[\s\S]{0,300}if \(\$sync\[''PushPending''\]\) \{[\s\S]{0,1200}Start-Work -Phase ''PUSH'' -RunId \$runId[\s\S]{0,100}return\s+\}' 'Push Status starts the push stage and nothing else'
+    Assert-Match $u '\$cboQueue\.Enabled = \(\$script:ConfigOk -and -not \$sync\[''AddDone''\] -and -not \$sync\[''PushPending''\]\)' 'the queue stays frozen while either gate is open'
+    # And the dry-run sender never stops: no status push, nothing to check (the stop needs a status API).
+    $out = @(& $send -ConfigPath $TestConfig -OutRoot $outRoot14 -RunId 'run-send-setup' -MsgTypes @('ADD') -DryRun 6>&1) -join "`n"
+    Assert-True ($out -notmatch 'STOPPED BEFORE THE STATUS PUSH') 'a dry run pushes nothing, so it stops for nothing'
+    Assert-True (-not (Test-Path (Get-PrePushCheckPath -RunDir (Join-Path $outRoot14 'run-send-setup')))) 'and writes no check list'
 }

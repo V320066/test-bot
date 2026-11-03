@@ -370,14 +370,65 @@ its synthetic mirror (S22), which sat on the baseline origin FCL, changed.
 "If this test case is involved - single test or regression - put a note to
 change the carrier to SCDS and service id to P-DRY after the operational
 status change phase where you usually stop - make it highlighted."
-`config.manualSteps.afterStatusPush` holds the rule (`match` `*PDRY*`,
-`step` "Change the CARRIER to SCDS and the SERVICE ID to P-DRY on these
-loads in TMS, then continue"). At the end of the ADD phase - after the
-pushes, where the UI's gate stops - `Send-Payloads` prints the matched
-steps as a framed banner (yellow on dark red) listing every matching case
-with its shipment id and load id; the UI shows the same banner in the log,
-a red notice above the gate and a red gate checkbox reading "I have done
-the MANUAL STEP above ...". Nothing appears on a run without such a case.
+`config.manualSteps` holds the rule (`match` `*PDRY*`, `step` "Change the
+CARRIER to SCDS and the SERVICE ID to P-DRY on these loads in TMS ...").
+`Send-Payloads` prints the matched steps as a framed banner (yellow on
+dark red) listing every matching case with its shipment id and load id;
+the UI shows the same banner in the log, a red notice above the gate and
+a red gate checkbox reading "I have done the MANUAL STEP above ...".
+Nothing appears on a run without such a case. **Since 2026-10-30 the step
+sits at the STOP BEFORE THE STATUS PUSH** (`manualSteps.beforeStatusPush`;
+owner: "pdry changes can only be done in planned status and hence we need
+to wait after setup messages"): a regression run ends its ADD phase after
+the setup messages, before any push, with the banner and
+`check-before-push.csv`; the owner makes the change while the loads are
+PLANNED, then the push stage (`Send-Payloads -MsgTypes ADD -Resume`, the
+UI's **Push Status**) tenders them. **The step is picked by the SERVICE
+the ADD record carries** (2026-10-30 evening, after the first run of the
+stop: the dry PDRY loads tendered on SCDS P-DRY, the three reefer ones -
+S22, S24, S25, whose record says `P-REEFER` - were set to MATU P-REEFER
+and TMS refused the tender with "Rating failed for Load"; owner: "please
+also include R-dry test cases - and also mention what to change to MATU,
+P-REEFER, 1LARP; SCDS, P-DRY, 1BVDP; UP, R-DRY, SLDR"): three entries,
+each with a `service` pattern over bytes 221-230 of the record - PDRY +
+P-REEFER -> carrier MATU, service P-REEFER, equipment 1LARP; PDRY + P-DRY
+-> SCDS, P-DRY, 1BVDP; RDRY + R-DRY -> UP, R-DRY, SLDR - and the banner
+prints each load's record service next to its ids. The rating question
+is TMS's: in the Azure database the only MATU P-REEFER loads from BLDV
+are those six, all stuck at PLANNED, while MATU P-REEFER tenders fine
+from LA / CAMO. `afterStatusPush` (the Send MODIFY
+gate, where the step sat from 2026-09-30) is empty and still honoured. A
+single test does not stop, so a PDRY single test still shows the step
+after its push, at the only gate it has - make the change there if TMS
+allows it, or run the row in a regression matrix.
+
+## Two-stop DD rows are re-planned from OPEN (owner, 2026-10-30)
+
+`run-20261030-164849` (the first full matrix on WM since the profile moved
+back): all 33 two-stop DD cases (S28-S38) at PLANNED, TENDERED and
+TENDER_ACCEPTED were found at OPEN before their push - the second stop had
+attached (3 stops, 2 legs, carrier assigned) and TMS moved the load from
+PLANNED to OPEN. Byte-identical payloads and the same timing (ADD to setup
+205-309 s, 240 s settle) had held PLANNED on 2026-10-23 through ASB, so the
+change is on the TMS / Logic App side. The 12 DD cases at OPEN and every
+single-stop row passed.
+
+Owner: "DD setups are gonna lead to it being in open so change to planned
+first and then tender or tender accept and keep carrier code as wenl" -
+and, asked how WENL applies, "only when TMS left no carrier". So a case
+with a setup message that is FOUND at OPEN before its push now walks the
+WRS / WMS ladder: `setLoadToPlanned`, then the tender, then the accept, the
+carrier read from the load after the planning step and WENL used only when
+the load has none (`config.statusApi.setupCases`; `Set-ShipmentStatus
+-FallbackCarrierCode`). The status found before the push stays in the
+regression CSV's `StatusAfterAdd` (OPEN) and the re-plan is in the Notes,
+so what TMS did is still visible. What such a case tests is now "a
+two-stop load re-planned by the API, then tendered / accepted, then
+modified". A single-stop load at OPEN is still refused by name, and so is
+a setup case at OPEN on a SOAP queue whose
+`config.statusApi.operations.setLoadToPlanned` names no operation (since
+2026-11-02 the SOAP side plans a load through that entry). First live
+run of this walk owed (TODO 2026-10-30).
 ## The non-SSM registry - `scenarios-nonssm.csv` (owner, 2026-10-06)
 
 "I wanna add another set of regression testing - modifynonssm, i have put
@@ -413,7 +464,13 @@ all four statuses** (owner: "for modify non ssm testing only open is
 getting tested for regression testing - i want all status"), so the
 registry carries a blank `applicable_statuses` on each row and the flow
 is: ADD, the WM settle wait, the **push UP from OPEN** (OPEN: no call,
-verified; PLANNED: `setLoadToPlanned` on the WM queue's APIM endpoint;
+verified; PLANNED: `setLoadToPlanned` - the APIM JSON template on the
+queue carrying AZURE_TMS, or on the SOAP (ASB) side the operation
+`config.statusApi.operations.setLoadToPlanned` names (owner, 2026-11-02:
+"modify non ssm for asb queue is not working use the soap calls we use
+for modify and follow the same rules as wm queues in terms of carrier
+id" - the same walk and carrier rules, SOAP envelopes; blank name = that
+queue refused by name, as before);
 TENDERED: that, then the tender; TENDER_ACCEPTED: then the accept - each
 verified in the WM load database, the carrier read from the load once it
 is PLANNED and never defaulted), the gate, the MODIFY round, a 250 s

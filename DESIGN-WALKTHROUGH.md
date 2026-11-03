@@ -596,7 +596,10 @@ Headless:
 .\Test-Payload.ps1  -RunId <RunId>                             # REQUIRED
 .\Verify-Ids.ps1    -Mode PreFlight -RunId <RunId>             # REQUIRED - Send-Payloads refuses ADDs without it
 .\Send-Payloads.ps1 -RunId <RunId> -DryRun                     # walk it first
-.\Send-Payloads.ps1 -RunId <RunId> -MsgTypes ADD               # ADD phase
+.\Send-Payloads.ps1 -RunId <RunId> -MsgTypes ADD               # ADD phase: ADDs, setup round, then (regression run with setup
+#                                                              # messages or a PDRY case) it STOPS - check-before-push.csv
+#   check the list (status TMS holds, stops, legs), do the PDRY step while the loads are PLANNED, then:
+.\Send-Payloads.ps1 -RunId <RunId> -MsgTypes ADD -Resume       # the push stage (2026-10-30): settle remainder, pushes, results\<stamp>.csv
 #   read results\<stamp>.csv, do any manual step the banner names, then:
 .\Send-Payloads.ps1 -RunId <RunId> -MsgTypes MODIFY,MODIFY2,MODIFY3,MODIFY4,MODIFY5 -Resume
 .\Verify-Ids.ps1    -Mode PostRun  -RunId <RunId>
@@ -677,14 +680,29 @@ Then the phase runs:
    `MODIFY`, then the gap again, then every setup `MODIFY2`, and so on by
    kind. A setup message that fails to send fails its case (`SETUP FAILED`
    in `status-results.csv`, no push, MODIFYs withheld).
+2b. **The stop before the push** (2026-10-30, `Invoke-PrePushStop`): a
+   regression run that sent setup messages or holds a `beforeStatusPush`
+   manual-step case (PDRY) ends the phase HERE - before the settle, before
+   any push - writing `check-before-push.csv` (per case: ship id, load id,
+   the status TMS holds now, stops, legs, setup sent, manual step) and
+   printing it with the banner. The push stage is `-MsgTypes ADD -Resume`:
+   nothing re-sent, the settle counted from the run log's last setup
+   message (`Get-LastSentUtcFromRunlog`, `Get-RemainingSettleSeconds`), the
+   file removed as the pushes begin. A single test never stops
+   (`Test-PrePushCheckWanted`, `config.prePushCheck`).
 3. **One settle wait** before any status is touched: `setupSettleSeconds`
    (240) if a setup round went out, otherwise the ADD settle (120; 60 for a
    single test; raised to 150 by the regression floor and to 180 on the WM
-   queue). The full rule set is in Part 10.
+   queue). The full rule set is in Part 10. In the push stage only what is
+   left of it since the last message is waited.
 4. **The status pushes**, one case at a time with `pushGapSeconds` (5)
    between them (the parallel path exists but ships at 1). Per case:
    read the status the load landed in (**status after ADD**, normally
-   PLANNED); call `Set-ShipmentStatus`, which resolves the load id by
+   PLANNED); decide the start of the walk (`Get-RowPushPlan`: the family's
+   landing status - or OPEN for a setup case FOUND at OPEN on a status API
+   that has `setLoadToPlanned`, with `setupCases.fallbackCarrierCode` for
+   an accept on a carrier-less load, 2026-10-30); call `Set-ShipmentStatus`,
+   which resolves the load id by
    polling `SHPM_T -> LD_LEG_DETL_T`, walks the ladder (Part 11) and
    verifies by polling `CUR_OPTLSTAT_ID`; then `Read-LoadFacts` (carrier,
    service, stops, legs, and the per-leg details behind the Changes cell).
@@ -727,7 +745,7 @@ A fresh process, so it rebuilds its state from the run folder:
    MODIFY against the wrong state is worse than no MODIFY, because it looks
    like a real test result.
 3. **Rounds by kind**: every case's `MODIFY` back to back, then
-   `modifyRoundGapSeconds` (150; 60 for a single test; 240 on the WM queue),
+   `modifyRoundGapSeconds` (100 since 2026-10-15; 60 for a single test on ASB, 100 on WM),
    then every `MODIFY2`, the gap, every `MODIFY3` ... up to `MODIFY5`. With
    the whole matrix in each round a case's messages are already minutes
    apart before the gap; TMS has been seen to take up to ten minutes over a
@@ -735,8 +753,8 @@ A fresh process, so it rebuilds its state from the run folder:
 4. **All-setup closers** (a case whose every MODIFY was setup and so never
    appears in the MODIFY rounds) join the read list if their push verified.
    Until 2026-09-30 such cases never had their after-MODIFY columns filled.
-5. **One settle wait** (`afterLastModifySettleSeconds` 260; 60 for a single
-   test; at least 240 on WM; 0 when nothing was sent in this phase), then
+5. **One settle wait** (`afterLastModifySettleSeconds` 100 since 2026-10-15; 60 for a
+   single test on ASB, 100 on WM; 0 when nothing was sent in this phase), then
    **one status read per closed case**: the status now, whether it moved off
    the pushed status, the load facts and the Changes cell. Appended to
    `status-after-modify.csv` and merged into the same regression CSV
@@ -787,15 +805,16 @@ exactly one test case; "Regression" = more than one.
 | After the setup round, before the pushes | `setupSettleSeconds` | 240 | **240** (never shortened) | 240 | 240 |
 | Between one push and the next | `statusApi.pushGapSeconds` | 5 | 5 | 5 (not a stage wait) | 5 |
 | Load-id and status polls | `statusApi.verify.pollIntervalSeconds` / `timeoutSeconds` | 2 / 120 | | | |
-| Between MODIFY rounds | `modifyRoundGapSeconds` | 150 | 60 | 150 | at least 240 (`modifySettleMinimumByQueue`) |
-| After the last MODIFY round, before the read | `afterLastModifySettleSeconds` | 260 | 60 | 260 | at least 240 |
+| Between MODIFY rounds | `modifyRoundGapSeconds` | 100 | 60 | 100 (`modifyRegressionMinimumSeconds`, 2026-10-15) | at least 100 (`modifySettleMinimumByQueue`) |
+| After the last MODIFY round, before the read | `afterLastModifySettleSeconds` | 100 | 60 | 100 | 100 (`afterLastModifySettleByQueue`), at least 100 |
 | After-MODIFY observation window | `statusApi.verify.afterModifyObserveSeconds` | 120 (acts as the on/off switch) | | | |
 | Quick-Test before its PCS check | `-CheckAfterSeconds` | 60 | | | |
 
 Order of evaluation at every stage wait (in `Send-Payloads`): the base
 value; the single-test replacement (`Get-SingleTestSettleSeconds`), except
 after a setup round; the regression floor (`Get-RegressionFloorSeconds`,
-`timing.regressionMinimumSeconds` 150), which only raises; the per-queue
+`timing.regressionMinimumSeconds` 150 on the ADD side; at the two MODIFY-phase
+waits `timing.modifyRegressionMinimumSeconds` 100 since 2026-10-15), which only raises; the per-queue
 minimum (`Get-AddSettleFloor` / `Get-ModifySettleFloor`), applied last so
 nothing can undercut it. The 5 s push gap is deliberately exempt: 150 s there
 would add about five hours to a 135-case run.
@@ -814,6 +833,7 @@ How each value got there:
 | 2026-09-30 night | Five DD single tests found one leg at push time | The single-test 60 s no longer applies after a setup round. "can you increase after time to 60 secs": setup gap 30 -> 60. |
 | 2026-09-30 | "reduce time from 240 secs to 150 secs after each modify phase in regression testing"; then "increase time after the whole regression testing is done, make it 260 secs" | Round gap 150; after-last 260. |
 | 2026-09-30 evening | "when in PCS.WM.I2.PAYLOAD after ADD we need to have 160 secs wait even in single test"; "increase ... to 180 secs, and after modify keep at least 240 secs only for this queue"; "even in the normal scenario in regression testing keep all timings which are less than 150 secs as 150 secs" | WM ADD floor 160 then 180; WM MODIFY floor 240; regression floor 150. |
+| 2026-10-15 | "in wm after each modify phase u can reduce time to 100 secs and in asb queue" | Round gap 150 -> 100, after-last settle 260 -> 100 (the shipped values and the Azure profile's own), WM MODIFY minimum 140 -> 100; the two MODIFY-phase waits get their own regression floor, `modifyRegressionMinimumSeconds` 100, so the 150 s floor keeps the ADD side only. |
 
 ---
 
@@ -1837,7 +1857,7 @@ Parameters: `-SheetPath`, `-SheetName`, `-SheetGroups`, `-NormalFlowSheets`
 | `Test-SheetMovesDates` | `$From, $To` | Any of the four date fields differs. |
 | `Get-MessageParts` | `$Text, $What` | Record (length must equal the baseline's), Action, ship id from a pasted payload. |
 
-Per-row flow: parse the ADD and the MODIFY chain (left to right, a gap
+Per-row flow: parse the ADD and the MODIFY chain (left to right, a gap 
 throws); derive the sequence; apply origin-destination replacement and lane
 rules to the records before diffing; detect stop-adds by a new
 `LOAD_SEQ_130` and count leading ones as setup (unless the row is normal

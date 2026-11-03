@@ -51,7 +51,15 @@ param(
     # name overrides every row for this run. It is a parameter rather than
     # UI-side logic so a headless run can pick the side the same way the
     # window does (owner, 2026-09-07: "give option between these two").
-    [string] $Queue = ''
+    [string] $Queue = '',
+    # What kind of run this is: blank = an ordinary regression / single-test
+    # run; PERFORMANCE = a performance run (owner, 2026-10-14) cut by
+    # tools\New-PerformanceRegistry.ps1 - stamped into every manifest row's
+    # RunKind column so Send-Payloads applies timing.performanceSettleSeconds
+    # (40 s after the ADDs and after the MODIFYs) in place of every other
+    # wait rule. A parameter, not a registry column, so the same registry
+    # file could be run either way headless.
+    [string] $RunKind = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -67,6 +75,7 @@ if (-not $TemplatesDir) { $TemplatesDir = Join-Path $PSScriptRoot 'templates' }
 if (-not $OutRoot) { $OutRoot = Join-Path $PSScriptRoot 'out' }
 if (-not $StateDir) { $StateDir = Join-Path $PSScriptRoot 'state' }
 . (Join-Path $PSScriptRoot 'lib/Harness.Common.ps1')
+. (Join-Path $PSScriptRoot 'lib/StatusApi.Common.ps1')   # Get-StatusApiOperationGap: can each case's queue drive its status walk? (2026-10-13)
 
 $cfg       = Import-HarnessConfig -Path $ConfigPath
 $fieldMap  = Import-HarnessFieldMap -Path $FieldMapPath
@@ -175,6 +184,14 @@ if ($Statuses.Count -gt 0) {
 }
 Write-Host "  statuses : $($runStatuses -join ', ')" -ForegroundColor Cyan
 
+# Run kind (2026-10-14): blank or PERFORMANCE, refused by name otherwise -
+# a misspelt kind would silently give a performance feed the regression waits.
+$RunKind = $RunKind.Trim().ToUpper()
+if ((Get-HarnessRunKinds) -notcontains $RunKind) {
+    throw "-RunKind must be blank or $(@(Get-HarnessRunKinds | Where-Object { $_ }) -join ' / ') - got '$RunKind'"
+}
+if ($RunKind) { Write-Host "  run kind : $RunKind - Send-Payloads waits timing.performanceSettleSeconds after the ADDs and after the MODIFYs; every case at its landing status" -ForegroundColor Cyan }
+
 # -Queue: resolved through the same rule as a row's queue column, so LA / WM /
 # ASB / BOTH / a full name all work and a typo fails here, before any id is burned.
 $queueOverride = $Queue.Trim()
@@ -209,12 +226,40 @@ if ($plan.Count -eq 0) {
            'Check the applicable_statuses column.')
 }
 Write-Host "  cases    : $($plan.Count) (scenario x status x queue side)" -ForegroundColor Cyan
+
+# Every case's status walk must be one the status API of ITS queue can
+# drive - asked here, BEFORE an id is allocated or a file written
+# (2026-10-13: run-20261013-144723 and run-20261013-152009 each burned four
+# WRS ids on the SOAP-side queue, whose TS1 service had no setLoadToPlanned,
+# the first step up from OPEN; the Azure JSON API was on the other queue -
+# since 2026-11-02 the SOAP side has it once config.statusApi.operations.
+# setLoadToPlanned names the operation).
+# The same lib question Send-Payloads asks again before its first ADD; the
+# message names the queue to use (-Queue / the UI's Queue box).
+$gapCases = @($plan | ForEach-Object { [pscustomobject]@{ TestCaseId = $_.TestCaseId; Status = $_.Status; Queue = $_.Queue; Family = [string]$_.Scenario.Family } })
+$gap = Get-StatusApiOperationGap -Config $cfg -Cases $gapCases -HarnessRoot $PSScriptRoot -Consequence 'No payload was written and no shipment id was allocated.'
+if ($gap) { throw "this run's $gap" }
 # One id queue PER FAMILY: the SSM band (pool, then next_id.txt) as always;
 # a configured family its own band and watermark file (2026-10-06).
+function Test-PlanNeedsOwnId {
+    # $false for a MODIFY-only case aimed at a fixed shipment: its messages
+    # carry modify_ship_id and nothing of its own is ever ADDed.
+    param($Plan)
+    $seq = @($Plan.Scenario.ActionSequence)
+    if ($seq -contains 'ADD') { return $true }
+    $m = [string]$Plan.Scenario.ModifyShipId
+    if ($m -eq '' -or $m -ceq 'NEW') { return $true }
+    return $false
+}
 $idsNeededByFamily = [ordered]@{}
 foreach ($p in $plan) {
     $fk = [string](Get-FamilyInfo $p.Scenario.Family).Name
     if (-not $idsNeededByFamily.Contains($fk)) { $idsNeededByFamily[$fk] = 0 }
+    # A MODIFY-only row aimed at a FIXED shipment (modify_ship_id = digits,
+    # no ADD in its sequence - a performance run on existing shipments,
+    # 2026-10-14) needs no id of its own: ids are burned and never
+    # recycled, so none is drawn for it.
+    if (-not (Test-PlanNeedsOwnId $p)) { continue }
     $idsNeededByFamily[$fk]++
     if ($p.Scenario.ModifyShipId -ceq 'NEW') { $idsNeededByFamily[$fk]++ }
 }
@@ -222,7 +267,9 @@ $idQueues = @{}
 $idsNeeded = 0
 foreach ($fk in @($idsNeededByFamily.Keys)) {
     $q = New-Object System.Collections.Queue
-    foreach ($id in @(Reserve-ShipmentIds -Config $cfg -StateDir $StateDir -Count ([int]$idsNeededByFamily[$fk]) -Family (Get-FamilyInfo $fk))) { $q.Enqueue($id) }
+    if ([int]$idsNeededByFamily[$fk] -gt 0) {
+        foreach ($id in @(Reserve-ShipmentIds -Config $cfg -StateDir $StateDir -Count ([int]$idsNeededByFamily[$fk]) -Family (Get-FamilyInfo $fk))) { $q.Enqueue($id) }
+    }
     $idQueues[$fk] = $q
     $idsNeeded += [int]$idsNeededByFamily[$fk]
 }
@@ -328,7 +375,9 @@ for ($pi = 0; $pi -lt $plan.Count; $pi++) {
     $famMap  = $assets.FieldMap
     $idQueue = $idQueues[$family.Name]
 
-    $shipId = [string]$idQueue.Dequeue()
+    $shipId = ''
+    if (Test-PlanNeedsOwnId $p) { $shipId = [string]$idQueue.Dequeue() }
+    else { $shipId = [string]$s.ModifyShipId }          # a MODIFY-only case on an existing shipment: no id of its own
     $modShipId = $shipId
     if ($s.ModifyShipId -ceq 'NEW') { $modShipId = [string]$idQueue.Dequeue() }
     elseif ($s.ModifyShipId -ne '') { $modShipId = $s.ModifyShipId }
@@ -435,6 +484,7 @@ for ($pi = 0; $pi -lt $plan.Count; $pi++) {
             Phase             = $phase
             EnvelopeAction    = $envelopeAction
             Family            = $family.Name
+            RunKind           = $RunKind
         }
         $tag = ''
         if ($phase -eq 'SETUP') { $tag = '  (setup - sent with the ADD, before the status push)' }

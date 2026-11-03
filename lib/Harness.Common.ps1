@@ -912,6 +912,86 @@ function Get-QueueLabel {
     return $QueueName
 }
 
+# ---------------------------------------------------------------- queue profiles (2026-10-13)
+# The WM and ASB queue names "get interchanged a lot" on the queue manager
+# (owner): the route behind PCS.WM.I2.PAYLOAD and PCS.WM.I2.PAYLOAD_ASB is
+# swapped, so the queue that feeds the Azure TMS (SQL Server bg18ts2tmdb,
+# the APIM JSON status API, its own waits and push gap) changes, while the
+# LABELS do not: WM is always PCS.WM.I2.PAYLOAD and ASB always
+# PCS.WM.I2.PAYLOAD_ASB, as the queue manager names them. So every rule the
+# harness keys "by queue" - loadDatabase.byQueue, statusApi.byQueue,
+# database.byQueue and the three timing.*ByQueue maps - may be keyed by a
+# PROFILE name instead of a queue name, and routing.queueProfiles (queue
+# NAME -> profile NAME) says which queue carries which profile. Moving a
+# profile from one queue to the other is ONE config line
+# (tools/Swap-WmAsbQueues.ps1 does exactly that); nothing else in the file
+# and nothing in the code changes. A queue not listed there is looked up
+# by its own name only, so an entry keyed by a queue name still works.
+function Get-QueueProfile {
+    # The profile name routing.queueProfiles assigns to $Queue (exact,
+    # case-insensitive), or '' when none.
+    param([Parameter(Mandatory = $true)]$Config, [string]$Queue)
+    if (-not $Queue) { return '' }
+    $rp = $Config.PSObject.Properties['routing']
+    if (-not ($rp -and $rp.Value)) { return '' }
+    $pp = $rp.Value.PSObject.Properties['queueProfiles']
+    if (-not ($pp -and $pp.Value)) { return '' }
+    foreach ($p in $pp.Value.PSObject.Properties) {
+        if ($p.Name -like '_*') { continue }
+        if ([string]$p.Name -ne $Queue) { continue }
+        $v = ''
+        if ($null -ne $p.Value) { $v = ([string]$p.Value).Trim() }
+        return $v
+    }
+    return ''
+}
+
+function Get-QueueRuleKeys {
+    # The names under which a by-queue map may hold $Queue's entry, most
+    # specific first: its profile (routing.queueProfiles), then the queue
+    # name itself. Every by-queue lookup goes through this.
+    param([Parameter(Mandatory = $true)]$Config, [string]$Queue)
+    $keys = @()
+    if (-not $Queue) { return $keys }
+    $prof = Get-QueueProfile -Config $Config -Queue $Queue
+    if ($prof -and $prof -ne $Queue) { $keys += $prof }
+    $keys += $Queue
+    return @($keys)
+}
+
+function Find-QueueRuleEntry {
+    # The property of $Map (a by-queue map: entries keyed by profile or
+    # queue name, '_'-prefixed notes skipped) that applies to $Queue, or
+    # $null. Profile first, then the queue name; case-insensitive.
+    param([Parameter(Mandatory = $true)]$Config, $Map, [string]$Queue)
+    if ($null -eq $Map -or -not $Queue) { return $null }
+    foreach ($k in (Get-QueueRuleKeys -Config $Config -Queue $Queue)) {
+        foreach ($p in $Map.PSObject.Properties) {
+            if ($p.Name -like '_*') { continue }
+            if ([string]$p.Name -eq $k) { return $p }
+        }
+    }
+    return $null
+}
+
+function Get-QueuesForRuleKey {
+    # The queue names (routing.queueLabels) that a by-queue entry named
+    # $Key applies to: every queue whose profile is $Key, plus $Key itself
+    # when it is a queue name. Used to say "entry X -> queue Y" in logs.
+    param([Parameter(Mandatory = $true)]$Config, [string]$Key)
+    $out = @()
+    if (-not $Key) { return $out }
+    $rp = $Config.PSObject.Properties['routing']
+    if ($rp -and $rp.Value -and $rp.Value.PSObject.Properties['queueLabels']) {
+        foreach ($q in $rp.Value.queueLabels.PSObject.Properties) {
+            if ($q.Name -like '_*') { continue }
+            if ((Get-QueueRuleKeys -Config $Config -Queue ([string]$q.Name)) -contains $Key) { $out += [string]$q.Name }
+        }
+    }
+    if ($out.Count -eq 0 -and $Key.IndexOf('.') -ge 0) { $out += $Key }
+    return @($out)
+}
+
 # ---------------------------------------------------------------- message families (2026-10-06)
 # A FAMILY is one message shape: the envelope (or none), the field map, the
 # baseline record, where the shipment id sits and how wide it is, the id band
@@ -1367,22 +1447,29 @@ function Resolve-HarnessConfigForQueue {
     if (-not $Queue) { return $Config }
     $clone = $null
     $matchedName = $Queue   # stamped as the entry spells it, whatever case the caller used
+    $matchedProfile = ''    # the profile the entry was reached through (routing.queueProfiles), if any
     foreach ($section in 'database', 'loadDatabase', 'statusApi') {
         $sp = $Config.PSObject.Properties[$section]
         if (-not $sp -or -not $sp.Value) { continue }
         $bq = $sp.Value.PSObject.Properties['byQueue']
         if (-not $bq -or -not $bq.Value) { continue }
-        foreach ($entry in $bq.Value.PSObject.Properties) {
-            if ($entry.Name -like '_*') { continue }
-            if ([string]$entry.Name -ne $Queue) { continue }
+        # The entry may be keyed by the queue's PROFILE (routing.queueProfiles,
+        # 2026-10-13) or by the queue name; profile first.
+        $entry = Find-QueueRuleEntry -Config $Config -Map $bq.Value -Queue $Queue
+        if ($entry) {
             $ov = $entry.Value
-            if (-not $ov) { continue }
             # configured = a host (a database) or a baseUrl (the status API); else a template
-            $hp = $ov.PSObject.Properties['host']
-            if (-not ($hp -and "$($hp.Value)".Trim())) { $hp = $ov.PSObject.Properties['baseUrl'] }
-            if (-not ($hp -and "$($hp.Value)".Trim())) { continue }
+            $hp = $null
+            if ($ov) {
+                $hp = $ov.PSObject.Properties['host']
+                if (-not ($hp -and "$($hp.Value)".Trim())) { $hp = $ov.PSObject.Properties['baseUrl'] }
+            }
+            if (-not ($hp -and "$($hp.Value)".Trim())) { $entry = $null }
+        }
+        if ($entry) {
             if ($null -eq $clone) { $clone = $Config.PSObject.Copy() }
-            $matchedName = [string]$entry.Name
+            if ([string]$entry.Name -eq $Queue) { $matchedName = [string]$entry.Name }
+            else { $matchedProfile = [string]$entry.Name }
             $sec = $sp.Value.PSObject.Copy()
             foreach ($prop in $ov.PSObject.Properties) {
                 if ($prop.Name -like '_*') { continue }
@@ -1398,12 +1485,21 @@ function Resolve-HarnessConfigForQueue {
         }
     }
     if ($null -eq $clone) { return $Config }
+    if ($matchedProfile -and $matchedName -eq $Queue) {
+        # Reached through a profile: stamp the queue as routing.queueLabels spells it, whatever case the caller used.
+        $rp = $Config.PSObject.Properties['routing']
+        if ($rp -and $rp.Value -and $rp.Value.PSObject.Properties['queueLabels']) {
+            foreach ($lq in $rp.Value.queueLabels.PSObject.Properties) { if ($lq.Name -notlike '_*' -and [string]$lq.Name -eq $Queue) { $matchedName = [string]$lq.Name } }
+        }
+    }
     $clone | Add-Member -NotePropertyName '_resolvedForQueue' -NotePropertyValue $matchedName -Force
+    $clone | Add-Member -NotePropertyName '_resolvedProfile' -NotePropertyValue $matchedProfile -Force
     return $clone
 }
 
 function Get-QueueDbNotes {
-    # One console line per section a queue overrides: "database: PCS.WM.I2.PAYLOAD -> mysql u@h:p/db (config.database.byQueue)". Empty when none.
+    # One console line per section a queue overrides: "database: PCS.WM.I2.PAYLOAD -> mysql u@h:p/db (config.database.byQueue)";
+    # an entry reached through a profile says so: "(config.loadDatabase.byQueue.AZURE_TMS - routing.queueProfiles)". Empty when none.
     param([Parameter(Mandatory = $true)]$Config, [string]$Queue)
     $r = Resolve-HarnessConfigForQueue -Config $Config -Queue $Queue
     if (-not $r.PSObject.Properties['_resolvedForQueue']) { return @() }
@@ -1414,7 +1510,10 @@ function Get-QueueDbNotes {
             $target = ''
             if ($section -eq 'statusApi') { $bp = $after.Value.PSObject.Properties['baseUrl']; if ($bp) { $target = [string]$bp.Value } }
             else { $target = Format-DbTarget $after.Value }
-            $out += ('{0}: {1} -> {2} (config.{0}.byQueue)' -f $section, $Queue, $target)
+            $via = ('config.{0}.byQueue' -f $section)
+            $entry = Find-QueueRuleEntry -Config $Config -Map $before.Value.byQueue -Queue $Queue
+            if ($entry -and [string]$entry.Name -ne $Queue) { $via = ('config.{0}.byQueue.{1} - routing.queueProfiles' -f $section, [string]$entry.Name) }
+            $out += ('{0}: {1} -> {2} ({3})' -f $section, $Queue, $target, $via)
         }
     }
     return @($out)
@@ -1808,24 +1907,58 @@ function Get-ManualSteps {
         TestCaseId, LegacyShipNum, SystemLoadId. Empty when nothing is
         configured or nothing matches - the common run.
     #>
-    param([Parameter(Mandatory = $true)]$Config, [object[]]$Cases = @())
+    param([Parameter(Mandatory = $true)]$Config, [object[]]$Cases = @(),
+          # WHICH gate (2026-10-30): 'beforeStatusPush' - the stop after the
+          # setup messages, while the loads are still PLANNED (owner: "pdry
+          # changes can only be done in planned status and hence we need to
+          # wait after setup messages") - or 'afterStatusPush', the gate
+          # before Send MODIFY. Blank = every stage, for "does this case
+          # need a manual step at all" questions (Test-PerformanceEligible).
+          [string]$Stage = '',
+          # Match on the name alone, whatever `service` an entry names - for
+          # "could this ROW ever need a manual step" (Test-PerformanceEligible,
+          # where no ADD record exists yet to read the token from).
+          [switch]$IgnoreService)
     $out = @()
     $ms = $Config.PSObject.Properties['manualSteps']
-    if (-not ($ms -and $ms.Value -and $ms.Value.PSObject.Properties['afterStatusPush'])) { return @() }
-    foreach ($entry in @($ms.Value.afterStatusPush)) {
-        if ($null -eq $entry) { continue }
-        $pat = (Get-RowValue $entry 'match').Trim()
-        $step = (Get-RowValue $entry 'step').Trim()
-        if (-not $pat -or -not $step) { continue }
-        $hits = @()
-        foreach ($c in @($Cases)) {
-            if ($null -eq $c) { continue }
-            if ((Get-RowValue $c 'ScenarioId') -like $pat -or (Get-RowValue $c 'Name') -like $pat) { $hits += $c }
+    if (-not ($ms -and $ms.Value)) { return @() }
+    $stages = @($HarnessManualStepStages)
+    if ("$Stage".Trim() -ne '') {
+        if ($HarnessManualStepStages -notcontains $Stage) { throw "Get-ManualSteps -Stage must be one of $($HarnessManualStepStages -join ', ') - got '$Stage'" }
+        $stages = @($Stage)
+    }
+    foreach ($st in $stages) {
+        if (-not $ms.Value.PSObject.Properties[$st]) { continue }
+        foreach ($entry in @($ms.Value.$st)) {
+            if ($null -eq $entry) { continue }
+            $pat = (Get-RowValue $entry 'match').Trim()
+            $step = (Get-RowValue $entry 'step').Trim()
+            if (-not $pat -or -not $step) { continue }
+            # An entry may also name the SERVICE the case's ADD record carries
+            # (owner, 2026-10-30: MATU / P-REEFER / 1LARP for the reefer PDRY
+            # rows, SCDS / P-DRY / 1BVDP for the dry ones, UP / R-DRY / SLDR
+            # for RDRY): a wildcard over the record's service token (bytes
+            # 221-230, Get-RecordServiceToken - the case's Service). A case
+            # whose token is unknown never matches such an entry.
+            $svc = (Get-RowValue $entry 'service').Trim()
+            $hits = @()
+            foreach ($c in @($Cases)) {
+                if ($null -eq $c) { continue }
+                if (-not ((Get-RowValue $c 'ScenarioId') -like $pat -or (Get-RowValue $c 'Name') -like $pat)) { continue }
+                if ($svc -and -not $IgnoreService) {
+                    $cs = (Get-RowValue $c 'Service').Trim()
+                    if (-not $cs -or -not ($cs -like $svc)) { continue }
+                }
+                $hits += $c
+            }
+            if ($hits.Count -gt 0) { $out += [pscustomobject]@{ Match = $pat; Service = $svc; Step = $step; Cases = @($hits); Stage = $st } }
         }
-        if ($hits.Count -gt 0) { $out += [pscustomobject]@{ Match = $pat; Step = $step; Cases = @($hits) } }
     }
     return @($out)
 }
+# The two gates a manual step can sit at, in run order. The keys of
+# config.manualSteps; a Get-ManualSteps record names its own in Stage.
+$HarnessManualStepStages = @('beforeStatusPush', 'afterStatusPush')
 
 function Format-ManualStepBanner {
     <#
@@ -1834,19 +1967,236 @@ function Format-ManualStepBanner {
         case, shipment id, load id). Plain text, so it reads the same in the
         console (Send-Payloads colours it) and in the UI's log pane.
     #>
-    param([object[]]$Steps = @())
+    param([object[]]$Steps = @(),
+          # The heading. Blank = chosen from the steps' Stage: the pre-push
+          # stop's steps are headed BEFORE THE STATUS PUSH, the gate's BEFORE
+          # SEND MODIFY (steps without a Stage read as the gate's).
+          [string]$Title = '')
     if (@($Steps).Count -eq 0) { return @() }
     $bar = '!' * 78
-    $lines = @($bar, '!!  MANUAL STEP BEFORE SEND MODIFY - DO THIS IN TMS NOW, THEN CONTINUE', $bar)
+    if (-not $Title) {
+        $Title = '!!  MANUAL STEP BEFORE SEND MODIFY - DO THIS IN TMS NOW, THEN CONTINUE'
+        $stagesSeen = @($Steps | ForEach-Object { if ($_.PSObject.Properties['Stage']) { [string]$_.Stage } } | Where-Object { $_ } | Sort-Object -Unique)
+        if ($stagesSeen.Count -gt 0 -and @($stagesSeen | Where-Object { $_ -ne 'beforeStatusPush' }).Count -eq 0) {
+            $Title = '!!  MANUAL STEP BEFORE THE STATUS PUSH - DO THIS IN TMS NOW (THE LOADS ARE PLANNED), THEN CONTINUE'
+        }
+    }
+    $lines = @($bar, $Title, $bar)
     foreach ($st in @($Steps)) {
         $lines += ('!!  ' + ([string]$st.Step).ToUpperInvariant())
         foreach ($c in @($st.Cases)) {
             $load = (Get-RowValue $c 'SystemLoadId'); if (-not $load) { $load = '?' }
-            $lines += ('!!    {0,-40} ship {1}  load {2}' -f (Get-RowValue $c 'TestCaseId'), (Get-RowValue $c 'LegacyShipNum'), $load)
+            $svcNote = ''
+            $cs = (Get-RowValue $c 'Service').Trim()
+            if ($cs) { $svcNote = "  (record service $cs)" }
+            $lines += ('!!    {0,-40} ship {1}  load {2}{3}' -f (Get-RowValue $c 'TestCaseId'), (Get-RowValue $c 'LegacyShipNum'), $load, $svcNote)
         }
     }
     $lines += $bar
     return @($lines)
+}
+
+function Get-RecordServiceToken {
+    <#
+        The SERVICE the ADD record names - 'P-DRY', 'P-REEFER', 'R-DRY',
+        'T-DRY' ... - the 10 bytes at 221-230 (1-based, like fieldmap.csv;
+        2026-09-24: 216-220 is the equipment type, 221-230 the service code,
+        both landing verbatim in LD_LEG_T). config.manualSteps.recordService
+        { offset, length } may move it; the fieldmap's COMMODITY_CODE /
+        SHIP_MODE_2 / COMMODITY_TEXT are pieces of these two tokens, so the
+        token is read whole here rather than rebuilt from them. '' when the
+        payload has no <Data> record (a WMS message) or is too short - never
+        a throw, this only picks a manual step.
+    #>
+    param([Parameter(Mandatory = $true)][string]$PayloadText, $Config)
+    $offset = 221; $length = 10
+    if ($Config) {
+        $ms = $Config.PSObject.Properties['manualSteps']
+        if ($ms -and $ms.Value -and $ms.Value.PSObject.Properties['recordService'] -and $ms.Value.recordService) {
+            $rs = $ms.Value.recordService
+            if ($rs.PSObject.Properties['offset']) { $offset = [int]$rs.offset }
+            if ($rs.PSObject.Properties['length']) { $length = [int]$rs.length }
+        }
+    }
+    try {
+        $rec = Get-PayloadRecord -PayloadText $PayloadText
+        if ($offset -lt 1 -or $length -lt 1 -or $rec.Length -lt ($offset - 1 + $length)) { return '' }
+        return $rec.Substring($offset - 1, $length).Trim()
+    } catch { return '' }
+}
+
+function Get-ManualStepCases {
+    <#
+        The case records Get-ManualSteps matches on, built from a run's ADD
+        manifest rows: ScenarioId, Name, TestCaseId, LegacyShipNum,
+        SystemLoadId (from $LoadIds when known - status-results.csv or the
+        pre-push check list), Status, QueueLabel, and Service - the service
+        token of the case's ADD record, read from its payload file under
+        $RunDir, so an entry with a `service` pattern can tell a reefer PDRY
+        load from a dry one. Shared by Send-Payloads (both stops) and the
+        UI, so the two never disagree about who gets which step.
+    #>
+    param([object[]]$Rows = @(), [string]$RunDir = '', $Config, [hashtable]$LoadIds = @{})
+    $cases = @()
+    foreach ($row in @($Rows)) {
+        if ($null -eq $row) { continue }
+        $required = (Get-RowValue $row 'Status')
+        $tcId = (Get-RowValue $row 'TestCaseId')
+        if (-not $tcId) { $tcId = Get-TestCaseId -ScenarioId ([string]$row.ScenarioId) -Status $required }
+        $ship = [string](Get-RowValue $row 'LegacyShipNum')
+        $load = ''; if ($LoadIds -and $LoadIds.ContainsKey($ship)) { $load = [string]$LoadIds[$ship] }
+        $svc = ''
+        $file = (Get-RowValue $row 'File')
+        if ($file -and $RunDir) {
+            $p = Join-Path $RunDir $file
+            if (Test-Path $p) { try { $svc = Get-RecordServiceToken -PayloadText ([System.IO.File]::ReadAllText($p)) -Config $Config } catch { $svc = '' } }
+        }
+        $cases += [pscustomobject]@{ ScenarioId = [string](Get-RowValue $row 'ScenarioId'); Name = (Get-RowValue $row 'Name'); TestCaseId = $tcId
+                                     LegacyShipNum = $ship; SystemLoadId = $load; Status = $required; QueueLabel = (Get-RowValue $row 'QueueLabel')
+                                     Service = $svc; File = [string]$file }
+    }
+    return @($cases)
+}
+
+# ---------------------------------------------------------------- the stop before the status push (owner, 2026-10-30)
+# A REGRESSION run that sent setup messages (the two-stop DD rows) or holds a
+# case with a manual step BEFORE the push (the PDRY rows: carrier SCDS /
+# service P-DRY can only be set while the load is PLANNED) STOPS after the
+# setup round, before any status is touched, and waits for the owner: "after
+# setup modify messages stop and then after changing operational status wait
+# for the user to say go ahead". Send-Payloads writes check-before-push.csv
+# (one row per case: ship id, load id, the status TMS holds, stops, legs) and
+# ends; the owner checks, then the push stage is `-MsgTypes ADD -Resume`,
+# which finishes whatever is left of the settle wait (counted from the last
+# setup message, so the checking time counts) and pushes. The file is removed
+# when the pushes start, so "it exists" means "the push is still owed" - the
+# UI's first gate. A single test never stops (owner's choice); a run with
+# neither setup messages nor a pre-push manual step goes straight to the push
+# as before. config.prePushCheck.enabled false switches the stop off.
+$HarnessPrePushCheckColumns = @('TimestampUtc', 'RunId', 'ScenarioId', 'TestCaseId', 'Status', 'QueueLabel',
+                                'LegacyShipNum', 'SystemLoadId', 'StatusNow', 'Stops', 'Legs', 'SetupSent',
+                                'ManualStep', 'Note')
+
+function Get-PrePushCheckPath {
+    # Where a run's check list lives; its presence = the push is owed.
+    param([Parameter(Mandatory = $true)][string]$RunDir)
+    return (Join-Path $RunDir 'check-before-push.csv')
+}
+
+function Test-PrePushCheckWanted {
+    <#
+        Does this run stop before the status push? Yes when it is a REGRESSION
+        run (more than one test case) AND there is something for the owner to
+        check: a setup message went out (the second stop of a DD row - TMS
+        drops the load to OPEN, run-20261030-164849) or a case has a manual
+        step at the beforeStatusPush stage. Never for a single test (owner:
+        "in regression testing"), never when config.prePushCheck.enabled is
+        false. Pure: the caller says what the run holds.
+    #>
+    param([Parameter(Mandatory = $true)]$Config, [bool]$IsSingleTest = $false,
+          [bool]$HasSetupMessages = $false, [bool]$HasManualSteps = $false)
+    $pp = $Config.PSObject.Properties['prePushCheck']
+    if ($pp -and $pp.Value -and $pp.Value.PSObject.Properties['enabled'] -and -not [bool]$pp.Value.enabled) { return $false }
+    if ($IsSingleTest) { return $false }
+    return [bool]($HasSetupMessages -or $HasManualSteps)
+}
+
+function Get-RemainingSettleSeconds {
+    <#
+        How much of a $SettleSeconds wait is still owed when the thing being
+        waited for happened at $LastSentUtc: the full wait when that was just
+        now, nothing when it is already $SettleSeconds in the past. The
+        owner's checking time at the pre-push stop counts toward the settle
+        (2026-10-30: "stop at once, finish the wait after go-ahead").
+    #>
+    param([Parameter(Mandatory = $true)][int]$SettleSeconds, [datetime]$LastSentUtc, [datetime]$NowUtc = [datetime]::MinValue)
+    if ($SettleSeconds -le 0) { return 0 }
+    if ($LastSentUtc -eq [datetime]::MinValue) { return $SettleSeconds }
+    if ($NowUtc -eq [datetime]::MinValue) { $NowUtc = (Get-Date).ToUniversalTime() }
+    $elapsed = ($NowUtc - $LastSentUtc).TotalSeconds
+    if ($elapsed -lt 0) { return $SettleSeconds }
+    $left = [int][Math]::Ceiling($SettleSeconds - $elapsed)
+    if ($left -lt 0) { return 0 }
+    return $left
+}
+
+function Get-LastSentUtcFromRunlog {
+    <#
+        The latest TimestampUtc among the runlog rows (Status OK) whose
+        ScenarioId|MsgType|Queue|LegacyShipNum key is in $Keys - when the
+        last ADD or setup message of a run went out, read back by the push
+        stage that runs in a fresh process after the stop. [datetime]::MinValue
+        when none matches (nothing to count from = the full wait).
+    #>
+    param([object[]]$RunlogRows = @(), [hashtable]$Keys = @{})
+    $last = [datetime]::MinValue
+    foreach ($r in @($RunlogRows)) {
+        if ($null -eq $r) { continue }
+        if ([string]$r.Status -ne 'OK') { continue }
+        $k = ('{0}|{1}|{2}|{3}' -f $r.ScenarioId, $r.MsgType, $r.Queue, $r.LegacyShipNum)
+        if (-not $Keys.ContainsKey($k)) { continue }
+        $t = [datetime]::MinValue
+        try { $t = [datetime]::Parse([string]$r.TimestampUtc, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal) } catch { continue }
+        if ($t -gt $last) { $last = $t }
+    }
+    return $last
+}
+
+function Format-PrePushCheckLines {
+    <#
+        The check list as console / log lines: one per case (test case, ship
+        id, load id, the status TMS holds now, stops / legs, whether a setup
+        message went out, the manual step if any), then the counts by status.
+        Plain text, shared by Send-Payloads and the UI's log pane.
+    #>
+    param([object[]]$Rows = @())
+    $lines = @()
+    foreach ($r in @($Rows)) {
+        if ($null -eq $r) { continue }
+        $load = (Get-RowValue $r 'SystemLoadId'); if (-not $load) { $load = '?' }
+        $extra = @()
+        if ((Get-RowValue $r 'SetupSent') -eq 'True') { $extra += 'setup sent' }
+        $sl = ''
+        if ((Get-RowValue $r 'Stops') -ne '' -or (Get-RowValue $r 'Legs') -ne '') { $sl = ('stops {0} legs {1}' -f (Get-RowValue $r 'Stops'), (Get-RowValue $r 'Legs')) }
+        if ($sl) { $extra += $sl }
+        $man = (Get-RowValue $r 'ManualStep')
+        if ($man) { $extra += ('MANUAL: ' + $man) }
+        $note = (Get-RowValue $r 'Note')
+        if ($note) { $extra += $note }
+        $lines += ('  {0,-46} ship {1}  load {2,-9} now {3,-16} wants {4,-16} {5}' -f (Get-RowValue $r 'TestCaseId'), (Get-RowValue $r 'LegacyShipNum'), $load, (Get-RowValue $r 'StatusNow'), (Get-RowValue $r 'Status'), ($extra -join '; ')).TrimEnd()
+    }
+    $byStatus = @{}
+    foreach ($r in @($Rows)) { if ($null -eq $r) { continue }; $s = (Get-RowValue $r 'StatusNow'); if (-not $s) { $s = '?' }; if (-not $byStatus.ContainsKey($s)) { $byStatus[$s] = 0 }; $byStatus[$s]++ }
+    if ($byStatus.Count -gt 0) {
+        $lines += ('  now: ' + ((@($byStatus.Keys | Sort-Object) | ForEach-Object { '{0} at {1}' -f $byStatus[$_], $_ }) -join ', '))
+    }
+    return @($lines)
+}
+
+function Get-StatusApiSetupCaseRules {
+    <#
+        How a case that sent a SETUP message (a two-stop DD row) is pushed
+        (owner, 2026-10-30: "DD setups are gonna lead to it being in open so
+        change to planned first and then tender or tender accept and keep
+        carrier code as wenl"): config.statusApi.setupCases -
+          replanFromOpen      a load FOUND at OPEN before its push is walked
+                              up from OPEN (setLoadToPlanned first) instead
+                              of being refused as off the ladder; only where
+                              the queue's status API has that operation
+          fallbackCarrierCode the carrier to accept with when the re-planned
+                              load has none (Set-ShipmentStatus
+                              -FallbackCarrierCode); blank = none
+        Read from the RESOLVED config (the run's queue merged in), so a queue
+        may carry its own under statusApi.byQueue. Defaults: off, none.
+    #>
+    param([Parameter(Mandatory = $true)]$Config)
+    $out = [pscustomobject]@{ ReplanFromOpen = $false; FallbackCarrierCode = '' }
+    $sa = $Config.PSObject.Properties['statusApi']
+    if (-not ($sa -and $sa.Value -and $sa.Value.PSObject.Properties['setupCases'] -and $sa.Value.setupCases)) { return $out }
+    $sc = $sa.Value.setupCases
+    if ($sc.PSObject.Properties['replanFromOpen']) { $out.ReplanFromOpen = [bool]$sc.replanFromOpen }
+    if ($sc.PSObject.Properties['fallbackCarrierCode']) { $out.FallbackCarrierCode = ([string]$sc.fallbackCarrierCode).Trim() }
+    return $out
 }
 
 function Update-RegressionCsv {
@@ -2746,3 +3096,397 @@ function Invoke-DbQuery {
     if ($Config -and -not $Invoker) { Write-HarnessLog -Config $Config -Message ("LOADDB QUERY OK rows=$($parsed.RowCount) truncated=$($parsed.Truncated)") }
     return $parsed
 }
+
+# ============================================================== performance runs
+# (owner, 2026-10-14: "create in UI for addssm, addnonssm, modifyssm and
+# modifynonssm, where i can choose any one of these and it will ask for
+# number of shipments and then send that many payloads for that in the
+# queue i selected for performance testing following the rules i gave like
+# it should exist in db and select any add or modify i have in our harness
+# which only need one modify or add and the create report to check before
+# the modify the fields we usually check and after modify what happened -
+# after add and modify are sent wait for 120 secs").
+#
+# A performance run is N test cases of ONE kind, cut from a registry the
+# harness already has - the SSM one (config.registries.regression) or the
+# non-SSM one (config.registries.modifyNonSsm) - never a new payload shape.
+# Only rows that need exactly one message per phase qualify: an ADD kind
+# takes rows whose sequence starts with an ADD and that send no setup
+# message (only the ADD goes out, the MODIFY columns are dropped); a
+# MODIFY kind takes rows whose sequence is exactly ADD then one MODIFY, no
+# setup, no stop-add. Never a row that needs the operator's hand at the
+# gate (config.manualSteps), a fixed or extra shipment id, or one whose
+# shipment is not meant to exist. Every case runs at its family's LANDING
+# status (SSM PLANNED, WRS / WMS OPEN), so the ADD phase reads the shipment
+# and its load id from the database the queue feeds and pushes nothing -
+# the owner's "it should exist in db" - and the MODIFY phase goes through
+# the same gate as every run. The N rows cycle the eligible ones, each copy
+# renamed <scenario_id>_P001 ... so the report keeps one line per shipment.
+# Send-Payloads waits timing.performanceSettleSeconds (40 since 2026-10-28,
+# 120 before) after the ADDs and after the MODIFYs of such a run (manifest
+# column RunKind = PERFORMANCE, stamped by Generate-Payloads -RunKind) - the
+# owner's number for this run shape, replacing every other wait rule.
+
+$script:HarnessRunKindPerformance = 'PERFORMANCE'
+$script:HarnessPerformanceKinds = @(
+    [pscustomobject]@{ Kind = 'ADD_SSM';       Label = 'ADD SSM';        MsgType = 'ADD';    RegistryKey = 'regression';   Description = 'N ADDs cut from the SSM registry, each shipment verified in the database at PLANNED; no MODIFY phase' }
+    [pscustomobject]@{ Kind = 'ADD_NONSSM';    Label = 'ADD non-SSM';    MsgType = 'ADD';    RegistryKey = 'modifyNonSsm'; Description = 'N ADDs cut from the non-SSM registry (WRS / WMS), each verified in the database at OPEN; no MODIFY phase' }
+    [pscustomobject]@{ Kind = 'MODIFY_SSM';    Label = 'MODIFY SSM';     MsgType = 'MODIFY'; RegistryKey = 'regression';   Description = 'N ADDs verified in the database at PLANNED, the gate, then N MODIFYs (SSM)' }
+    [pscustomobject]@{ Kind = 'MODIFY_NONSSM'; Label = 'MODIFY non-SSM'; MsgType = 'MODIFY'; RegistryKey = 'modifyNonSsm'; Description = 'N ADDs verified in the database at OPEN, the gate, then N MODIFYs (WRS / WMS)' }
+)
+
+function Get-HarnessRunKindPerformance { return $script:HarnessRunKindPerformance }
+function Get-HarnessRunKinds { return @('', $script:HarnessRunKindPerformance) }
+function Get-PerformanceKinds { return @($script:HarnessPerformanceKinds) }
+
+function Get-PerformanceKind {
+    # One kind by name - 'MODIFY_SSM', 'modify ssm', 'MODIFY non-SSM' all
+    # resolve; anything else is refused by name with the list.
+    param([Parameter(Mandatory = $true)][string] $Kind)
+    $k = $Kind.Trim().ToUpper().Replace('-', '').Replace(' ', '_')
+    foreach ($entry in $script:HarnessPerformanceKinds) { if ($entry.Kind -eq $k) { return $entry } }
+    throw "unknown performance kind '$Kind' - one of $(@($script:HarnessPerformanceKinds | ForEach-Object { $_.Kind }) -join ', ')"
+}
+
+function Get-PerformanceRegistryPath {
+    # The registry a kind cuts from: config.registries.<RegistryKey>
+    # (relative to the harness folder), the shipped file name when the
+    # config has no such entry.
+    param([Parameter(Mandatory = $true)]$Config, [Parameter(Mandatory = $true)][string] $Kind, [string] $HarnessRoot = '')
+    $k = Get-PerformanceKind -Kind $Kind
+    $path = 'scenarios.csv'
+    if ($k.RegistryKey -eq 'modifyNonSsm') { $path = 'scenarios-nonssm.csv' }
+    $rp = $Config.PSObject.Properties['registries']
+    if ($rp -and $rp.Value) {
+        $ep = $rp.Value.PSObject.Properties[$k.RegistryKey]
+        if ($ep -and "$($ep.Value)".Trim() -ne '') { $path = "$($ep.Value)".Trim() }
+    }
+    if ($HarnessRoot) { $path = Resolve-HarnessPath -HarnessRoot $HarnessRoot -Path $path }
+    return $path
+}
+
+function Get-PerformanceLandingStatus {
+    # Where a loaded row's ADD lands: its family's addLandsAt (SSM PLANNED,
+    # WRS / WMS OPEN). That is the one status a performance case runs at.
+    param([Parameter(Mandatory = $true)]$Scenario, $Config, [string] $HarnessRoot = '')
+    $fam = ''
+    if ($Scenario.PSObject.Properties['Family']) { $fam = [string]$Scenario.Family }
+    if ($Config) { return [string](Get-HarnessFamily -Config $Config -Name $fam -HarnessRoot $HarnessRoot).AddLandsAt }
+    return 'PLANNED'
+}
+
+function Test-PerformanceEligible {
+    <#
+        Why a loaded registry row CANNOT be a performance case of this kind
+        - '' when it can. The rules are the owner's: a case needs exactly
+        one ADD (an ADD kind) or exactly one ADD and one MODIFY (a MODIFY
+        kind), nothing else creates or changes the shipment, it runs where
+        its ADD lands, and nobody has to touch TMS by hand in between.
+    #>
+    param([Parameter(Mandatory = $true)]$Scenario, [Parameter(Mandatory = $true)][string] $Kind, $Config, [string] $HarnessRoot = '')
+    $k = Get-PerformanceKind -Kind $Kind
+    if ($Scenario.PSObject.Properties['Enabled'] -and -not $Scenario.Enabled) { return 'disabled' }
+    $seq = @($Scenario.ActionSequence)
+    if ($seq.Count -eq 0 -or $seq[0] -ne 'ADD') { return "its sequence ($($seq -join ';')) does not start with an ADD" }
+    $setups = @()
+    if ($Scenario.PSObject.Properties['SetupActions']) { $setups = @($Scenario.SetupActions) }
+    if ($setups.Count -gt 0) { return "it sends a setup message ($($setups -join ';')) - more than one message creates the shipment" }
+    if ($k.MsgType -eq 'MODIFY') {
+        if ($seq.Count -ne 2 -or $seq[1] -ne 'MODIFY') { return "its sequence ($($seq -join ';')) is not exactly ADD then one MODIFY" }
+        $stopAdds = @()
+        if ($Scenario.PSObject.Properties['StopAddActions']) { $stopAdds = @($Scenario.StopAddActions) }
+        if ($stopAdds.Count -gt 0) { return 'its MODIFY adds a stop (stop_add_actions)' }
+    }
+    $msid = ''
+    if ($Scenario.PSObject.Properties['ModifyShipId']) { $msid = "$($Scenario.ModifyShipId)".Trim() }
+    if ($msid -ne '') { return "modify_ship_id is '$msid' - the MODIFY would not target its own ADD" }
+    $exp = ''
+    if ($Scenario.PSObject.Properties['ExpectedStatus']) { $exp = "$($Scenario.ExpectedStatus)".Trim().ToUpper() }
+    if ($exp -eq 'ABSENT') { return 'expected_status ABSENT - the shipment is not meant to exist' }
+    $lands = Get-PerformanceLandingStatus -Scenario $Scenario -Config $Config -HarnessRoot $HarnessRoot
+    $app = @()
+    if ($Scenario.PSObject.Properties['ApplicableStatuses']) { $app = @($Scenario.ApplicableStatuses) }
+    if ($app -notcontains $lands) { return "it does not run at $lands, where its ADD lands (applicable_statuses $($app -join ';'))" }
+    if ($Config) {
+        $name = ''
+        if ($Scenario.PSObject.Properties['Name']) { $name = [string]$Scenario.Name }
+        $case = [pscustomobject]@{ ScenarioId = [string]$Scenario.ScenarioId; Name = $name; TestCaseId = ''; LegacyShipNum = ''; SystemLoadId = '' }
+        if (@(Get-ManualSteps -Config $Config -Cases @($case) -IgnoreService).Count -gt 0) { return 'it needs a manual step at the gate (config.manualSteps)' }
+    }
+    return ''
+}
+
+function Get-PerformanceEligibleScenarios {
+    # Every loaded row with its verdict for this kind: Eligible, and the
+    # Reason when it is not, plus the status it would run at. Keeps the
+    # ineligible ones so a caller can say why a row is not in the run.
+    param([object[]] $Scenarios = @(), [Parameter(Mandatory = $true)][string] $Kind, $Config, [string] $HarnessRoot = '')
+    $out = @()
+    foreach ($s in @($Scenarios)) {
+        if ($null -eq $s) { continue }
+        $why = Test-PerformanceEligible -Scenario $s -Kind $Kind -Config $Config -HarnessRoot $HarnessRoot
+        $name = ''; $fam = ''
+        if ($s.PSObject.Properties['Name']) { $name = [string]$s.Name }
+        if ($s.PSObject.Properties['Family']) { $fam = [string]$s.Family }
+        $out += [pscustomobject]@{
+            Scenario = $s; ScenarioId = [string]$s.ScenarioId; Name = $name; Family = $fam
+            LandsAt = (Get-PerformanceLandingStatus -Scenario $s -Config $Config -HarnessRoot $HarnessRoot)
+            Eligible = ($why -eq ''); Reason = $why
+        }
+    }
+    return @($out)
+}
+
+function ConvertTo-HarnessCsvCell {
+    # One CSV cell, quoted only when it has to be (comma, quote, newline,
+    # or leading / trailing whitespace - which Excel and Import-Csv would
+    # otherwise eat). The same rule tools/Import-ScenarioSheet.ps1 writes
+    # the shipped registries with.
+    param([AllowEmptyString()][string] $Value)
+    if ($null -eq $Value) { return '' }
+    if ($Value -match '[,"\r\n]' -or $Value -ne $Value.Trim()) { return '"' + $Value.Replace('"', '""') + '"' }
+    return $Value
+}
+
+function New-PerformanceRegistry {
+    <#
+        Cut a performance registry of $Count rows of one $Kind from
+        $SourcePath and write it to $OutPath (CRLF, UTF-8 without BOM, the
+        source's columns). Rows cycle the eligible source rows in registry
+        order; each copy is renamed <scenario_id>_<Suffix><nnn>, pinned to
+        its landing status, stripped of setup / stop-add / fixed-id columns,
+        and - for an ADD kind - of every MODIFY column with action_sequence
+        ADD; a MODIFY kind keeps modify_fields with ADD;MODIFY. The file is
+        loaded back through Import-HarnessScenarios before it is returned,
+        so a registry that would fail Generate-Payloads never reaches it.
+        Returns Kind, Count, Path, Source, Eligible (ids), Excluded (with
+        reasons), Rows (new id -> source, family, status) and Statuses.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string] $SourcePath,
+        [Parameter(Mandatory = $true)][string] $Kind,
+        [Parameter(Mandatory = $true)][int]    $Count,
+        [Parameter(Mandatory = $true)][string] $OutPath,
+        $Config,
+        [hashtable] $FieldMap,
+        [hashtable] $FieldMaps,
+        [string] $HarnessRoot = '',
+        [string] $Suffix = 'P',
+        # Restrict the cycled rows to these scenario ids (the rows ticked in
+        # the window); blank = every eligible row. A name that is not an
+        # eligible row is refused.
+        [string[]] $Only = @(),
+        [switch] $Force
+    )
+    if ($Count -lt 1) { throw "a performance run needs at least one shipment - got $Count" }
+    $k = Get-PerformanceKind -Kind $Kind
+    if (-not (Test-Path $SourcePath)) { throw "registry not found: $SourcePath" }
+    $rows = @(Import-HarnessScenarios -Path $SourcePath -FieldMap $FieldMap -FieldMaps $FieldMaps -Config $Config)
+    $checked = @(Get-PerformanceEligibleScenarios -Scenarios $rows -Kind $k.Kind -Config $Config -HarnessRoot $HarnessRoot)
+    $eligible = @($checked | Where-Object { $_.Eligible })
+    if ($eligible.Count -eq 0) {
+        throw ("no row of $SourcePath can be a $($k.Label) performance case: " + (@($checked | ForEach-Object { '{0} ({1})' -f $_.ScenarioId, $_.Reason }) -join '; '))
+    }
+    $wanted = @($Only | ForEach-Object { [string]$_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($wanted.Count -gt 0) {
+        foreach ($w in $wanted) {
+            if (@($eligible | Where-Object { $_.ScenarioId -eq $w }).Count -eq 0) {
+                $why = @($checked | Where-Object { $_.ScenarioId -eq $w } | ForEach-Object { $_.Reason })
+                if ($why.Count -gt 0) { throw "-Only names $w, which cannot be a $($k.Label) performance case: $($why[0])" }
+                throw "-Only names $w, which is not in $SourcePath"
+            }
+        }
+        $eligible = @($eligible | Where-Object { $wanted -contains $_.ScenarioId })
+    }
+    if ((Test-Path $OutPath) -and -not $Force) { throw "$OutPath exists - pass -Force to overwrite it" }
+
+    $columns = @($rows[0].Row0.PSObject.Properties | ForEach-Object { [string]$_.Name })
+    foreach ($need in @('scenario_id', 'action_sequence', 'applicable_statuses', 'setup_actions', 'stop_add_actions', 'modify_ship_id')) {
+        if ($columns -notcontains $need) { $columns += $need }
+    }
+    $modCols = @(Get-HarnessModifyMsgTypes | ForEach-Object { Get-HarnessModifyFieldColumn $_ })
+    $firstModCol = Get-HarnessModifyFieldColumn 'MODIFY'
+    $width = [Math]::Max(3, ([string]$Count).Length)
+    $lines = @((@($columns | ForEach-Object { ConvertTo-HarnessCsvCell $_ }) -join ','))
+    $made = @()
+    for ($i = 0; $i -lt $Count; $i++) {
+        $pick = $eligible[$i % $eligible.Count]
+        $src = $pick.Scenario.Row0
+        $cells = @{}
+        foreach ($c in $columns) { $cells[$c] = (Get-RowValue $src $c) }
+        $newId = ('{0}_{1}{2}' -f $pick.ScenarioId, $Suffix, ([string]($i + 1)).PadLeft($width, '0'))
+        $cells['scenario_id'] = $newId
+        $cells['applicable_statuses'] = [string]$pick.LandsAt
+        $cells['setup_actions'] = ''
+        $cells['stop_add_actions'] = ''
+        $cells['modify_ship_id'] = ''
+        if ($k.MsgType -eq 'ADD') {
+            $cells['action_sequence'] = 'ADD'
+            foreach ($mc in $modCols) { if ($cells.ContainsKey($mc)) { $cells[$mc] = '' } }
+        } else {
+            $cells['action_sequence'] = 'ADD;MODIFY'
+            foreach ($mc in $modCols) { if ($mc -ne $firstModCol -and $cells.ContainsKey($mc)) { $cells[$mc] = '' } }
+        }
+        $lines += (@($columns | ForEach-Object { ConvertTo-HarnessCsvCell ([string]$cells[$_]) }) -join ',')
+        $made += [pscustomobject]@{ ScenarioId = $newId; Source = $pick.ScenarioId; Name = $pick.Name; Family = $pick.Family; Status = [string]$pick.LandsAt }
+    }
+    $dir = Split-Path -Parent $OutPath
+    if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    [System.IO.File]::WriteAllText($OutPath, (($lines -join "`r`n") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+    $back = @(Import-HarnessScenarios -Path $OutPath -FieldMap $FieldMap -FieldMaps $FieldMaps -Config $Config)
+    if ($back.Count -ne $Count) { throw "wrote $Count performance row(s) to $OutPath but $($back.Count) load back" }
+    return [pscustomobject]@{
+        Kind = $k; Count = $Count; Path = $OutPath; Source = $SourcePath
+        Eligible = @($eligible | ForEach-Object { $_.ScenarioId })
+        Excluded = @($checked | Where-Object { -not $_.Eligible } | ForEach-Object { [pscustomobject]@{ ScenarioId = $_.ScenarioId; Reason = $_.Reason } })
+        Rows = @($made)
+        Statuses = @($made | ForEach-Object { $_.Status } | Sort-Object -Unique)
+    }
+}
+
+function Test-PerformanceManifest {
+    # Is this manifest a performance run? Generate-Payloads -RunKind
+    # PERFORMANCE stamps every row's RunKind column; older manifests have
+    # no such column and read as an ordinary run.
+    param([object[]] $Manifest = @())
+    foreach ($row in @($Manifest)) {
+        if ($null -eq $row) { continue }
+        if ((Get-RowValue $row 'RunKind').Trim().ToUpper() -eq $script:HarnessRunKindPerformance) { return $true }
+    }
+    return $false
+}
+
+function Get-PerformanceSettleSeconds {
+    # The ONE stage wait of a performance run - after the ADDs before the
+    # status read, between MODIFY rounds and after the last MODIFY before
+    # the status read: timing.performanceSettleSeconds (40 when the key is
+    # absent; owner, 2026-10-28: "after sending payloads in performance
+    # testing only wait 40 secs be it any performance testing at the end";
+    # 120 from 2026-10-14: "after add and modify are sent wait for 120
+    # secs"). -1 when the manifest is not a performance run, so the
+    # ordinary rules stand. It REPLACES the single-test rule, the
+    # regression floor and the per-queue / per-family rules: the owner's
+    # number for this run shape.
+    param([Parameter(Mandatory = $true)]$Config, [object[]] $Manifest = @())
+    if (-not (Test-PerformanceManifest -Manifest $Manifest)) { return -1 }
+    $v = 40
+    $tp = $Config.PSObject.Properties['timing']
+    if ($tp -and $tp.Value -and $tp.Value.PSObject.Properties['performanceSettleSeconds']) {
+        try { $v = [int]$tp.Value.performanceSettleSeconds } catch { $v = 40 }
+    }
+    if ($v -lt 0) { $v = 0 }
+    return $v
+}
+
+# ============================================================== xlsx reading
+# The owner's scenario workbook is read without Excel: the .xlsx is a zip of
+# XML parts. Moved here from tools/Import-ScenarioSheet.ps1 on 2026-10-14 so
+# tools/Import-EdiSheet.ps1 reads the same way. Rows come back as arrays of
+# cell strings indexed by column; missing cells are empty strings.
+
+function Read-ZipEntryText {
+    param($Zip, [string]$Name)
+    $entry = $Zip.GetEntry($Name)
+    if ($null -eq $entry) { return $null }
+    $reader = New-Object System.IO.StreamReader($entry.Open(), [System.Text.Encoding]::UTF8)
+    try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+}
+
+function ConvertTo-ColumnIndex {
+    # "A" -> 0, "D" -> 3, "AA" -> 26
+    param([string]$Ref)
+    $letters = ($Ref -replace '\d', '').ToUpper()
+    $n = 0
+    foreach ($ch in $letters.ToCharArray()) { $n = $n * 26 + ([int]$ch - [int][char]'A' + 1) }
+    return $n - 1
+}
+
+function Open-XlsxArchive {
+    # The workbook as a read-only zip, opened with FileShare ReadWrite so it
+    # still reads while the owner has it open in Excel (2026-10-21: the
+    # import tools and the drift tests failed with "being used by another
+    # process" whenever the sheet was open). Dispose closes the stream.
+    param([string]$Path)
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try { return (New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Read)) }
+    catch { $fs.Dispose(); throw }
+}
+
+function Get-XlsxSheetNames {
+    param([string]$Path)
+    $zip = Open-XlsxArchive -Path $Path
+    try {
+        [xml]$wb = Read-ZipEntryText $zip 'xl/workbook.xml'
+        return @($wb.workbook.sheets.sheet | ForEach-Object { [string]$_.name })
+    } finally { $zip.Dispose() }
+}
+
+function Read-XlsxSheet {
+    # Returns an array of rows; each row is an array of cell strings indexed
+    # by column (missing cells are '').
+    param([string]$Path, [string]$Name)
+    $zip = Open-XlsxArchive -Path $Path
+    try {
+        [xml]$wb = Read-ZipEntryText $zip 'xl/workbook.xml'
+        [xml]$rels = Read-ZipEntryText $zip 'xl/_rels/workbook.xml.rels'
+        $rid = $null
+        foreach ($s in $wb.workbook.sheets.sheet) {
+            if ($s.name -eq $Name) { $rid = $s.GetAttribute('id', 'http://schemas.openxmlformats.org/officeDocument/2006/relationships') }
+        }
+        if (-not $rid) {
+            $names = @($wb.workbook.sheets.sheet | ForEach-Object { $_.name }) -join ', '
+            throw "sheet '$Name' not found in $Path (sheets: $names)"
+        }
+        $target = $null
+        foreach ($r in $rels.Relationships.Relationship) { if ($r.Id -eq $rid) { $target = $r.Target } }
+        if (-not $target) { throw "no relationship for sheet '$Name'" }
+        if ($target.StartsWith('/')) { $target = $target.Substring(1) } else { $target = 'xl/' + $target }
+
+        $strings = @()
+        $ssText = Read-ZipEntryText $zip 'xl/sharedStrings.xml'
+        if ($ssText) {
+            [xml]$ss = $ssText
+            foreach ($si in $ss.sst.si) { $strings += [string]$si.InnerText }
+        }
+
+        [xml]$sheet = Read-ZipEntryText $zip $target
+        $rows = @()
+        foreach ($row in $sheet.worksheet.sheetData.row) {
+            $cells = @{}
+            $max = -1
+            foreach ($c in @($row.c)) {
+                if ($null -eq $c) { continue }
+                $idx = ConvertTo-ColumnIndex ([string]$c.r)
+                $t = ''
+                if ($c.HasAttribute('t')) { $t = [string]$c.t }
+                $v = ''
+                if ($t -eq 's') {
+                    $v = $strings[[int]$c.v]
+                } elseif ($t -eq 'inlineStr') {
+                    $v = [string]$c.is.InnerText
+                } else {
+                    $vNode = $c.SelectSingleNode('*[local-name()="v"]')
+                    if ($null -ne $vNode) { $v = [string]$vNode.InnerText }
+                }
+                $cells[$idx] = $v
+                if ($idx -gt $max) { $max = $idx }
+            }
+            $arr = @()
+            for ($i = 0; $i -le $max; $i++) {
+                if ($cells.ContainsKey($i)) { $arr += [string]$cells[$i] } else { $arr += '' }
+            }
+            $rows += ,$arr
+        }
+        return ,$rows
+    } finally { $zip.Dispose() }
+}
+
+# ---------------------------------------------------------------- helpers
+function Get-Cell {
+    param($Row, [int]$Index)
+    if ($Index -lt 0 -or $Index -ge $Row.Count) { return '' }
+    return [string]$Row[$Index]
+}
+

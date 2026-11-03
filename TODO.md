@@ -1,5 +1,1032 @@
 # TODO
 
+## 2026-11-03 - PERFORMANCE: the four BUDEX kinds from the Budex sheet - Accept/Decline, Budex Other, GetAvailable, GetLocDetail - DONE, first live run owed
+
+Owner (the full brief: `briefs/2026-11-03-budex-performance.md`; it
+arrived pasted OVER CLAUDE.md, which was restored from git plus the
+uncommitted work): "I have added payloads in scenario template in budex
+sheet i have added all payloads and have given what has to be changed for
+performance testing. combine accept and decilne togther for performance
+testing and TSPUpd, SET, ShipTSP, ArrivalTSPUpd these named as budex -
+other and make sure you have to combine together and keep them equally,
+sent so we have four new performance testing: 1. Accept/Decline
+2. BudexOther 3. GetAvailable 4. GetLocDetail".
+
+**The sheet.** `Budex`, no header: GetAvailable and GetLocDetails
+(BudXRequest REQUESTS - `<Param Name=".." Value=".."/>` entries), then a
+heading "Accept/Decline" over Accept and Decline, then "Other
+communication" over ArrivalTSPUpd, SET, TSPUpd, ShipTSP (CARRIER
+UPDATES - Action `CarrierUpdate`, `<UpdateValue>` with `<ID>` the load
+id, `<Scac>` the carrier, `<Response>` naming the update). The brief
+says what changes: GetLocDetail `LocationID` from GRAN / LA / STL / OHCO /
+FCL / BLDV "equally used"; GetAvailable `ShipmentNumber`, `SCAC`,
+`Status` ("Tendered, In Transit, Accepted"), `StartDate` / `EndDate`
+("start and end date in load level same as load status"); the carrier
+updates `ID` + `Scac` "available in db for tendered, in transit and
+accepted load status".
+
+**Done.** The EDI / TU shape once more: `tools\Import-BudexSheet.ps1`
+writes `scenarios-budex.csv` (`scenario_id, enabled, name, kind, action,
+statuses, change_elements, payload`; the headings group the rows -
+`-KindOn` -> BUDEX_ACCEPT_DECLINE / BUDEX_OTHER, an ungrouped row is
+BUDEX_<Action>; `-ChangesByAction` carries the brief; `-Statuses` the
+three statuses on every shipment-bound row; `tests/22` pins the file
+against the sheet). `config.registries.budex`, `config.performance.budex`
+(locations, statusText, loadDates, paramSources, elementSources). Lib
+(`lib/Performance.Common.ps1`, Budex section): `Import-BudexScenarios`,
+`Group-BudexRowsByKind`, `Get-BudexPerformanceKinds` (four kinds, `Rows`,
+`Target`, `Source` database / locations), `Get-BudexShipmentValues`,
+`New-BudexPayload`, `Test-BudexPayload`, `Get-BudexExpectedValues`,
+`Write-BudexRunFiles`; `Get-DbShipmentPool` / `-Spread` take
+`-ExtraColumns` (the load's date columns ride along on the pool row).
+`New-PerformanceRun`: a shipment kind = ONE pool spread equally over
+TENDERED / IN_TRANSIT / TENDER_ACCEPTED with a carrier, SSM-shaped keys,
+dealt over the rows in turn (`-Report` against the Azure TMS on
+2026-11-03: 10 asked, 4 / 3 / 3, dates populated); the location kind
+touches no database. Test-Payload BUDEX branch; Send-Payloads records
+"N/A (no shipment)" for a GetLocDetail row and reads nothing; Verify-Ids
+skips blank ids; the UI shows the kind's `Target`.
+
+**Decided with the owner (2026-11-03).** StartDate / EndDate = the load's
+`STRD_DTT` date + 000000 and `END_DTT` date + 235959 (the whole day, the
+sheet's 20261021000000 / 20261022235959 shape; probed on LD_LEG_T, both
+populated at all three statuses). The SCAC Param is the BARE carrier code
+(the template had `" SFIK,"`, a list shape). Status = Tendered / In
+Transit / Accepted (`budex.statusText`). The pool stays SSM-shaped so the
+status after the message can be read as for every case. Everything else
+in each message - Tsp (a 2024 stamp on Accept), UsrID, Seq,
+DeclineReasonCD NP, DestDepartTSP - is the sheet's, untouched.
+
+**The queue (owner, later on 2026-11-03: "for these 4 new performance
+testing there is a new queue - only for these 4 thats
+PCS.WM.SCI.PAYLOAD").** `routing.queueLabels` labels it `SCI`;
+`routing.queueProfiles` puts it on `AZURE_TMS` (owner: it feeds the Azure
+SQL TMS), a second carrier outside the WM / ASB pair that the swap tool
+and `Get-AzureQueuePair` ignore by design; `config.performance.budex.queue`
+locks the four kinds to it (owner: locked, not a default) - the kinds
+carry `Queue`, New-PerformanceRun takes it when `-Queue` is blank and
+refuses any other queue by name, the UI's Queue box moves to it. Found on
+the way: the swap tool's line regex missed a queueProfiles line that is
+not the block's last on a CRLF file (`,\r` before the newline) - fixed
+with `\r?`; `tests/18` now expects the SCI queue beside the carrier.
+
+**Owed - the first live run of each kind.** Questions only a live run
+answers: does TMS take a CarrierUpdate from `PCS.WM.SCI.PAYLOAD` as the
+owner expects; what Accept does to a TENDERED load
+(expected TENDER_ACCEPTED - read, not judged) and to one already
+accepted / in transit; whether the list-shaped SCAC mattered. Proved so
+far: headless GetLocDetail x 7 built, proved and dry-run; `-Report` for
+Accept/Decline against the WM database (read-only). Nothing sent.
+
+## 2026-11-02 - Modify Non-SSM on the ASB (SOAP) queue: the planning step as a SOAP operation - CODE DONE, the OPERATION NAME still owed (TS1 stopped answering)
+
+Owner: "modify non ssm for asb queue is not working use the soap calls we
+use for modify and follow the same rules as wm queues in terms of carrier
+id".
+
+**What was wrong.** Nothing broken - the designed refusal. A WRS / WMS
+push starts at OPEN with `setLoadToPlanned`, which existed only as the
+APIM JSON template, so with the AZURE_TMS profile on WM the ASB queue
+(TS1 SOAP) could not plan a load: Generate refused the run by name and
+the UI's Modify Non-SSM mode moved the Queue box to WM (the 2026-10-13
+design). The owner wants the SOAP path to carry the whole ladder.
+
+**Done.** The SOAP planning step is a configured operation, exactly as
+the return-to-open name is: `config.statusApi.operations.setLoadToPlanned`
+(`element`, `operationName`, optional `envelope` lines with `{{element}}`
+/ `{{operationName}}` / `{{loadId}}` / `{{planId}}`; the built-in body is
+the LoadPlan shape - SystemLoadID + the constant SystemPlanID - that
+`processLoadReturnToOpen` takes, the only plan-level operation whose
+shape TS1 has accepted). `New-StatusApiEnvelope -Operation
+setLoadToPlanned` renders it; `Get-StatusApiSoapOperations -Settings`
+adds it to the three built-in envelopes when the name is set, and
+`Test-StatusApiOperationAvailable` / `Get-QueuesWithStatusApiOperation` /
+`Get-StatusApiOperationGap` / `Get-RowPushPlan` / the UI's queue switch
+all read that - so with the name in config every queue can plan, nothing
+is refused, the box stays where the operator put it, and the walk from
+OPEN (plan, tender, accept), the carrier read AFTER the planning step,
+the WMS stated NFIL, the setup-case WENL fallback are the one
+`Set-ShipmentStatus` for SOAP and JSON alike (`tests/13` runs the SOAP
+walk at all three statuses and the three carrier rules; `tests/18` both
+config states; `tests/17` pins the refusals with the name blanked).
+`Set-ShipmentStatus.ps1 -FromStatus OPEN` walks one load headless and
+`-WhatIfEnvelope` prints the SOAP planning body. **The name is never
+guessed** (2026-09-03): with `operationName` blank everything behaves as
+on 2026-11-01, the refusal now saying what is blank and what finds it.
+`tools\Probe-StatusApiOperation.ps1 -For setLoadToPlanned` carries the
+candidate list (`setLoadToPlanned`, `processSetLoadToPlanned`,
+`processLoadSetToPlanned`, `processLoadToPlanned`, ... with the known-bad
+`ProcessLoadReturnToOpen` as the control) and the closing hint.
+
+**Still owed - the name.** The probe could not run: two `?wsdl` fetches
+(the WSDL is the authority on the shape) died with HTTP 524 at the proxy,
+and from then on TS1 answered NOTHING - every probe call and even the
+control name timed out at 60-240 s, from 15:45 UTC through at least
+17:45 UTC with 15- and 30-minute pauses between single checks (the
+owner's SSM run on ASB had 200s in ~250 ms at 15:32). The Axis front end
+is up (a garbage POST gets an instant 500, with or without auth); it is
+the operation dispatch behind it that hangs, so the TMS web service
+needs someone on the TMS side to restart it. The owner's
+`run-20261102-164244` (4 WRS rows x 4 statuses on ASB) was refused at
+Generate by this gap, as designed. So `operationName` ships BLANK and
+Modify Non-SSM on ASB is refused exactly as before until:
+
+1. `powershell -NoProfile -Command "& .\tools\Probe-StatusApiOperation.ps1 -For setLoadToPlanned"`
+   (when TS1 answers again; the control row must say NOT DEFINED first).
+2. Put the DEFINED name into `config.statusApi.operations.setLoadToPlanned
+   .operationName` (and `element` if the body element differs).
+3. `.\Set-ShipmentStatus.ps1 -ShipmentNumber <a WRS id at OPEN> -TargetStatus PLANNED -FromStatus OPEN -WhatIfEnvelope`,
+   then without `-WhatIfEnvelope` on one load: a schema fault names the
+   element the service wants - put that body in `envelope`; the DB poll
+   at 305 is the proof.
+4. One Modify Non-SSM single case on ASB at TENDER_ACCEPTED, then the matrix.
+
+Never fetch `?wsdl` while anyone is running against TS1.
+
+## 2026-10-30 - the full WM matrix: all 33 two-stop DD cases at OPEN before the push (TMS-side); re-plan from OPEN, WENL as the fallback carrier, and a STOP after the setup messages - DONE, first live run owed
+
+`run-20261030-164849` (134 cases, WM carrying AZURE_TMS): "Done: 141 sent,
+0 skipped, 78 failed", 33 cases "never reached their required status".
+Traced: the 78 are exactly the withheld MODIFY-phase messages of the 33
+cases, and the 33 are the 11 two-stop DD rows (S28-S38) at PLANNED,
+TENDERED and TENDER_ACCEPTED - every one found at OPEN before its push,
+with 3 stops and 2 legs and a carrier (WENL on T-DRY, NAFL on T-REEFER).
+Everything else passed: 86 single-stop cases, S39 (no setup message) at
+all four statuses, the 12 DD cases at OPEN. So the second-stop setup
+message attached the stop and TMS moved the load PLANNED -> OPEN, 33 of
+33 - deterministic, where 2026-10-05 saw 5 of 12 and called it a race.
+
+Not the harness: against `run-20261023-022215` (ASB, then the Azure-fed
+queue; 33 of 33 held PLANNED with the same 3 stops / 2 legs) every DD ADD
+and setup payload is byte-identical once digits are masked, the ADD-to-
+setup gaps are 205-294 s there vs 210-309 s here, and the settle before
+the first push 243 s vs 241 s. The difference is the week and the route
+(ASB then, WM now, both into Azure) - the TMS / Logic App side. Probed
+95009925 live: load 23760139 still at 300 OPEN, carrier WENL.
+
+Owner, asked whether OPEN -> PLANNED -> TENDERED -> TENDER_ACCEPTED needs
+an API call (it does - `setLoadToPlanned`, the WRS / WMS walk, proven
+2026-10-08): "DD setups are gonna lead to it being in open so change to
+planned first and then tender or tender accept and keep carrier code as
+wenl and in regression testing for modify after sending setup messages
+stop the process and ask me to check then we can go ahead and change
+operational status and then send modify ... pdry changes can only be done
+in planned status and hence we need to wait after setup messages". The
+questions asked and answered: WENL **only when TMS left no carrier**; the
+re-plan **only for cases that sent a setup message**; the stop in
+**regression runs that have setup or PDRY cases** (never a single test);
+the PDRY banner **at the stop, before the push**; **stop at once, finish
+the settle after go-ahead**. "Only change for modify ssm" - non-SSM and
+performance runs have neither reason and keep their flow.
+
+- **Re-plan from OPEN.** `Send-Payloads` `Get-RowPushPlan` (sequential
+  and worker paths): an SSM case with a SETUP row in the manifest (known
+  from the WHOLE manifest, `Test-RowSetupCase`), pushed, FOUND at OPEN by
+  the pre-push status read, on a status API that has `setLoadToPlanned`
+  (`Test-StatusApiOperationAvailable`; a SOAP queue still refuses by name)
+  starts its walk at OPEN - `Set-ShipmentStatus -FromStatus OPEN`, the
+  existing ladder. `config.statusApi.setupCases` { `replanFromOpen` true,
+  `fallbackCarrierCode` WENL } (`Get-StatusApiSetupCaseRules`, from the
+  resolved section). `Set-ShipmentStatus -FallbackCarrierCode`: the
+  load's own CARR_CD is read first and wins; the fallback is used only
+  when the load has none (and only with a carrier reader - a missing
+  database is still a failure), said in the Note ("carrier WENL is the
+  FALLBACK the caller gave - the load had no carrier of its own at
+  PLANNED"); a stated `-CarrierCode` beats both. The status found before
+  the push stays in `StatusAfterAdd`; "found at OPEN after its setup
+  message - re-planned from there" goes into the Notes (`Add-ReplanNote`).
+  A single-stop load at OPEN: unchanged, refused by name.
+- **The stop before the push.** `Invoke-PrePushStop`, called with the
+  cases owed a push right after the setup round, BEFORE the settle: when
+  this process sent an ADD / setup message and `Test-PrePushCheckWanted`
+  (lib; `config.prePushCheck.enabled`) says a regression run with setup
+  messages or a `beforeStatusPush` manual-step case, it writes
+  `check-before-push.csv` (`$HarnessPrePushCheckColumns`: ship id, load
+  id, StatusNow, Stops, Legs, SetupSent, ManualStep, Note - one status +
+  facts read per case), prints it (`Format-PrePushCheckLines`) and the
+  banner, names the next command and ends the phase (`$script:
+  stoppedBeforePush`: no after-push banner, no MODIFY phase, no closers
+  read; the summary says STOPPED). The push stage is `-MsgTypes ADD
+  -Resume`: it sends nothing, derives the settle basis from runlog.csv
+  (`$settleAdds` / `$settleSetups`, `Get-LastSentUtcFromRunlog`) and
+  waits only the remainder (`Get-RemainingSettleSeconds`), removes the
+  check file as the pushes begin, pushes, opens the gate. A `-Resume`
+  after a cancel mid-push now also waits the remainder rather than
+  nothing. Dry runs never stop (no status API).
+- **Manual steps by stage.** `config.manualSteps.beforeStatusPush` (the
+  PDRY step, re-worded "... (they are PLANNED now), then say go ahead")
+  and `afterStatusPush` (empty); `Get-ManualSteps -Stage` (blank = both,
+  records carry `Stage` - `Test-PerformanceEligible` still excludes PDRY),
+  `Format-ManualStepBanner` heads itself by stage (`-Title` overrides).
+- **UI.** `$sync['PushPending']` = the check file exists after the ADD
+  phase; the same box and button read "I have checked the shipments after
+  the setup messages" / **Push Status** (`Update-ModifyGate`); the log
+  gets the list (`Show-PrePushCheck`) and the `beforeStatusPush` banner;
+  Push Status runs Phase `PUSH` = `Send-Payloads -MsgTypes @('ADD')
+  -Resume`; the Send MODIFY gate opens once the file is gone; no interim
+  report at the first gate. The path is resolved in `Start-Work`
+  (`Opts.PrePushCheckPath`) - the runspace calls no lib function.
+- Tests: tests/01 (stages, banner title, `Test-PrePushCheckWanted`,
+  `Get-RemainingSettleSeconds`, `Get-LastSentUtcFromRunlog`,
+  `Format-PrePushCheckLines`, shipped config), tests/13 (the fallback
+  walk on the fake APIM and the SOAP fake; `Get-RowPushPlan` and the stop
+  pinned in the sender; shipped rules resolve on the Azure-fed queue),
+  tests/14 (the first gate), tests/15 / 19 pins moved to `$settleAdds` /
+  `$settleSetups`. 398 + the 9 stub failures.
+- Docs: CLAUDE.md, CONTEXT.md, RUNBOOK-AVD.md, SCENARIOS.md,
+  DESIGN-WALKTHROUGH.md, config comments.
+
+**First live run - `run-20261030-190459` (135 cases, WM): the shape
+works.** ADDs 14:05-14:08 UTC, setup round 14:10-14:11, the stop, the
+owner's check and TMS edits, Push Status at 14:56, pushes done 15:07:
+**128 of 134 passed, all 33 two-stop DD cases among them** - every one
+found at OPEN, re-planned through `setLoadToPlanned`, both stops kept
+(Legs 2), carrier kept (WENL / NAFL), TENDERED and TENDER_ACCEPTED held;
+the Notes say "found at OPEN after its setup message - re-planned from
+there". The 6 failures are the reefer PDRY rows S22, S24, S25 at
+TENDERED and TENDER_ACCEPTED: their loads were set to **MATU P-REEFER**
+(equipment 1LARP) at the stop and TMS refused the TENDER itself - HTTP
+200, `applicationResponseStatusCode` ERROR, "Rating failed for Load" -
+while the dry PDRY loads on SCDS P-DRY (1BVDP) and the RDRY loads on UP
+R-DRY tendered. Probed the Azure database: MATU P-REEFER loads exist and
+tender from LA / CAMO to the 0538x destinations (320: 4, 335: 7, 345:
+210), but the ONLY MATU P-REEFER loads from BLDV are these six, all at
+305 - **TMS has no MATU P-REEFER rate on BLDV -> 21200**. SCDS P-DRY
+from BLDV has tendered hundreds of times. In every earlier run these
+rows were still on the fallback SSM_DONOTUSE T-SSM (rated on any lane),
+which is why they passed then. Owner's wish for the stop (evening):
+"please also include R-dry test cases - and also mention what to change
+to MATU, P-REEFER, 1LARP; SCDS, P-DRY, 1BVDP; UP, R-DRY, SLDR" - DONE:
+`config.manualSteps.beforeStatusPush` is three entries, each with a
+`service` pattern over the ADD record's service token (bytes 221-230,
+`manualSteps.recordService`; lib `Get-RecordServiceToken`,
+`Get-ManualStepCases` - used by Send-Payloads and the UI alike, so the
+window and the console name the same steps), the step text naming
+carrier, service id and equipment type; the banner shows each load's
+record service. tests/01. **The rate itself is the TMS side's**: until a
+MATU P-REEFER rate exists for BLDV -> 21200 those three rows will fail
+rating whatever the banner says; the six loads can be re-pushed with
+`-MsgTypes ADD -Resume` once their carrier / service is one TMS can rate
+(cases already at their status are skipped).
+
+**Still owed:** whether a re-planned two-stop load holds TENDERED /
+TENDER_ACCEPTED through its MODIFY phase (the MODIFY phase of
+`run-20261030-190459` had not run when this was written), and the owner's
+answer on the MATU rate.
+
+## 2026-10-28 - PERFORMANCE: the EDI kinds are per FLOW - EDI_214 (214 A + 214 AA), EDI_990 (990 D + 990 A), N dealt equally - DONE, first live run owed
+
+Owner: "In scenario template excel and EDI Sheet i have added one more
+payload for edi 990 - i want then togther when i do performance testing
+sending them equally and same for edi 214 combine edi a and edi aa and
+send them equally and payloads are different check that and changes
+remains the same like shipment number and carrier id i have mentioned
+all just combine edi 214 both edi a and edi aa and for edi 990 combine
+edi 990 a and edi 990 d".
+
+The sheet now has four rows: EDI 214 A, EDI214 AA, EDI 990 D, EDI 990 A.
+The old single `EDI 990` row IS the D (decline: `TenderActionCode` D,
+byte-identical to the new `EDI 990 D`); `EDI 990 A` is the accept - the
+two differ at offset 561 only (D / A), same change elements (Number,
+AppSenderId, ScacCd). The two 214s were different payloads already
+(CHROBINSON / NATIONAL UserID, the AA stamps OrderNum too).
+
+- `scenarios-edi.csv` gains a `kind` column (`tools\Import-EdiSheet.ps1`:
+  the payload's Action by default - EDI214 -> `EDI_214`, EDI990 ->
+  `EDI_990`; `-KindOn` name-pattern -> kind overrides; regenerated).
+  `Import-EdiScenarios` reads it (blank / missing column = one kind per
+  row, `EDI_<id>`, as before). `Group-EdiRowsByKind` (lib) groups the
+  rows and REFUSES a kind whose rows differ in status or Action, or two
+  of whose rows carry the same payload byte for byte - the tool runs it
+  on the load-back, so "payloads are different" is checked at import.
+- `Get-EdiPerformanceKinds`: one kind per group, `Rows` (all), `Edi` /
+  `Flow` (the first), label `EDI 214` / `EDI 990` (ConvertTo-TuKindLabel).
+  `Get-AnyPerformanceKind -Kind "EDI 990"` still resolves to `EDI_990`.
+- `Write-EdiRunFiles -Rows` deals the shipments over the rows in turn
+  (shipment i -> row i mod rows): equal shares (the first rows one more
+  when N does not divide), the messages alternate in the send order, no
+  shipment used twice, one template per row under `templates-edi\`, each
+  manifest row's `Template` / `AppliedFields` its own row's. `-Append`
+  continues a manifest (as Write-TuRunFiles). `-Edi` alone = one row.
+- `New-PerformanceRun.ps1` EDI branch: ONE pool of N (`Get-DbShipmentPool`
+  at the kind's status), dealt; `existing-shipments.csv` names each
+  shipment's row in `Flow`; the manifest line reports the shares.
+- UI: the flow kinds' list page shows one line per row of the kind
+  (`Rows`; DELETE_NONSSM benefits too); hint says "dealt equally over 2
+  payloads". No business logic in the window.
+- Tests: `tests/20` pins the four rows, the two kinds, the deal (5 over
+  2 = 3 D + 2 A, alternating, each proved against its own template, a D
+  swapped for the A text fails), the refusals and the old-registry
+  fallback; the UI assertions follow the new lines.
+
+Owed: the first live EDI_990 run with both payloads (the D half declines
+the tender - watch what TMS does with a declined tender at TENDERED
+before sending many).
+
+## 2026-10-28 - PERFORMANCE: the wait after the payloads is 40 s, every kind - DONE
+
+Owner: "after sending payloads in performance testing only wait 40 secs be
+it any performance testing at the end". `timing.performanceSettleSeconds`
+120 -> 40 in `config.json`; `Get-PerformanceSettleSeconds` defaults to 40
+when the key is absent (120 before). Nothing else moved: it is still the
+ONE stage wait of a performance run (after the ADDs of an ADD kind, after
+the MODIFY round of every other kind - the only wait after the payloads go
+out, since a performance run has one round), applied last over the
+single-test rule, the regression floors and the per-queue / per-family
+waits. `tests/19` pins the new value; UI hint, Generate-Payloads and the
+runbook say 40.
+
+## 2026-10-27 - PERFORMANCE: the three DELETE rows of the TU sheet - DELETE_SSM and DELETE_NONSSM (WRS + WMS) - DONE, first live run owed
+
+Owner: "In TU sheet of scenario-template excel again i have 3 new test
+cases for performance testing with payload and reasoning of what has to
+be changed and put delete wrs and delete wms in same bracket or test as
+delete Non ssm, check db for existig shipments and this payload will
+cause it to gt deleted and shipment wont exist - THIS IS PERFORMANCE
+TESTING". The rows: Delete SSM (an SSM DELETE, "We change shipment id
+and take from any operational status try to keep eqal within all"),
+Delete WRS (a WRS DELETE, same note), Delete WMS (an RMRLoadDetails XML
+with SMTStatus CANCELLED, "change shipment id which here is RMR KeY and
+origin and destination and keep all operational status equal").
+
+**DELETE is back in scope for PERFORMANCE runs only** (the 2026-09-03
+decision stands for the regression registry: no DELETE scenario, no
+`actionDelete`). These are TU-registry rows sent to EXISTING shipments
+the database holds, never to a harness-made run's own cases.
+
+**The shape.** `scenarios-tu.csv` has three new columns - `family`
+(blank = SSM; the import tool reads it off the MESSAGE: SenderID WRS, no
+`<Data>` = WMS; `Get-TuFamilyForPayload`), `kind` (several rows may
+share one: `-KindOn` puts Delete WRS and Delete WMS in DELETE_NONSSM,
+Delete SSM in DELETE_SSM; blank = TU_<id>) and `expect` (`absent` = the
+shipment must be GONE afterwards, `-ExpectAbsentOn '*delete*'`). Status
+`ANY` (the notes' "any / all operational status", or `-AnyStatusOn`)
+draws the shipments from every status in
+`config.performance.tu.anyStatuses` (OPEN / PLANNED / TENDERED /
+TENDER_ACCEPTED), spread equally (`Get-DbShipmentPoolSpread`: one pool
+per status, one taken from each in turn). A kind at ANY or with expect
+absent is always drawn from the database (never the harness-made list).
+A kind of several rows splits N over them (DELETE_NONSSM x 10 = 5 WRS +
+5 WMS), each row in ITS family's key shape (`Get-ShipmentKeyShape` from
+the family's `shipmentKeyFormat`: `W________\_1` / `^W(\d{8})_1$`,
+`R14______` / `^R14(\d{6})$` - WMS stays on the BLDV prefix the family
+is keyed by, so the read-back after the message asks for the right row;
+another brewery is another family entry, as CLAUDE.md says).
+
+**The non-SSM change fields come from the family's FIELD MAP**
+(`Find-FamilyTuChangeFields`): the id fields (WRS SHIP_NUM 1:8; WMS
+RMR_KEY 637:7 - six digits and a space, `IdWidth` 6) and the VALUE KINDS
+the notes name - brewery (BREWERY_CODE 443:4 and BREWERY_CODE_CTL 118:4,
+from `FRM_SHPG_LOC_CD`: R90364973 FRM GRAN, TO 52400, probed 2026-10-27)
+and destination (DESTINATION 462:5, from `TO_SHPG_LOC_CD`) - the maps in
+`config.performance.tu.valueSources` / `valueFields`. **origin has no
+source**: SHPM_T holds no column with the WMS Origin attribute (the
+owner's BLDV export: Origin 23100 against TO 23110), so the tool reports
+"not written" and the template's Origin stays - the owner's note names
+it; give it a column in `valueSources` when one is known. Value kinds in
+`AppliedValues` of the manifest, proved by Test-Payload (`Test-TuPayload
+-RecordIs payload -IdWidth -LoadValues`; the WMS message is compared
+whole, no envelope).
+
+**After the message** (`timing.performanceSettleSeconds`): Send-Payloads
+reads the status; for a manifest row with `ExpectedStatus ABSENT` NOT
+FOUND is reported as DELETED and is the pass, a shipment still there
+fails by its status ("expected the shipment to be GONE after MODIFY but
+it is still in TMS at PLANNED"); no facts are read for a deleted one.
+Verify-Ids PostRun enforces the same (modify-only id, expected absent).
+The manifest's `Family` is the row's, so the sender and Verify-Ids key
+WRS / WMS shipments the family's way; `Status` is each shipment's own
+status at selection (DELETE_SSM_T003@TENDERED).
+
+**Proved so far:** the import (8 rows, the three new ones as above),
+`New-PerformanceRun -Report` for both DELETE kinds against the WM
+database (read-only). **Owed:** the first live run - whether TMS really
+removes the SHPM_T row on an SSM / WRS DELETE and a WMS CANCELLED, or
+parks it at a status (then `expect` wants that status instead, a
+registry change through the tool, not code).
+
+`tests/21` pins the key shapes, the spread, the family rows through the
+loader / builder / Test-Payload, the grouped kind and the wiring.
+
+## 2026-10-27 - PERFORMANCE: TU_CLOSED takes ANY TENDER_ACCEPTED shipment from the database - DONE, first live run owed
+
+Owner: "for closed its checking only the harness sent add, check db and
+find any tender accepted shipments ... in performance testing". The TU
+kinds (2026-10-21) took only harness-made shipments (`out\*\manifest.csv`
+ADDs that exist in the queue's database at the row's status), so TU
+Closed was refused whenever fewer than N harness loads sat at
+TENDER_ACCEPTED, while the database held plenty.
+
+**The shape:** `config.performance.kinds.<kind>.shipmentSource` (or one
+`performance.shipmentSource`), `harness` (default) / `database`; lib
+`Get-PerformanceShipmentSource` (an EDI kind is always `database`),
+`Get-PerformanceShipmentKeyPattern` (the EDI key shape, shared).
+`New-PerformanceRun` has a third branch: a TU kind on `database` takes the
+EDI kinds' pool - `Get-DbShipmentPool`, newest first, SSM-shaped keys,
+`-RequireCarrier` from `Test-TuNeedsCarrier` (new switch, default on, so
+the EDI kinds are untouched; the shipped SQL builds the `CARR_CD IS NOT
+NULL` filter in or out, a configured `poolSql` places it with
+`{CARRIER}`) - then `Write-TuRunFiles` as before; `existing-shipments.csv`
+says Creator "(any - database)". A MODIFY kind on `database` is refused
+by name. Only TU_CLOSED is on it; Picked / Download / Tenderupdate stay
+harness-made until the owner says otherwise (one config line each).
+`tests/21` pins the lookup, the carrier-optional pool, the SQL and the
+wiring; CLAUDE.md's TU bullet says it.
+
+**Owed:** the first live TU_CLOSED run from the pool - a CLOSED to a load
+the harness did not make. Proved so far only with `-Report` against the
+queue's database (read-only, nothing written).
+
+## 2026-10-27 - PCS (ORAT) moved to its own host: `database.host` 172.18.206.22 - DONE
+
+Every PreFlight today (`run-20261027-124144`, `-142046`, three attempts)
+failed with `ORA-17002: I/O error: Connection reset` after a listener
+REFUSE packet on `10.48.22.178:3105`, 15 ms after the TCP connect and
+before any service name or password was read (a bogus service name got
+the same reset); the same query had passed on 2026-10-21/22/23. Nothing
+in the harness or the credential changed. The instance answers on its own
+host, `172.18.206.22` (azrts212 - the SERVER_HOST it reported on
+2026-08-28 and the owner's SQL Developer "TMS PCS Database Test"
+connection), with the stored `TMS_DB` password: PreFlight on
+`run-20261027-142046` passed, 20 ids MISSING in PCS and in the Azure
+TMS. Owner: "ORAT IP 172.18.206.22 can u try this". `config.json`
+`database.host` and the CONTEXT.md host row changed, nothing else.
+
+Checked and rejected on the way: `172.18.198.46:3105` (owner: "ORAP =
+172.18.198.46 this is the new DB") carries ORAP, not ORAT (ORA-12514 /
+ORA-12505 for ORAT; ORAP reaches the login and refuses the stored
+PCS_RO password, ORA-01017 - its own password lives in the owner's SQL
+Developer "TMS PCS Database Prod" connection, `10.48.22.142`). ORAP is
+the prod PCS log; the harness checks the TEST log, so it stays on ORAT.
+
+Lesson: test a JDBC login through `Invoke-NativeCommand -StdIn`, never
+`$pw | & java` - the pipe gave a false ORA-01017 on the working host.
+Open question for the PCS / DBA team: was `10.48.22.178` retired?
+
+## 2026-10-21 - PERFORMANCE: the TU sheet - tender update, picked, download, closed to EXISTING shipments (no ADD; Scaled kept out) - UNTESTED LIVE
+
+Owner: "in scenarios template - in TU sheet some payloads and what to
+change and follow usual rules, this is for performance testing - picked,
+download and closed ... on already existing shipments but dont send add
+and scaled also dont send and also tender update - ALSO WE DID TENDER
+UPDATES BEFORE i dont remember which operational status it should be just
+do that".
+
+**The sheet.** `TU` has five rows and no header: Tenderupdate (Action
+`TNRDUP`, a 132-char record, note "change shipment id and CARIIER ID
+that is MUWQ"), Scaled (`SCALED`, note "the dates can be 1 week later -
+the shiment should be in tender accpeted"), Picked (`PICKED`), Download
+(`DOWNLD`, "the shipment id is two places after data - 45471186, the
+dates can be 1 week later") and closed (`CLOSED`, "the dates can be 1
+week later"). The four carrier-side records are the SSM ADD / MODIFY
+shape (3341 chars, the number at 2 and 18); the tender update is its own
+shape (the number IS the first field, the carrier at 118).
+
+**What we did before.** `run-20261009-051336` (a one-off, its script
+gone): TNRDUP to 10 harness loads at TENDERED and 10 at TENDER_ACCEPTED,
+the number at offset 1 and the load's own carrier (WENL / NAFL) at 118,
+everything else the sheet's bytes (the 20050101 stamps included); every
+put OK, every load still at its status with its carrier afterwards
+(`tender-updates.csv`). So "the operational status" was both. **The TU
+kind takes TENDERED** - the tender is outstanding there, the 990
+(tender response) kind sits there too - and the three carrier-side
+events take TENDER_ACCEPTED (Scaled's own note says so; picked /
+downloaded / closed follow acceptance; it is the furthest status the
+harness drives to). Both are the import tool's named defaults
+(`-StatusOn '*tender*up*' = TENDERED`, `-DefaultStatus
+TENDER_ACCEPTED`; a note that names a status wins), not config: change
+them there and regenerate.
+
+**Done - four TU kinds, one per enabled row of `scenarios-tu.csv`
+(`registries.tu`), everything else through the existing performance
+path.**
+
+- `tools\Import-TuSheet.ps1` reads the sheet (name, the first cell that
+  is XML, the rest of the row as notes; the '.' column skipped) and
+  writes `scenario_id, enabled, name, status, action, change_fields,
+  date_days, payload`. `enabled` N on `-DisabledOn` (default `*scaled*`:
+  "scaled also dont send" - the row stays in the file, never a kind).
+  `change_fields` is WHERE the record names the shipment, the carrier and
+  its dates, `<kind>@<offset>:<length>` 1-based as fieldmap.csv counts -
+  DETECTED, never typed (`Find-TuChangeFields`): the number from the SSM
+  shape (SHIP_NUM_A = SHIP_NUM_B) or the record's first field, every
+  occurrence; a carrier only when the notes name a 4-letter code the
+  record carries (MUWQ -> `carrier@118:4`; Picked / Download / Closed
+  name none, so their records keep the sheet's carrier bytes - say
+  "carrier that is ENLH" on the sheet and it becomes a field); the
+  stamps (every `20` + 12 digits that is a real date and time) only when
+  the notes move the dates (`ConvertFrom-TuNotes`: "1 week later" = 7).
+  A note naming another 8-digit number than the record's fails the row.
+  Result: TENDERUPDATE `shipmentNumber@1:8;carrier@118:4`; the others
+  `shipmentNumber@2:8;shipmentNumber@18:8;date@49:14;...` with `date_days`
+  7 (Download carries one stamp, at 133). Proved through the loader
+  (`Import-TuScenarios`, every row validated) before writing; `tests/21`
+  fails if the CSV drifts from the sheet.
+- A TU run (`New-PerformanceRun -Kind TU_PICKED -Count N -Queue WM`, or
+  the Performance mode's `TU Picked`): harness-made shipments
+  (`Get-HarnessCreatedShipments`) that exist in the queue's database at
+  the row's status (`Select-ExistingShipments -AnyCreator`, and
+  `-RequireCarrier` for a row that writes the carrier - a load without
+  one is skipped and counted, never defaulted), newest first; too few =
+  refused by name with the counts and "run a regression whose cases are
+  pushed to <status>" (an ADD alone lands at PLANNED, so TENDERED /
+  TENDER_ACCEPTED shipments come from regression runs). `Write-TuRunFiles`:
+  the template into `templates-tu\`, one message per shipment
+  (`New-TuPayload`: the number, the carrier space-padded to its field,
+  every stamp shifted by ONE delta so the earliest lands today + 7 with
+  its time of day kept - the four stamps and the pull / event stamps
+  keep their distances), manifest rows MsgType MODIFY / Phase MODIFY /
+  `PayloadKind TU` / `Template` / `AppliedFields` = the specs / `DateDays`
+  / `Carrier`, Family blank (the SSM readers read the status after). The
+  gate opens on `existing-shipments.csv`; Send MODIFY sends; 120 s; the
+  status, carrier, service, legs after are READ and RECORDED as for any
+  case. **Test-Payload proves a TU message against its template**
+  (`Test-TuPayload`: envelope byte-identical, record byte-identical
+  outside the change fields, the number and carrier in theirs, the
+  stamps real, their times the template's, one common delta, the
+  earliest not in the past - a run built and left for a month fails
+  rather than sends past dates).
+- `Send-Payloads`: a row with a `PayloadKind` (EDI, TU) gets NO change
+  groups - a status message changes no load field, and comparing a
+  PICKED record with the baseline would have listed every group. The
+  EDI rows got blank Changes by accident before (their record extraction
+  threw); now by rule.
+- UI: `Test-PerfKindIsEdi` became `Test-PerfKindIsFlow` over the core's
+  `Test-PerformanceKindIsFlow` (a kind with a `Flow` - EDI and TU alike
+  carry their row there): the list page names the row read-only, the
+  work script's "Flow:" line is the kind's own Description. Nothing
+  EDI-only is left in the window.
+- `Read-XlsxSheet` / `Get-XlsxSheetNames` open the workbook with
+  FileShare ReadWrite (`Open-XlsxArchive`): the import tools and the
+  drift tests read it while the owner has it open in Excel (they failed
+  with "being used by another process" until now).
+
+**Not done / to watch on the first live run.** (1) No TU message has
+been sent live by this path yet; `New-PerformanceRun -Kind TU_PICKED
+-Report` is the read-only look at what the database holds. (2) Whether
+TMS accepts PICKED / DOWNLD / CLOSED at TENDER_ACCEPTED, and what it
+makes of a PICKED record whose carrier bytes (ENLH at 118 / 214) are the
+sheet's and not the load's, is TMS's to say - recorded, never judged.
+(3) The dates: "the dates can be 1 week later" is read as "earliest
+stamp = today + 7"; if the owner meant the shipment's own dates, that is
+a different source (the load's dates from the database) and a small
+change in `New-TuPayload`. (4) `scenarios-tu.csv` holds the owner's real
+records (shipments 45471186 / 45471187), like `scenarios-edi.csv` holds
+real EDI messages - same policy call as the EDI registry.
+
+## 2026-10-15 - 100 s after each MODIFY phase on WM and ASB; the MODIFY-phase waits get their own regression floor
+
+Owner: "
+in wm after each modify phase u can reduce time to 100 secs and in asb queue
+".
+
+**Done, config and one lib-side change.** The two MODIFY-phase waits - the
+gap between MODIFY rounds and the settle after the last round before the
+status read - are 100 s in a matrix run on either queue:
+
+- `timing.modifyRoundGapSeconds` 150 -> 100 and
+  `timing.afterLastModifySettleSeconds` 260 -> 100 (the shipped values -
+  what ASB and LA take); `timing.afterLastModifySettleByQueue.AZURE_TMS`
+  150 -> 100 and `timing.modifySettleMinimumByQueue.AZURE_TMS` 140 -> 100
+  (the Azure profile, on WM today). The ADD-side waits are untouched:
+  150 after the ADDs in a matrix (the 150 s regression floor; WM minimum
+  140), 60 in a single test, 240 after a setup round, 250 after the last
+  MODIFY of a WRS / WMS case (`afterLastModifySettleByFamily`), 120 in a
+  performance run.
+- **Why a code change:** `timing.regressionMinimumSeconds` (150, owner
+  2026-09-30: "keep all timings which are less than 150 secs as 150 secs")
+  was applied at all four stage waits, so 100 would have been raised back
+  to 150 in every matrix run. The MODIFY-phase waits now have their own
+  floor, `timing.modifyRegressionMinimumSeconds` (100):
+  `Get-RegressionFloorSeconds -Key` (Send-Payloads) takes the key, falls
+  back to `regressionMinimumSeconds` when the config does not carry it,
+  and the round-gap and after-last sites pass the MODIFY key; the ADD
+  settle and the setup gap keep the plain 150. The console line names
+  `timing.modifyRegressionMinimumSeconds` when that floor is what set the
+  wait. Lowering the plain floor to 100 instead would have cut the ADD
+  settle and the setup gap too, which the owner did not ask for.
+- What a run waits after each MODIFY phase now: matrix on WM 100 / 100
+  (was 150 / 150), matrix on ASB 100 / 100 (was 150 / 260), single test on
+  WM 100 / 100 (was 140 / 140), single test on ASB 60 / 60 (unchanged - no
+  minimum is listed for it). Non-SSM runs still wait 250 after their last
+  MODIFY (the family rule replaces the queue value and sits above every
+  floor).
+- Tests: tests/13 (the shipped values, the new key, the helper with
+  `-Key` and its fallback, the two sites by regex, the WM minimum 100, the
+  Azure profile 100 / the shipped 100), tests/15 (shipped after-last 100),
+  tests/18 (the profile's 140 / 100 / 100); `tests/Run-Tests.ps1` zeroes
+  the new key with the others. CLAUDE.md, CONTEXT.md, DESIGN-WALKTHROUGH
+  (the waits table and its history), RUNBOOK updated.
+
+## 2026-10-14 - routes back to normal (profile on WM); 45 SSM MODIFYs on WM CREATED 45 shipments in the (emptied) Azure TMS
+
+Owner: "send to pcs.i2.wm.payload 45 payloads of modifyssm payloads
+where the shipments ids exist" and, minutes later, "interchange the queue
+and all their properties back to normal which was there last week".
+
+**Done.** `tools\Swap-WmAsbQueues.ps1 -Queue WM` - the one-line toggle:
+`routing.queueProfiles` is `"PCS.WM.I2.PAYLOAD": "AZURE_TMS"` again, so
+WM resolves to the Azure SQL TMS, the APIM JSON API and the Azure waits,
+and ASB to Oracle / TS1 SOAP, as before 2026-10-12. Test suite on the
+swapped config: 358 passed, 9 failed - the nine `.sh` stub tests
+(04 / 05 / 06) that always fail on Windows; no regression.
+
+**Owner, later: "can u send 220 payloads now" / "sens all to
+pcs.wm.i2.payload queue" / "can we stop now" - 208 of 220 SENT, then
+stopped on the owner's word.** Parts 1-3 complete (55 each, 14:03-14:07
+UTC), part 4 stopped after 43 (ids 95006771-95006813; the last 12,
+95006814-95006825, were NOT sent - `Send-Payloads -RunId
+run-20261014-nov220-p4-wm -MsgTypes MODIFY -SkipStatusPush -Resume`
+finishes it if wanted). The paragraph below is how it was set up. The
+220-MODIFY feed is the shape of 2026-10-06 (`out/perf-modify-20261006-
+171458*.csv`) and 2026-10-08 (`run-20261008-perf220-modify`); the four
+`run-20261012-214733-nov220-p1..p4` runs (55 cases each, ADDs sent to
+`PCS.WM.I2.PAYLOAD_ASB` on 2026-10-12, 220 MODIFYs pending) are copied
+to `out/run-20261014-nov220-p1-wm` .. `p4-wm` with ONLY the manifest's
+Queue column re-pointed to `PCS.WM.I2.PAYLOAD` (and the RunId column
+to the new name; payload bytes and verify-payloads.csv untouched, dry
+run of p1 = 55 x MODIFY, 0 skipped). The send itself
+(`Send-Payloads -RunId run-20261014-nov220-p<n>-wm -MsgTypes MODIFY
+-SkipStatusPush`, four times) was refused by the session's permission
+gate; the owner runs it. Expect the same as the 45 above: none of these
+220 ids exist in the Azure TMS any more, so each MODIFY will create a
+MODIFY-born shipment there.
+
+**The 45 ids.** The only SSM shipment ids that EXIST anywhere are the 45
+of `run-20261012-193357` (95006471-95006515, S01-S15 x PLANNED / OPEN /
+TENDERED): its ADDs went to `PCS.WM.I2.PAYLOAD` on 2026-10-12 while that
+queue fed Oracle, all 45 are in Oracle (`ABIQATM`, created
+2026-10-12 14:35-14:36, `UPDT_USR_CD LOGICAPP_API`), and its 45 MODIFYs
+had never been sent. Every other candidate is gone: the Azure non-prod
+TMS (`bg18ts2tmdb`) held ZERO `S950*` shipments today - the 220 of
+`run-20261008-perf220-modify` that were there on 2026-10-08 (rows=220 in
+that day's log) included - so it has been refreshed since; and the ADDs
+put on `PCS.WM.I2.PAYLOAD_ASB` on 2026-10-12 evening (`run-20261012-194415`,
+`run-20261012-213708-nov`, the four `nov220` parts, 265 ids) are in
+NEITHER database. Sent: `Send-Payloads -RunId run-20261012-193357
+-MsgTypes MODIFY -Resume -SkipStatusPush` - 45 MODIFYs, one round, all
+OK on `PCS.WM.I2.PAYLOAD` at 13:51:53-13:52:50 UTC (runlog).
+
+**What TMS did with them - the proof the route is back on Azure, and a
+new fact.** Within a minute the Azure TMS went from 0 to 45 `S950*`
+shipments: S95006471_1_1..S95006515_1_1, created 13:51:53-13:52:52,
+carrying the MODIFY values (S05 destination 30500, S06 weight 43540,
+S07 98900 ...), no load row (status blank), no UPDT stamp. The 45 Oracle
+rows were not touched (UPDT_DTT still 2026-10-12). So (1) the queue
+manager has `PCS.WM.I2.PAYLOAD` on the Azure route again - the swap
+above matches reality; (2) **a bare MODIFY on the Azure route CREATES the
+shipment** (the Oracle / Logic App side was never probed for this);
+(3) the "ids exist" condition the owner asked for was met in Oracle, not
+in the TMS the queue feeds today - the harness cannot prove existence on
+a route from a run's history, only from the database the queue feeds
+NOW, and today no SSM id existed there. The 45 new Azure shipments are
+MODIFY-born: no ADD, no load, no status - do not count them as test
+results, and expect them to vanish at the next refresh.
+
+**Owner, later: "the modify ... should exist in db with load id also
+attached" / "send 2 modify which are there in db through wm queue - make
+it origin change" - DONE PROPERLY, `run-20261014-144117`.** The normal
+two-phase flow on WM: `Generate-Payloads -Only S04_ORIGIN -Statuses
+PLANNED,OPEN -Queue WM` (ships 95006830 / 95006831), Test-Payload,
+PreFlight (absent in PCS and Azure), ADD phase (both landed at PLANNED
+in Azure with loads 23724876 / 23724877, WENL T-DRY, origin STL; the
+OPEN case pushed to OPEN through APIM), MODIFY phase through the gate
+(150 s after-last settle): both still at their status, TMS origin STL ->
+FCL on both. Regression CSV `results/20261014-094426.csv`. Also learned:
+by 14:40 UTC Azure held 253 `S9500*` shipments and ALL 253 had a load -
+TMS plans the MODIFY-born rows too, later; they are still not test
+results. And: `powershell -File` cannot take `-Statuses PLANNED,OPEN`
+(one string) - use `powershell -Command "& .\Generate-Payloads.ps1 ..."`
+for an array argument, or the UI.
+
+**Open.** The 12 unsent part-4 MODIFYs above; otherwise nothing.
+
+## 2026-10-14 (evening) - PERFORMANCE MODE: N shipments of one kind, verified in the database, 120 s waits, same gate
+
+Owner: "can you create in UI for addssm, addnonssm, modifyssm and
+modifynonssm, where i can choose any one of these and it will ask for
+number of shipments and then send that many payloads for that in the
+queue i selected for performance testing following the rules i gave like
+it should exist in db and select any add or modify i have in our harness
+which only need one modify or add and the create report to check before
+the modify the fields we usually check and after modify what happened -
+after add and modify are sent wait for 120 secs".
+
+**Built - core first, the window only picks.**
+
+- `lib/Harness.Common.ps1`, "performance runs": `Get-PerformanceKinds`
+  (ADD_SSM / ADD_NONSSM from `registries.regression` / `modifyNonSsm`,
+  MODIFY_SSM / MODIFY_NONSSM likewise; `Get-PerformanceKind` resolves any
+  spelling), `Get-PerformanceRegistryPath`, `Get-PerformanceLandingStatus`
+  (the family's `addLandsAt`: SSM PLANNED, WRS / WMS OPEN),
+  `Test-PerformanceEligible` (the owner's "only need one modify or add":
+  an ADD kind takes rows whose sequence starts with an ADD and that send
+  no setup message; a MODIFY kind exactly ADD then one MODIFY, no
+  stop-add; never a manual-step row, a fixed / extra id, or
+  expected_status ABSENT; and the row must run at its landing status -
+  every reason is a sentence), `Get-PerformanceEligibleScenarios` (every
+  row with its verdict), `New-PerformanceRegistry` (N rows cycling the
+  eligible ones in registry order, renamed `<id>_P001`.., pinned to the
+  landing status, setup / stop-add / modify_ship_id blanked, an ADD kind
+  with `action_sequence` ADD and every MODIFY column dropped, a MODIFY
+  kind `ADD;MODIFY` keeping `modify_fields`; CRLF, no BOM, the source's
+  header; loaded back through the loader before it is returned),
+  `Test-PerformanceManifest` / `Get-PerformanceSettleSeconds` (manifest
+  column `RunKind` = PERFORMANCE -> `timing.performanceSettleSeconds`,
+  120 when absent; -1 for any other run). On the shipped SSM registry 18
+  rows qualify for an ADD feed and 13 for a MODIFY feed (the PDRY rows
+  are out - TENDERED-only and a manual step; S28-S38 send a setup
+  message; S13-S16 / S39 carry a MODIFY2; S26 has no ADD); all five
+  non-SSM rows qualify at OPEN.
+- `tools/New-PerformanceRegistry.ps1 -Kind <k> -Count <n> [-RunId <id>]`:
+  the headless cut (into `out\<RunId>\scenarios-performance.csv`), prints
+  eligible / skipped rows with reasons and the generator command;
+  `-Report` writes nothing.
+- `Generate-Payloads -RunKind PERFORMANCE` (blank or PERFORMANCE, refused
+  by name otherwise) stamps every manifest row's new `RunKind` column.
+- `Send-Payloads`: a `kind : PERFORMANCE run` line, and the one wait
+  applied LAST at the three stage waits (after the ADDs - never after a
+  setup round, between MODIFY rounds, after the last MODIFY before the
+  status read and the report), replacing the single-test rule, the
+  regression floor and the per-queue / per-family rules. Every case is at
+  its landing status, so the status phase reads the shipment, its load id
+  and the usual facts (carrier, service, legs, changes) and calls nothing
+  - the "it should exist in db" rule - and the MODIFY phase goes through
+  the same gate. `config.json`: `timing.performanceSettleSeconds` 120 with
+  its note.
+- UI: fourth radio **Performance**; the status row becomes `Perf kind:`
+  (combo from `Get-PerformanceKinds`), `shipments:` (1-999) and a hint;
+  the list page shows the rows the core will cycle, read-only, all
+  ticked; Run = `Run Performance`: the work script runs the tool, then
+  Generate with `-ScenarioCsv out\<run>\scenarios-performance.csv
+  -RunKind PERFORMANCE`, Test-Payload, PreFlight, the ADD phase, the
+  report; a MODIFY kind opens the gate as every run does, an ADD kind
+  logs "no MODIFY phase" and leaves it shut. The startup log has a
+  `Performance :` line with the eligible count per kind. A kind whose
+  registry is off (non-SSM missing) is refused at Run before any id.
+- `tests/19-Performance.Tests.ps1` (9 tests: kinds, eligibility by SHAPE
+  on both shipped registries, the cut registry's bytes and columns, the
+  generator's column and refusal, the wait function, the sender's three
+  sites by source, the tool, the UI wiring). Suite: see the line below.
+
+**Not run live yet.** The first Performance run from the window is the
+owner's; the headless chain was proved in a sandbox (tool -> Generate ->
+Test-Payload -> Send -DryRun showed 5 cases at PLANNED, RunKind stamped,
+"120s between rounds"). Note the 120 s is UNDER the WM queue's 140 s
+after-ADD minimum and the 150 s regression floor by the owner's explicit
+instruction for this run shape; if Azure needs longer, raise
+`timing.performanceSettleSeconds` - one key.
+
+**Later the same evening - two live runs, and the owner ran it from the
+window.** (1) "can u send 45 modify make sure they exist" started the
+ADD half (`run-20261014-152313-perf45`, 95006877-95006921, all 45 ADDs
+out on WM) before "dont send adds" arrived; killed at once, no MODIFY
+sent; the first two status reads had found no load after 120 + 120 s.
+Those 45 landed at OPEN and were planned by TMS over the next half hour.
+(2) "send 45 modify that exist already, no adds, non alc change,
+operational status planned, very fast" / "i want payloads sent now dont
+change code": `run-20261014-154310-nonalc45` - a MODIFY-only registry
+(each of those 45 rows' own `fields` + `NON_ALC_FLAG=N`, `modify_ship_id`
+= the shipment), 45 MODIFYs out 15:43:59-15:44:56, 120 s, status read:
+39 OPEN / 6 PLANNED (the loads were still at OPEN when the MODIFYs went
+out; a push to PLANNED was prepared and NOT run on the owner's "send
+now"). The owner's own window run (`run-20261014-152158`, 45 ADD SSM
+cases, 23 sent before Abort) is the first Performance run from the UI.
+This is the shape the next entry makes the rule.
+
+## 2026-10-14 (night) - PERFORMANCE: MODIFY kinds go to EXISTING shipments (no ADD); three EDI kinds from the owner's EDI sheet
+
+Owner: "i want to change the way performance testing no sending adds - i
+want to do to existing shipments the modify and modify non ssm and for
+adds send adds this is task 1 and task 2 is adding 3 more to performance
+testing that is edi which i have added in scenarios-template sheet under
+edi sheet with which operational status with in transit meaning 335 and
+what has to be changed so take existing shipments change those field
+that is usually shipment number and carrier code and then send them".
+
+**Task 1 - MODIFY SSM / MODIFY non-SSM send no ADD.** A MODIFY kind now
+takes N shipments the harness created earlier (`Get-HarnessCreatedShipments`:
+every `out\*\manifest.csv` ADD row of the kind's families, newest run
+first, one entry per shipment, with the creating scenario's `fields` -
+from the run folder's own `scenarios*.csv` or the shipped registry -
+resolved AS OF the run's day by `Resolve-FieldSpecAsOf`, so an older
+shipment's MODIFY repeats the dates its ADD carried) that EXIST in the
+database of the chosen queue with a load at `config.performance.kinds
+.<kind>.status` (SSM PLANNED - the owner's "take operational status as
+planned"; non-SSM OPEN): `Get-ExistingShipmentsFromDb` (one chunked
+`IN (?..)` query, keys per family, `performance.existingSql` to override),
+`Select-ExistingShipments` (newest first, N taken, the rest counted: not
+in the database / at another status, by status / scenario not on file;
+fewer than N = refused by name with those counts and "send ADDs first
+(the ADD SSM kind) or lower the count"). Each gets ONE MODIFY: the
+creator's `fields` + the `modify_fields` of the MODIFY scenario(s) ticked
+in the window, cycled - all MODIFY-eligible rows by default, tick S01
+alone to make every message a non-alc change (`New-ExistingShipmentRegistry`:
+MODIFY-only rows, `modify_ship_id`, `allow_invalid_dates` Y because an
+older shipment's dates may be past; loaded back before use). Generate-
+Payloads then builds them as for any registry - and **draws NO id for a
+MODIFY-only row on a fixed shipment** (`Test-PlanNeedsOwnId`; the 45 ids
+the afternoon's nonalc45 run burned were the last). ADD kinds are as
+before (plus `-Only`: the ticked rows are the ones cycled).
+
+**Task 2 - EDI.** `tools\Import-EdiSheet.ps1` reads the EDI sheet through
+the workbook reader (moved from Import-ScenarioSheet into the lib:
+`Get-XlsxSheetNames` / `Read-XlsxSheet` / `Get-Cell`) and writes
+`scenarios-edi.csv` (`registries.edi`): `EDI_214_A` and `EDI214_AA`
+(Action EDI214, status IN_TRANSIT = 335 through `statusApi.statusIdMap`,
+`Resolve-HarnessStatus`), `EDI_990` (EDI990, TENDERED); `change_elements`
+= the element NAMES the sheet's "changes required" column lists that the
+payload carries with a value (the AA row's pasted `<ScacCd>WENF</ScacCd>`
+names the element, the value is the row's own NFIL - names, never
+values); `payload` = the message. `Import-EdiScenarios` validates every
+row. One performance kind per flow (`Get-EdiPerformanceKinds`,
+`Get-AllPerformanceKinds` = the four + these; `Get-AnyPerformanceKind`).
+A run of an EDI kind: `Get-DbShipmentPool` - the newest N shipments in
+the queue's database at the flow's status with a carrier and an
+SSM-shaped key (`LIKE 'S________\_1\_1'` in the query: the newest loads
+in transit are EDI / numeric keys the flow cannot name; 14,090 such at
+335 in Azure tonight), ANY shipment, harness-made or real;
+`New-EdiPayload` - the flow's template with each listed element's value
+replaced by the shipment's number (Number, OrderNum) or its load's
+carrier (ScacCd, EquipmentOwnerCd, AppSenderId) per
+`config.performance.edi.elementSources`, every occurrence with a value,
+empty ones (<ScacCd/> under HaulCarrier) untouched, plain text
+replacement; `Write-EdiRunFiles` - the template into
+`out\<run>\templates-edi\`, one message per shipment, manifest rows in
+the usual shape (MsgType MODIFY / Phase MODIFY - one message to an
+existing shipment, sent in the MODIFY phase; `PayloadKind` EDI,
+`Template`, `AppliedFields` = the elements, `Carrier`, Family blank so
+the SSM readers read the status after). **Test-Payload proves an EDI
+message against its template** (`Test-EdiPayload`: well-formed XML,
+byte-identical outside the listed elements, each carrying the shipment's
+value; a moved byte anywhere else fails it - `tests/20`). The queue is
+the one in the Queue box; which queue the EDI route actually listens on
+is the owner's to know (assumption: the same WM queue).
+
+**One entry point, `New-PerformanceRun.ps1`** (root; `-Kind -Count -Queue
+[-Only] [-RunId] [-Report]`): ADD kinds cut + generate; MODIFY kinds find
+existing + generate; EDI kinds pool + build. It never sends. The UI's
+Performance mode calls it (kinds combo from `Get-AllPerformanceKinds`,
+EDI included; the list page = rows to cycle for an ADD kind, MODIFYs to
+apply for a MODIFY kind - tickable - and the one flow, read-only, for an
+EDI kind); then Test-Payload; an ADD kind goes on to PreFlight and the
+ADDs; **a MODIFY / EDI kind sends NOTHING in that phase - it logs the
+existing shipments (`existing-shipments.csv`: ship, load, status,
+carrier, creator / flow) and opens the gate; Send MODIFY sends them**
+(the owner's "i want to check db and then do it"). `lib/Performance
+.Common.ps1` holds it; `tests/20` pins it (fake database transport,
+sandbox run folders, the sheet-drift check); `tests/19` updated for the
+new entry point. Proved tonight against the real Azure database, nothing
+sent: MODIFY_SSM x5 (-Only S01) found 5 harness-made shipments at PLANNED
+(46 more at OPEN), built 5 MODIFYs, 0 ids drawn, Test-Payload PASS,
+Send -DryRun 5 x MODIFY; EDI_214_A x3 took 31325861 / 31325860 /
+31324328 (ENLH, ENLH, BVBE) at IN_TRANSIT, 3 bytes-of-elements each,
+PASS, dry run 3 x 1149 bytes. **No EDI message has been sent live yet.**
+
+**Also:** the TU sheet (one TNRDUP tender-update message) was not asked
+for and is not imported.
+
+**Owner's ASB regression run the same night, traced (`run-20261014-192926`:
+S04 / S05 / S30 x 4, ASB = Oracle / TS1 SOAP today).** Clean run: 12 ADDs,
+4 setup stops, 12 of 12 pushes verified (one TS1 keep-alive drop retried
+OK), 20 MODIFYs. Owner: "in open in s30 only one origin leg was
+changing" and "in destination change in tendered and tender accepted the
+operational status change to planned instead of tendered" - both TMS
+results, recorded, not harness defects: (1) the four S30 cases got
+byte-identical messages (MODIFY2 = origin STL on stop 1, MODIFY3 = on
+stop 2); TMS applied stop 2 at PLANNED and TENDERED before the read, at
+TENDER_ACCEPTED at 19:48:29 UTC - a minute AFTER the 19:47 read, six
+minutes after the message (so the report shows LA; the 260 s after-last
+wait was short for that load), and at OPEN never (leg 2 still LA at
+19:56). **At OPEN the origin change does not take** (owner: "origin is
+not changing only in open status" - confirmed in STOP_T): the OPEN load
+23718038 ended with FOUR stops, LA, 21200, STL, 30500 - TMS inserted STL
+as a new pickup stop for shipment 1 and left shipment 2's pickup at LA,
+and MODIFY3 (stop 2 -> STL) changed nothing on that load (its last update
+is 19:40:36, the MODIFY2 moment); the PLANNED / TENDERED /
+TENDER_ACCEPTED loads were rebuilt as STL, 21200, 30500. Same bytes,
+same order, same spacing to all four; the harness pushed nothing in that
+phase. The Oracle TMS's handling of an OPEN load, for the TS1 side to
+answer. (2) a destination MODIFY at TENDERED / TENDER_ACCEPTED dropped
+the load to PLANNED (305) within seconds; an origin MODIFY at
+TENDER_ACCEPTED dropped it to TENDERED. The harness pushed nothing in
+that phase. Whether TS1 un-tendering on a destination change is expected
+is the owner's call. `pwsh` is not installed on this
+machine; `tests/Run-Tests.ps1` runs under `powershell` (5.1).
+
+## 2026-10-13 - QUEUE PROFILES: the Azure rule set moves between WM and ASB with one line; the labels never move
+
+Owner: "i am not able to use asb queue because its failing in operational
+status change - make it easier to change queues properties between wm and
+asb as they get interchanged a lot - make sure all properties are properly
+interchanged right now asb is not working".
+
+**What was wrong.** The 2026-10-12 cut (below, now retired) swapped the
+queue NAMES in `config.json` - labels included - so the Queue box's "WM"
+sent to `PCS.WM.I2.PAYLOAD_ASB` with the Azure rules and "ASB" sent to the
+plain `PCS.WM.I2.PAYLOAD` with the shipped Oracle / TS1 SOAP rules. The
+owner picked ASB: `run-20261013-140152` (S02_ORIGIN_CHANGE x 4, WRS) put
+its ADDs on the plain queue, found the loads in the Oracle TMS, passed OPEN
+(no call) and failed PLANNED / TENDERED / TENDER_ACCEPTED by name -
+"operation setLoadToPlanned has no SOAP envelope" - because the OPEN ->
+PLANNED step only exists on the JSON path. Minutes earlier
+`run-20261013-135001` ("WM" = `_ASB`, Azure rules) had reached PLANNED on
+the same rows. So nothing about the Azure path was broken; the label was
+pointing at the wrong queue.
+
+**Done.** Labels are the queue manager's names and never move (WM =
+`PCS.WM.I2.PAYLOAD`, ASB = `PCS.WM.I2.PAYLOAD_ASB`, `bothQueues` = LA + WM
+again). Every by-queue rule is keyed by a PROFILE name, `AZURE_TMS`
+(`loadDatabase.byQueue`, `statusApi.byQueue` with its 2 s push gap and the
+four JSON templates, `timing.addSettleMinimumByQueue` 140,
+`modifySettleMinimumByQueue` 140, `afterLastModifySettleByQueue` 150), and
+`routing.queueProfiles` says which queue carries it - today
+`"PCS.WM.I2.PAYLOAD_ASB": "AZURE_TMS"`, so **ASB in the Queue box now gets
+the Azure SQL TMS, the APIM JSON API and the Azure waits, and WM the
+Oracle / SOAP sections** (which is where its loads land now: the 140152
+run proved it). Lib: `Get-QueueProfile`, `Get-QueueRuleKeys` (profile
+first, then the queue's own name - an entry keyed by a queue name still
+works), `Find-QueueRuleEntry` (used by `Resolve-HarnessConfigForQueue` and
+Send-Payloads' `Get-QueueSettleFloor`), `Get-QueuesForRuleKey` (entry ->
+queues, for the UI's startup lines); the resolver stamps
+`_resolvedProfile` next to `_resolvedForQueue` and the console note reads
+`(config.loadDatabase.byQueue.AZURE_TMS - routing.queueProfiles)`.
+`tools/Swap-WmAsbQueues.ps1` rewritten: it edits exactly the one
+`queueProfiles` line (toggle; `-Queue WM|ASB` explicit and idempotent;
+`-Show`; `-WhatIf`), proves the result parses and lands before writing,
+keeps CRLF / no BOM, and prints what each queue resolves to - a swap is a
+one-line diff. The UI shows the profile in brackets on its queue
+(`ASB  PCS.WM.I2.PAYLOAD_ASB  [AZURE_TMS]`), logs a `Profiles` line and
+checks the APIM secret per QUEUE rather than per entry name. Tests derive
+the carrier with `Get-AzureQueuePair` (Run-Tests) and pin only that
+exactly one of the pair carries it (01, 13, 15, 17 updated; `tests/18`
+pins the indirection, the shipped shape and the tool, including a
+byte-identical toggle round trip). CLAUDE.md / CONTEXT.md / RUNBOOK
+updated.
+
+**The owner's next run went to WM, not ASB (`run-20261013-144723`,
+S02 x 4, WRS), and failed the same 3 of 4 by name.** Proved against both
+databases, not assumed: its shipments 28000233-36 exist in the Oracle TMS
+(`ABIQATM`, key `W<id>_1`) and NOT in Azure SQL; the earlier run's
+28000213-14 exist in Azure SQL and NOT in Oracle. So `PCS.WM.I2.PAYLOAD`
+(WM) feeds the Oracle / TS1 SOAP route today and `PCS.WM.I2.PAYLOAD_ASB`
+(ASB) feeds Azure; the harness resolved both correctly, and the SOAP
+service simply has no OPEN -> PLANNED call. What was missing was a stop
+BEFORE the ADDs: four ids and the 150 s settle were spent on a run that
+could never pass. Done the same day: (1) **a run whose pushes need an
+operation its queue's status API cannot make is refused by name** - ONE
+lib question, `Get-StatusApiOperationGap` (per case: the family's
+landing status, `Get-StatusTransitionPlan` to its status, each operation
+against `Test-StatusApiOperationAvailable` - json = a template of that
+name, soap = the three envelopes), asked by **Generate-Payloads after the
+plan and BEFORE `Reserve-ShipmentIds`** (no id burned, no payload
+written; the owner's third attempt, `run-20261013-152009`, was stopped by
+the Send-side check but had already cost 28000241-44) and again by
+**Send-Payloads before its first ADD** (ADD rows only, so a MODIFY phase
+still sends the MODIFYs of the cases that passed; a manifest generated
+before the queue manager flipped the routes is caught here). The message
+names the queue, the operation, the cases, and the queue(s) whose status
+API has it (`Get-QueuesWithStatusApiOperation`, asked of the UNRESOLVED
+config): "ASB = PCS.WM.I2.PAYLOAD_ASB [AZURE_TMS] - generate the run with
+-Queue ASB (the UI's Queue box), or, if the queue manager has moved that
+route to WM, move the profile first: tools\Swap-WmAsbQueues.ps1 -Queue
+WM". `-DryRun` untouched; OPEN-only runs generate on any queue. (2) **The
+UI's Modify Non-SSM mode points the Queue box at a queue whose status API
+has `setLoadToPlanned`** when the current choice has not (same lib
+question; logged as "Queue box : switched to ASB = ..."; the operator can
+still pick another) - only in a UI started after this change, which is
+why run-20261013-152009 still went to WM. `tests/17` runs both refusals
+live (SOAP-only config: "no queue has it"; the profile on ASB: names
+ASB; a manifest made while WM carried the profile, sent after it moved);
+`tests/18` pins the lib checks and the UI wiring.
+
+**For the owner, today:** Modify Non-SSM needs the ASB queue (the box now
+goes there by itself; a WM run stops before sending with the reason).
+SSM regression on WM still works - its ADDs land at PLANNED and the SOAP
+service tenders and accepts as before - but its loads are in the Oracle
+TMS now, not the Azure one. If the queue manager flips the routes again:
+`powershell -NoProfile -File tools\Swap-WmAsbQueues.ps1`, read the three
+lines it prints, done.
+
+## 2026-10-12 - RETIRED 2026-10-13: the WM and ASB queue NAMES were swapped in config.json
+
+Owner: "someone changed the asb and wm queue and interchanged them, can u
+temporarily change the two queues - the db access and report generation
+and all rules but temporarily so i can change back". The route behind
+each MQ queue name was exchanged on the queue manager, so the queue that
+now feeds the Azure implementation is `PCS.WM.I2.PAYLOAD_ASB` and
+`PCS.WM.I2.PAYLOAD` is the other route (its loads land in the Oracle TMS).
+
+The first cut exchanged the two names everywhere in `config.json`, labels
+included, and marked it with `routing._queueSwapNote`; 22 tests failed by
+design while swapped. It made "ASB" in the Queue box mean the plain queue
+with the Oracle / SOAP rules, which is what the owner then ran into (the
+entry above). Replaced by the profile mechanism above: names and labels
+stay put, the rule set moves. Kept here only so the run ids from
+2026-10-12 / 13 read right: `run-20261012-194415` and
+`run-20261013-135001` carry QueueLabel WM but went to
+`PCS.WM.I2.PAYLOAD_ASB` (their manifests say so).
+
 ## 2026-10-08 - the non-SSM families are pushed to ALL FOUR statuses, walking up from OPEN - UNTESTED LIVE
 
 Owner: "for modify non ssm testing only open is gettingn tested fior

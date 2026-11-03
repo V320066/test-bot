@@ -26,6 +26,25 @@ in config `routing.queueLabels` - **adding a queue is a config line, never a
 code change**: the resolver, the UI's Queue box, the banner, the manifest's
 `QueueLabel` column and the report all read that list.
 
+**Which of the two WM-side queues feeds the Azure TMS is a PROFILE
+assignment, not a fact about the name** (2026-10-13). The routes behind
+`PCS.WM.I2.PAYLOAD` and `PCS.WM.I2.PAYLOAD_ASB` get interchanged on the
+queue manager (first seen 2026-10-12; owner: "they get interchanged a
+lot"), so the Azure rule set - the Azure SQL TMS, the APIM JSON status API
+with its 2 s push gap, the 140 / 150 / 140 s waits - is keyed by the profile
+name `AZURE_TMS` in every by-queue map, and `routing.queueProfiles`
+(`queue name -> profile`) names the queue that carries it; a queue not
+listed there uses the shipped sections (Oracle `ABIQATM`, TS1 SOAP). The
+labels never move - a label is the queue manager's name, nothing more. The
+first cut (2026-10-12) swapped the NAMES in config instead, labels
+included; "ASB" in the Queue box then sent to the plain queue with the
+Oracle / SOAP rules and every WRS push failed by name
+(`run-20261013-140152`) - the lesson behind the rule. `tools/Swap-WmAsbQueues.ps1`
+moves the profile with one command (toggle, or `-Queue WM|ASB`), editing
+exactly the one line; the UI shows the profile in brackets on its queue;
+tests derive the carrier (`Get-AzureQueuePair`) and never pin which queue
+by name. Since 2026-10-12 the carrier is `PCS.WM.I2.PAYLOAD_ASB`.
+
 **The deliverable, as of the owner's decisions on 2026-08-28 and 2026-09-03,
 is the WM-side regression matrix**: every scenario at every settable
 operational status against `PCS.WM.I2.PAYLOAD`, with the status pushed and
@@ -311,13 +330,19 @@ sequence before it. **The harness does not support DELETE** - `config.json`
 has only `actionAdd`/`actionModify` and `scenarios.csv` cannot request one.
 **Owner decision 2026-09-03: ignore DELETE for now.** It is out of scope
 until asked for; if it ever comes back it needs an `actionDelete` in config
-plus a way for a row to request it (see TODO.md).
+plus a way for a row to request it (see TODO.md). **2026-10-27: it came
+back for PERFORMANCE runs only** - three TU-sheet rows (Delete SSM, Delete
+WRS, Delete WMS: an SSM / WRS `DELETE`, a WMS `SMTStatus CANCELLED`) sent
+to existing shipments the database holds, expected to be GONE afterwards
+(`scenarios-tu.csv` `expect absent`, kinds DELETE_SSM / DELETE_NONSSM).
+The regression registry is untouched: still no DELETE scenario, no
+`actionDelete`. See TODO 2026-10-27 and the TU bullet in CLAUDE.md.
 
 ## Database - Oracle
 
 | Setting | Value |
 |---|---|
-| Host / port / service | `10.48.22.178` / `3105` / `ORAT` |
+| Host / port / service | `172.18.206.22` / `3105` / `ORAT` (since 2026-10-27; `10.48.22.178`, a front for the same instance, resets the Oracle handshake since that day) |
 | User | `PCS_RO` - **read-only**, verification only |
 | Shipment column | **`MSG_ID`** in **`COMM_DTL`**, holding **`0` + the 8-digit shipment number** |
 
@@ -683,29 +708,59 @@ per-message waits. It runs two phases:
    with the persistent DbQuery server the sequential path is a fraction of
    that.
 2. **MODIFY phase - in rounds** (owner, 2026-09-15). Round 1 is every
-   case's MODIFY back to back, then `timing.modifyRoundGapSeconds` (**150**
-   since 2026-09-30 - the owner: "reduce time from 240 secs to 150 secs
-   after each modify phase in regression testing"; 240 from 2026-09-24:
-   "wait 4 mins after you send modify"; 120 before that), round 2 every
+   case's MODIFY back to back, then `timing.modifyRoundGapSeconds` (**100**
+   since 2026-10-15 - the owner: "in wm after each modify phase u can reduce time to 100 secs and in asb queue";
+   150 from 2026-09-30: "reduce time from 240 secs to 150 secs after each
+   modify phase in regression testing"; 240 from 2026-09-24: "wait 4 mins
+   after you send modify"; 120 before that), round 2 every
    MODIFY2, the gap, round 3 every MODIFY3 ...
    up to MODIFY5; manifest order inside a round, cases whose push failed
    skipped and logged. A case must not get its next message straight
    after the last - with the whole matrix in every round, a case's
    messages are already minutes apart before the gap. Then **one** wait of
-   `timing.afterLastModifySettleSeconds` (**260** since 2026-09-30 - the
-   owner: "increase time after the whole regression testing is done";
+   `timing.afterLastModifySettleSeconds` (**100** since 2026-10-15 - the owner:
+   "in wm after each modify phase u can reduce time to 100 secs and in asb queue", with its OWN
+   regression floor `timing.modifyRegressionMinimumSeconds` 100 so the 150 s
+   `regressionMinimumSeconds` no longer raises it; 260 from 2026-09-30
+   evening: "increase time after the whole regression testing is done";
    150 for a few hours that day; 240 from 2026-09-24; 600 from
    2026-09-15, "the most TMS has been seen to take over a MODIFY") and
    **one** status read per case (**status after
    MODIFY**), written to `status-after-modify.csv` for the report. **A
-   manual step at the gate** (owner, 2026-09-30): when a case matches
-   `config.manualSteps.afterStatusPush` (the PDRY rows - carrier SCDS,
-   service id P-DRY, set by hand in TMS once the status is in), the end of
-   the ADD phase prints a framed yellow-on-red banner with every matching
-   case's ship id and load id (`Get-ManualSteps` / `Format-ManualStepBanner`),
-   and the UI shows a red notice above the gate and a red gate checkbox;
-   the PDRY rows themselves are pinned to origin BLDV (code BV) -> 21200 on
-   every message by the import tool's `-LaneRules`. **The
+   manual step at a stop** (owner, 2026-09-30): when a case matches an
+   entry of `config.manualSteps` (the PDRY rows - carrier SCDS, service
+   id P-DRY, set by hand in TMS) a framed yellow-on-red banner lists every
+   matching case's ship id and load id (`Get-ManualSteps -Stage` /
+   `Format-ManualStepBanner`), and the UI shows a red notice above the
+   gate and a red gate checkbox. **Two stages since 2026-10-30**:
+   `beforeStatusPush` - the STOP BEFORE THE PUSH (below), where the PDRY
+   step now sits because "pdry changes can only be done in planned status"
+   - and `afterStatusPush`, the Send MODIFY gate (empty now, still
+   honoured); the PDRY rows themselves are pinned to origin BLDV (code BV)
+   -> 21200 on every message by the import tool's `-LaneRules`. **The
+   stop before the status push (owner, 2026-10-30: "after sending setup
+   messages stop the process and ask me to check then we can go ahead and
+   change operational status and then send modify"):** a REGRESSION run
+   that sent setup messages or holds a `beforeStatusPush` case ends its
+   ADD phase after the setup round, before the settle and any push -
+   `Invoke-PrePushStop` writes `check-before-push.csv` (ship id, load id,
+   the status TMS holds now, stops, legs per case; lib
+   `Format-PrePushCheckLines`) and the banner; the push stage is
+   `-MsgTypes ADD -Resume`, which waits only what is LEFT of the settle
+   since the run's last setup message (`Get-LastSentUtcFromRunlog`,
+   `Get-RemainingSettleSeconds` - the checking time counts), removes the
+   file as the pushes begin (its presence = the push is owed, the UI's
+   first gate "Push Status") and pushes. `Test-PrePushCheckWanted`,
+   `config.prePushCheck.enabled`; never a single test. **A setup case
+   found at OPEN is re-planned** (same day: all 33 two-stop DD cases of
+   `run-20261030-164849` were at OPEN before their push, stop attached,
+   TMS-side - the 2026-10-23 run with identical payloads held PLANNED):
+   `Get-RowPushPlan` starts its walk at OPEN (setLoadToPlanned, tender,
+   accept) when the status API has the operation
+   (`config.statusApi.setupCases.replanFromOpen`), the accept falling back
+   to `fallbackCarrierCode` WENL only when the re-planned load has no
+   carrier (`Set-ShipmentStatus -FallbackCarrierCode`); a single-stop load
+   at OPEN is still refused by name. **The
    all-setup cases join this read** (2026-09-30, `Get-AllSetupClosers` in
    `Send-Payloads`): every case with setup messages and no MODIFY-phase
    message whose push verified (status-results.csv `Ok`, re-read so this
@@ -717,15 +772,15 @@ per-message waits. It runs two phases:
    minutes still apply after the setup round before the pushes
    (`timing.setupSettleSeconds`, 240 - unchanged on 2026-09-30).
    **On `PCS.WM.I2.PAYLOAD` the wait after the ADDs is at least 140 s and
-   every MODIFY-stage wait at least 140 s (240 until 2026-10-05: "140 secs
-   after each after modify phases" - under the 150 s regression floor, so a
-   matrix keeps 150 / 260 and a single test goes 60 -> 140), single test
-   and matrix alike** - and, from 2026-10-05 evening, the WM queue's own
-   after-last-MODIFY wait: 	iming.afterLastModifySettleByQueue 150
-   REPLACES the shipped 260 for a WM run ("after modify i need to only
+   every MODIFY-stage wait at least 100 s (since 2026-10-15; 140 from
+   2026-10-05: "140 secs after each after modify phases"; 240 before - so
+   a single test goes 60 -> 100 and a matrix waits 100), single test and
+   matrix alike** - and, from 2026-10-05 evening, the WM queue's own
+   after-last-MODIFY wait: 	iming.afterLastModifySettleByQueue 100 (150 until
+   2026-10-15) REPLACES the shipped value (100 too now) for a WM run ("after modify i need to only
    wait 150 secs ... for pcs.wm.i2.payload queue only"), applied before
-   the single-test rule and the floors, so a WM matrix waits 150 after its
-   last MODIFY round and a WM single test 140
+   the single-test rule and the floors, so a WM matrix waits 100 after its
+   last MODIFY round and a WM single test 100 (150 / 140 until 2026-10-15)
    (owner, 2026-09-30 evening: "when in PCS.WM.I2.PAYLOAD after ADD we
    need to have 160 secs wait even in single test, this is the minimum",
    then "increase wait time in single and regression tests to 180 secs,
@@ -751,9 +806,13 @@ per-message waits. It runs two phases:
    (150) is applied by `Get-RegressionFloorSeconds` at every stage wait -
    the setup gap (60 -> 150, between the ADDs and the setup round and
    between setup rounds), the settle after the ADDs (120 -> 150, then the
-   per-queue minimum on top), the MODIFY round gap and the after-last
-   settle (already 150 / 260) - whenever the manifest holds more than one
-   case. Not the 5 s pause between pushes (not a stage wait; 150 s there
+   per-queue minimum on top) and, until 2026-10-15, the MODIFY round gap
+   and the after-last settle - whenever the manifest holds more than one
+   case. **Since 2026-10-15 the two MODIFY-phase waits have their own
+   floor**, `timing.modifyRegressionMinimumSeconds` (100,
+   `Get-RegressionFloorSeconds -Key`; an absent key falls back to the
+   plain one), so the owner's 100 s after each MODIFY phase stands in a
+   matrix on WM and ASB alike ("in wm after each modify phase u can reduce time to 100 secs and in asb queue"). Not the 5 s pause between pushes (not a stage wait; 150 s there
    would add hours). A single test is not a regression run and keeps its
    own waits.
    **A SINGLE TEST waits 60 s after each stage instead** (owner,
@@ -771,8 +830,14 @@ per-message waits. It runs two phases:
 
 `-MsgTypes ADD` then `-MsgTypes MODIFY,MODIFY2 -Resume` is the two-phase form
 the UI uses, with the owner's check between them; with no `-MsgTypes` both
-phases run in one process. The manifest's `DelayAfterSeconds` and the
-`delay_seconds` scenario column are still recorded but no longer waited on.
+phases run in one process. **Three stages since 2026-10-30 when the run
+stops before the push** (a regression run with setup messages or a PDRY
+case): `-MsgTypes ADD` (ADDs, setup round, stop + `check-before-push.csv`),
+`-MsgTypes ADD -Resume` (the push stage: the settle remainder, the pushes,
+the gate), then the MODIFYs; a no-`-MsgTypes` run stops the same way and
+`-Resume` alone carries on from there. The manifest's `DelayAfterSeconds`
+and the `delay_seconds` scenario column are still recorded but no longer
+waited on.
 
 **Load-database reads go through ONE JVM per run** (2026-09-14):
 `java/DbQuery.java --serve` keeps the process and its connection open and
@@ -1183,8 +1248,16 @@ load off the ladder (TENDERED when PLANNED is wanted) refused by name. The
 carrier is read AFTER the planning step and before the tender, because an
 OPEN load has none; no carrier at PLANNED = the tender held back, the case
 failed at PLANNED by name, as the up-front read does on an SSM load.
-`setLoadToPlanned` has no SOAP envelope - on a SOAP queue it fails by name
-with nothing sent, never a guessed operation name (TS1, 2026-09-03). The
+On a SOAP queue `setLoadToPlanned` is the operation
+`config.statusApi.operations.setLoadToPlanned` names (2026-11-02, the ASB
+queue; `element` / `operationName` / optional `envelope` lines with
+`{{element}}` `{{operationName}}` `{{loadId}}` `{{planId}}`, the built-in
+body being the LoadPlan shape return-to-open takes; lib
+`Get-StatusApiSoapOperations`, `Get-SetLoadToPlannedSoapGapText`); with
+the name blank it fails by name with nothing sent, never a guessed
+operation name (TS1, 2026-09-03) - `tools\Probe-StatusApiOperation.ps1
+-For setLoadToPlanned` finds the name, `Set-ShipmentStatus.ps1
+-FromStatus OPEN -WhatIfEnvelope` shows the body. The
 SSM map is the PLANNED entry, byte for byte what it was. `statusPush
 false` keeps its meaning for a family that must never be pushed; no
 shipped family uses it. A non-SSM case is therefore ADD, the settle wait,
@@ -1222,6 +1295,16 @@ shipment ids can be checked against test names, and `Send MODIFY` stays
 disabled until the ADD phase has completed **and** the "I have verified..."
 box is ticked. Starting a new run clears the tick - it has to mean "I checked
 *these* shipments". There is no other path to a MODIFY from the window.
+**A first gate since 2026-10-30:** when the sender stopped before the
+status push (`check-before-push.csv` in the run folder - setup messages
+went out, or a PDRY case needs its manual step while the loads are
+PLANNED) the same box and button read "I have checked the shipments after
+the setup messages" / **Push Status** (`$sync['PushPending']`); pressing
+it runs the push stage (`Send-Payloads -MsgTypes ADD -Resume`, Phase
+`PUSH`), and the Send MODIFY gate opens only once that has cleared the
+file. The check list is shown in the log by the lib's
+`Format-PrePushCheckLines`; no interim report is written at the first
+gate (there are no status results yet).
 
 Two runner capabilities exist to support it, both usable headless because
 that is the rule:

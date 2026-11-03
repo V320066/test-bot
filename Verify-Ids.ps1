@@ -76,8 +76,12 @@ if ($Ids.Count -gt 0) {
     if (-not (Test-Path $manifestPath)) { throw "no manifest.csv in $dir" }
     $manifest = @(Import-Csv -Path $manifestPath)
     $addSet = @{}; $allSet = [ordered]@{}
+    $noShipment = 0
     foreach ($row in $manifest) {
-        $id = [string]$row.LegacyShipNum
+        $id = ([string]$row.LegacyShipNum).Trim()
+        # A message to NO shipment (a Budex GetLocDetail request, 2026-11-03)
+        # has no id to look for in either database.
+        if ($id -eq '') { $noShipment++; continue }
         $allSet[$id] = $true
         if ([string]$row.MsgType -eq 'ADD') { $addSet[$id] = $true }
         $q = [string](Get-RowValue $row 'Queue')
@@ -101,6 +105,8 @@ $allIds = @($addIds + $modifyOnlyIds)
 
 Write-Host ''
 Write-Host "Verify-Ids  $Mode  ($($allIds.Count) id(s): $($addIds.Count) ADDed, $($modifyOnlyIds.Count) modify-only)" -ForegroundColor White
+if ((Test-Path 'variable:noShipment') -and $noShipment -gt 0) { Write-Host "  $noShipment message(s) to no shipment (a request, blank LegacyShipNum) - nothing to look for" -ForegroundColor DarkGray }
+if ($allIds.Count -eq 0) { Write-Host '  no shipment ids in this run - nothing to verify' -ForegroundColor DarkGray; return }
 
 # ---------------------------------------------------------------- reach Oracle
 $found = $null   # hashtable id -> $true once we know
@@ -289,6 +295,22 @@ if ($ld -and (Test-DbQueryAvailable -Config $tcfg -HarnessRoot $PSScriptRoot -Se
                 $ok = $isThere
                 $results += [pscustomobject]@{ Id = $id; Role = 'TMS'; State = $state; Expected = 'present'; Ok = $ok }
                 if (-not $ok) { $failures += "$id was ADDed but is not a shipment in TMS (no SHPM_T.SHPM_NUM = '$key') - the ADD did not create a shipment" }
+                $colour = 'Green'; if (-not $ok) { $colour = 'Red' }
+                Write-Host ("  {0}  {1,-7} (TMS SHPM_T, expected present)" -f $id, $state) -ForegroundColor $colour
+            } elseif ($expStatusById.ContainsKey($id) -and $expStatusById[$id] -eq 'ABSENT') {
+                # A modify-only id whose message DELETES the shipment (manifest
+                # ExpectedStatus ABSENT - the TU Delete rows, 2026-10-27: "this
+                # payload will cause it to get deleted and shipment wont
+                # exist"): TMS is the authority, and the shipment must be GONE.
+                $ok = -not $isThere
+                $results += [pscustomobject]@{ Id = $id; Role = 'TMS'; State = $state; Expected = 'absent'; Ok = $ok }
+                if (-not $ok) { $failures += "$id was to be DELETED but is still a shipment in TMS (SHPM_T.SHPM_NUM = '$key')" }
+                $colour = 'Green'; if (-not $ok) { $colour = 'Red' }
+                Write-Host ("  {0}  {1,-7} (TMS SHPM_T, expected absent - deleted)" -f $id, $state) -ForegroundColor $colour
+            } elseif ($expStatusById.ContainsKey($id) -and $expStatusById[$id] -eq 'PRESENT') {
+                $ok = $isThere
+                $results += [pscustomobject]@{ Id = $id; Role = 'TMS'; State = $state; Expected = 'present'; Ok = $ok }
+                if (-not $ok) { $failures += "$id was expected to be a shipment in TMS but is not (no SHPM_T.SHPM_NUM = '$key')" }
                 $colour = 'Green'; if (-not $ok) { $colour = 'Red' }
                 Write-Host ("  {0}  {1,-7} (TMS SHPM_T, expected present)" -f $id, $state) -ForegroundColor $colour
             } else {

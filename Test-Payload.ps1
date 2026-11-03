@@ -46,6 +46,7 @@ if (-not $FieldMapPath) { $FieldMapPath = Join-Path $PSScriptRoot 'fieldmap.csv'
 if (-not $TemplatesDir) { $TemplatesDir = Join-Path $PSScriptRoot 'templates' }
 if (-not $OutRoot) { $OutRoot = Join-Path $PSScriptRoot 'out' }
 . (Join-Path $PSScriptRoot 'lib/Harness.Common.ps1')
+. (Join-Path $PSScriptRoot 'lib/Performance.Common.ps1')   # Test-EdiPayload / Test-TuPayload: an EDI or TU message is proved against its template (2026-10-14 / 2026-10-21)
 
 $cfg       = Import-HarnessConfig -Path $ConfigPath
 $fieldMap  = Import-HarnessFieldMap -Path $FieldMapPath
@@ -103,6 +104,94 @@ foreach ($row in $manifest) {
 
         $text = [System.IO.File]::ReadAllText($path)
 
+        # An EDI message (manifest PayloadKind EDI, 2026-10-14): no fixed-
+        # width record to compare, so the proof is Test-EdiPayload - byte-
+        # identical to the flow's template (templates-edi\ in the run folder)
+        # outside the listed elements, each of those carrying the shipment's
+        # number or carrier, and well-formed XML. Every other row takes the
+        # family / record path below, untouched.
+        $payloadKind = (Get-RowValue $row 'PayloadKind').Trim().ToUpper()
+        if ($payloadKind -eq 'EDI') {
+            $tplRel = (Get-RowValue $row 'Template').Trim()
+            $tpl = ''
+            if ($tplRel) { $tpl = Join-Path $dir $tplRel }
+            if (-not $tplRel -or -not (Test-Path $tpl)) { $problems += "EDI template missing: $tplRel" }
+            else {
+                $allowed = @(([string]$row.AppliedFields).Split(';') | Where-Object { $_ })
+                $problems += @(Test-EdiPayload -PayloadText $text -TemplateText ([System.IO.File]::ReadAllText($tpl)) -Elements $allowed `
+                                 -ShipmentNumber ([string]$row.LegacyShipNum) -Carrier (Get-RowValue $row 'Carrier') -Config $cfg)
+                $diffCount = $allowed.Count
+                $recLen = $text.Length
+            }
+        } elseif ($payloadKind -eq 'TU') {
+            # A TU status message (PayloadKind TU, 2026-10-21): an SSM
+            # LegacyData message proved against ITS OWN template
+            # (templates-tu\ in the run folder), not the baseline - the
+            # envelope byte-identical, the record byte-identical outside the
+            # change fields the manifest names (AppliedFields: <kind>@
+            # <offset>:<length>), the shipment number and the load's carrier
+            # in theirs, the date stamps shifted together and not past.
+            $tplRel = (Get-RowValue $row 'Template').Trim()
+            $tpl = ''
+            if ($tplRel) { $tpl = Join-Path $dir $tplRel }
+            if (-not $tplRel -or -not (Test-Path $tpl)) { $problems += "TU template missing: $tplRel" }
+            else {
+                $tuFields = @()
+                try { $tuFields = @(ConvertFrom-TuChangeFields -Text ([string]$row.AppliedFields) -At 'manifest AppliedFields') } catch { $problems += $_.Exception.Message }
+                $dateDays = 0
+                $dd = (Get-RowValue $row 'DateDays').Trim()
+                if ($dd -match '^\d+$') { $dateDays = [int]$dd }
+                # The row's family (2026-10-27, the Delete WRS / WMS rows):
+                # where its record is (inside <Data>, or the whole WMS
+                # message), how wide its shipment number is, and the load
+                # values the manifest says were written (AppliedValues:
+                # kind=value;...) for the value kinds to be proved against.
+                $tuFamily = $null
+                try { $tuFamily = Get-FamilyInfo (Get-RowFamily $row) } catch { $problems += "family: $($_.Exception.Message)" }
+                $tuRecordIs = 'data'; $tuIdWidth = 8
+                if ($tuFamily) { $tuRecordIs = [string]$tuFamily.RecordIs; $tuIdWidth = [int]$tuFamily.IdWidth }
+                $tuValues = @{}
+                foreach ($tok in ((Get-RowValue $row 'AppliedValues') -split ';')) {
+                    $kv = $tok.Split('=', 2)
+                    if ($kv.Count -eq 2 -and $kv[0].Trim() -ne '') { $tuValues[$kv[0].Trim()] = $kv[1].Trim() }
+                }
+                if ($problems.Count -eq 0) {
+                    $problems += @(Test-TuPayload -PayloadText $text -TemplateText ([System.IO.File]::ReadAllText($tpl)) -Fields $tuFields `
+                                     -ShipmentNumber ([string]$row.LegacyShipNum) -Carrier (Get-RowValue $row 'Carrier') -DateDays $dateDays `
+                                     -RecordIs $tuRecordIs -IdWidth $tuIdWidth -LoadValues $tuValues)
+                }
+                $diffCount = $tuFields.Count
+                if ($tuRecordIs -eq 'payload') { $recLen = $text.Length }
+                else { try { $recLen = (Get-PayloadRecord -PayloadText $text).Length } catch { $recLen = -1 } }
+            }
+        } elseif ($payloadKind -eq 'BUDEX') {
+            # A BudX message (PayloadKind BUDEX, 2026-11-03): a whole
+            # BudXRequest proved against ITS OWN template (templates-budex\
+            # in the run folder) - byte-identical outside the changes the
+            # manifest names (AppliedFields: Param:<Name> / <Element>), each
+            # of those carrying what the run recorded: the manifest's own
+            # LegacyShipNum / Carrier / SystemLoadId for the identity
+            # sources, AppliedValues for the status text, the dates and the
+            # location (Get-BudexExpectedValues) - and well-formed XML.
+            $tplRel = (Get-RowValue $row 'Template').Trim()
+            $tpl = ''
+            if ($tplRel) { $tpl = Join-Path $dir $tplRel }
+            if (-not $tplRel -or -not (Test-Path $tpl)) { $problems += "Budex template missing: $tplRel" }
+            else {
+                $bxChanges = @()
+                try { $bxChanges = @(ConvertFrom-BudexChangeTokens -Text ([string]$row.AppliedFields) -At 'manifest AppliedFields') } catch { $problems += $_.Exception.Message }
+                $bxExpected = @{}
+                if ($problems.Count -eq 0) {
+                    $ev = Get-BudexExpectedValues -Config $cfg -Changes $bxChanges -Row $row
+                    $problems += @($ev.Problems); $bxExpected = $ev.Expected
+                }
+                if ($problems.Count -eq 0) {
+                    $problems += @(Test-BudexPayload -PayloadText $text -TemplateText ([System.IO.File]::ReadAllText($tpl)) -Changes $bxChanges -Expected $bxExpected)
+                }
+                $diffCount = $bxChanges.Count
+                $recLen = $text.Length
+            }
+        } else {
         $family = $null; $assets = $null
         try { $family = Get-FamilyInfo (Get-RowFamily $row); $assets = Get-FamilyAssets $family.Name }
         catch { $problems += "family: $($_.Exception.Message)" }
@@ -168,6 +257,7 @@ foreach ($row in $manifest) {
                 }
             }
         }
+        }   # end of the family / record path
     }
 
     $ok = ($problems.Count -eq 0)

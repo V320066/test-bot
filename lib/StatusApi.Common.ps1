@@ -173,6 +173,20 @@ function Get-StatusApiSettings {
         # finds the right one without touching a real load.
         ReturnToOpenElement       = [string]$(if ($ops -and $ops.PSObject.Properties['returnToOpen']) { Get-Prop $ops.returnToOpen 'element' 'ProcessLoadReturnToOpen' } else { 'ProcessLoadReturnToOpen' })
         ReturnToOpenOperationName = [string]$(if ($ops -and $ops.PSObject.Properties['returnToOpen']) { Get-Prop $ops.returnToOpen 'operationName' 'ProcessLoadReturnToOpen' } else { 'ProcessLoadReturnToOpen' })
+        # The SOAP planning step (OPEN -> PLANNED), config.statusApi.operations
+        # .setLoadToPlanned (owner, 2026-11-02: "modify non ssm for asb queue
+        # is not working use the soap calls we use for modify"). The SOAP
+        # service HAS no built-in name for it: a blank operationName means
+        # the SOAP side cannot plan a load (every OPEN-landing walk is then
+        # refused by name before anything is sent, as until today), and the
+        # name is put here only once tools/Probe-StatusApiOperation.ps1
+        # -For setLoadToPlanned has shown TS1 accepts it - never guessed
+        # (2026-09-03: "Operation name ProcessLoadReturnToOpen is not
+        # defined"). `envelope` (lines, {{element}} / {{operationName}} /
+        # {{loadId}} / {{planId}}) overrides the built-in LoadPlan body.
+        SetLoadToPlannedElement       = [string]$(if ($ops -and $ops.PSObject.Properties['setLoadToPlanned'] -and $ops.setLoadToPlanned) { Get-Prop $ops.setLoadToPlanned 'element' '' } else { '' })
+        SetLoadToPlannedOperationName = [string]$(if ($ops -and $ops.PSObject.Properties['setLoadToPlanned'] -and $ops.setLoadToPlanned) { Get-Prop $ops.setLoadToPlanned 'operationName' '' } else { '' })
+        SetLoadToPlannedEnvelope      = [string]$(if ($ops -and $ops.PSObject.Properties['setLoadToPlanned'] -and $ops.setLoadToPlanned -and $ops.setLoadToPlanned.PSObject.Properties['envelope'] -and $ops.setLoadToPlanned.envelope) { @($ops.setLoadToPlanned.envelope) -join "`r`n" } else { '' })
         # No CarrierCode here on purpose - see Resolve-CarrierCode.
         TenderAcceptedBy    = [string]$(if ($defs) { Get-Prop $defs 'tenderAcceptedBy' 'Test' } else { 'Test' })
         # statusApi.tender.autoAcceptControl - the "Auto-Accept" choice of the
@@ -275,7 +289,7 @@ function Test-StatusApiTokenAvailable {
 
 function New-StatusApiEnvelope {
     param(
-        [Parameter(Mandatory = $true)][ValidateSet('processTender', 'processTenderAccept', 'ProcessLoadReturnToOpen')]
+        [Parameter(Mandatory = $true)][ValidateSet('processTender', 'processTenderAccept', 'ProcessLoadReturnToOpen', 'setLoadToPlanned')]
         [string] $Operation,
         [Parameter(Mandatory = $true)][string] $SystemLoadId,
         [string] $SystemPlanId = '',
@@ -287,6 +301,19 @@ function New-StatusApiEnvelope {
         # name has to come from outside this file.
         [string] $ReturnToOpenElement = 'ProcessLoadReturnToOpen',
         [string] $ReturnToOpenOperationName = 'ProcessLoadReturnToOpen',
+        # The SOAP planning step (OPEN -> PLANNED, the first rung of a WRS /
+        # WMS walk and of a re-planned setup case), from config.statusApi.
+        # operations.setLoadToPlanned (2026-11-02, the ASB queue: "use the
+        # soap calls we use for modify"). There is NO default name: the
+        # SOAP service never told us one, and a guessed OperationName is
+        # exactly what TS1 refused on 2026-09-03. Blank = refused here, by
+        # name, with the probe to run. -SetLoadToPlannedEnvelope (lines with
+        # {{element}} / {{operationName}} / {{loadId}} / {{planId}}) replaces
+        # the built-in LoadPlan body once the WSDL / a live call shows the
+        # real shape; blank = the LoadPlan body return-to-open uses.
+        [string] $SetLoadToPlannedElement = '',
+        [string] $SetLoadToPlannedOperationName = '',
+        [string] $SetLoadToPlannedEnvelope = '',
         # processTender only. The TMS tender dialog's "Auto-Accept" choice:
         # AUTOACCEPTCTRL_FALSE = "Do not Auto-Accept Tender",
         # AUTOACCEPTCTRL_TRUE = "Auto-Accept Tender",
@@ -380,7 +407,63 @@ function New-StatusApiEnvelope {
                 '  </soap:Body>',
                 '</soap:Envelope>') -join $nl)
         }
+        'setLoadToPlanned' {
+            # Refused, never guessed: the name is TS1's to confirm (the
+            # probe), and until it is in config this operation does not
+            # exist on the SOAP side.
+            $opName = "$SetLoadToPlannedOperationName".Trim()
+            if (-not $opName) { throw (Get-SetLoadToPlannedSoapGapText) }
+            $el = "$SetLoadToPlannedElement".Trim()
+            if (-not $el) { $el = $opName }
+            if (-not $SystemPlanId) {
+                throw ('setLoadToPlanned needs SystemPlanID (the constant 9999, from config.statusApi.systemPlanId). ' +
+                       'It deliberately does NOT fall back to the load id.')
+            }
+            $tpl = "$SetLoadToPlannedEnvelope"
+            if ($tpl.Trim() -eq '') {
+                # The built-in body: LoadPlan (SystemLoadID + SystemPlanID),
+                # the shape return-to-open - the other plan-level operation -
+                # takes. config.statusApi.operations.setLoadToPlanned.envelope
+                # replaces it line for line when the service wants another.
+                $tpl = @(
+                    '<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope">',
+                    '  <soap:Header />',
+                    '  <soap:Body>',
+                    '    <ns0:{{element}} xmlns:ns0="http://www.i2.com/cis">',
+                    '      <ns0:ApiHeader>',
+                    '        <ns0:OperationName>{{operationName}}</ns0:OperationName>',
+                    '      </ns0:ApiHeader>',
+                    '      <ns0:LoadPlan>',
+                    '        <ns0:SystemLoadID>{{loadId}}</ns0:SystemLoadID>',
+                    '        <ns0:SystemPlanID>{{planId}}</ns0:SystemPlanID>',
+                    '      </ns0:LoadPlan>',
+                    '    </ns0:{{element}}>',
+                    '  </soap:Body>',
+                    '</soap:Envelope>') -join $nl
+            }
+            # Whole-token substitution of XML-escaped values; a template that
+            # does not name the load is a request for nothing and is refused.
+            if ($tpl -notmatch '\{\{loadId\}\}') { throw 'config.statusApi.operations.setLoadToPlanned.envelope has no {{loadId}} placeholder - the load the call plans must be named' }
+            $values = @{
+                '{{element}}'       = $el
+                '{{operationName}}' = $opName
+                '{{loadId}}'        = $SystemLoadId
+                '{{planId}}'        = $SystemPlanId
+            }
+            foreach ($k in $values.Keys) { $tpl = $tpl.Replace($k, [System.Security.SecurityElement]::Escape([string]$values[$k])) }
+            if ($tpl -match '\{\{[A-Za-z]+\}\}') { throw "config.statusApi.operations.setLoadToPlanned.envelope has an unknown placeholder $($Matches[0]) - only {{element}}, {{operationName}}, {{loadId}} and {{planId}} are filled" }
+            return $tpl
+        }
     }
+}
+
+function Get-SetLoadToPlannedSoapGapText {
+    # The one sentence every refusal of the SOAP planning step carries: what
+    # is missing, and the command that finds it without touching a load.
+    return ('operation setLoadToPlanned has no SOAP operation name configured - config.statusApi.operations.setLoadToPlanned.operationName ' +
+            'is blank, so this SOAP status API cannot plan a load (OPEN -> PLANNED). Find the name TS1 accepts with ' +
+            'tools\Probe-StatusApiOperation.ps1 -For setLoadToPlanned (a dummy load id, nothing is touched), put it in config, and run again; ' +
+            'the JSON (APIM) status API drives the same step through json.templates.setLoadToPlanned. Nothing sent.')
 }
 
 # ------------------------------------------------------------------ faults
@@ -397,9 +480,10 @@ $script:StatusApiJsonTemplateByOperation = @{
     'processTenderAccept'     = 'tenderAccept'
     'ProcessLoadReturnToOpen' = 'returnToOpen'
     # OPEN -> PLANNED, the first step of every push on a family whose ADD
-    # lands at OPEN (2026-10-08). JSON only: the SOAP service has no known
-    # operation for it, and Invoke-StatusApiOperation refuses it there by
-    # name rather than guessing one.
+    # lands at OPEN (2026-10-08). On the SOAP side it exists only once
+    # config.statusApi.operations.setLoadToPlanned names the operation
+    # (2026-11-02); Invoke-StatusApiOperation refuses it there by name
+    # rather than guessing one.
     'setLoadToPlanned'        = 'setLoadToPlanned'
 }
 
@@ -409,6 +493,156 @@ function Get-StatusApiJsonTemplateName {
         throw "no JSON template is mapped for operation '$Operation'"
     }
     return [string]$script:StatusApiJsonTemplateByOperation[$Operation]
+}
+
+# The operations the SOAP client has a BUILT-IN envelope for. setLoadToPlanned
+# is not one of them: OPEN -> PLANNED on the SOAP side exists only once
+# config.statusApi.operations.setLoadToPlanned names the operation
+# (Get-StatusApiSoapOperations adds it then; 2026-11-02, the ASB queue), and
+# Invoke-StatusApiOperation refuses it by name on a SOAP API without that
+# name. Shared by that refusal and by the checks below.
+$script:StatusApiSoapOperations = @('processTender', 'processTenderAccept', 'ProcessLoadReturnToOpen')
+
+function Get-StatusApiSoapOperations {
+    # The operations THIS SOAP status API (a Get-StatusApiSettings object)
+    # can send: the three built-in envelopes, plus setLoadToPlanned when
+    # config names its operation. Decided from config alone.
+    param($Settings)
+    $ops = @($script:StatusApiSoapOperations)
+    if ($Settings -and $Settings.PSObject.Properties['SetLoadToPlannedOperationName'] -and
+        "$($Settings.SetLoadToPlannedOperationName)".Trim() -ne '') { $ops += 'setLoadToPlanned' }
+    return @($ops)
+}
+
+function Test-StatusApiOperationAvailable {
+    # Can THIS status API (a Get-StatusApiSettings object) drive $Operation?
+    # json: a template of that name is configured; soap: one of the three
+    # envelopes, or the configured planning operation. Decided from config
+    # alone - nothing is sent.
+    param([Parameter(Mandatory = $true)]$Settings, [Parameter(Mandatory = $true)][string]$Operation)
+    if ([string]$Settings.Protocol -eq 'json') {
+        if (-not $script:StatusApiJsonTemplateByOperation.ContainsKey($Operation)) { return $false }
+        $name = [string]$script:StatusApiJsonTemplateByOperation[$Operation]
+        $tpls = $null
+        if ($Settings.PSObject.Properties['JsonTemplates']) { $tpls = $Settings.JsonTemplates }
+        if ($null -eq $tpls) { return $false }
+        $tp = $tpls.PSObject.Properties[$name]
+        return [bool]($tp -and $null -ne $tp.Value)
+    }
+    foreach ($op in (Get-StatusApiSoapOperations -Settings $Settings)) { if ($op -eq $Operation) { return $true } }
+    return $false
+}
+
+function Get-QueuesWithStatusApiOperation {
+    # The queue names (config routing.queueLabels) whose status API - the
+    # shipped section, or the byQueue / profile entry that queue resolves to
+    # (Resolve-HarnessConfigForQueue) - can drive $Operation. What a run that
+    # needs an operation its own queue lacks is told to use instead
+    # (2026-10-13: the WRS walk starts with setLoadToPlanned, JSON only; a
+    # run on the SOAP-side queue failed 3 of 4 cases by name,
+    # run-20261013-144723). Pass the UNRESOLVED config.
+    param([Parameter(Mandatory = $true)]$Config, [Parameter(Mandatory = $true)][string]$Operation)
+    $out = @()
+    $rp = $Config.PSObject.Properties['routing']
+    if (-not ($rp -and $rp.Value -and $rp.Value.PSObject.Properties['queueLabels'])) { return $out }
+    foreach ($q in $rp.Value.queueLabels.PSObject.Properties) {
+        if ($q.Name -like '_*') { continue }
+        $qs = $null
+        try { $qs = Get-StatusApiSettings -Config (Resolve-HarnessConfigForQueue -Config $Config -Queue ([string]$q.Name)) } catch { $qs = $null }
+        if ($qs -and (Test-StatusApiOperationAvailable -Settings $qs -Operation $Operation)) { $out += [string]$q.Name }
+    }
+    return @($out)
+}
+
+function Get-StatusApiOperationGap {
+    <#
+        Can every case's status walk be driven by the status API of the
+        queue it goes to? Decided from config alone, before anything is
+        allocated or sent. $Cases: objects with TestCaseId, Status, Queue
+        and Family ('' = SSM). A case of a never-pushed family, or one at
+        its family's landing status (PLANNED for SSM, OPEN for WRS / WMS),
+        needs no call. Returns '' when every walk is possible, else ONE
+        message: per queue, the API it has, the operation(s) it lacks with
+        the cases that need them, and the queue(s) whose status API has
+        the operation (by label, name and profile) with the -Queue to use
+        and the swap command - or that no queue has it. $Consequence is
+        what the caller did NOT do ("Nothing was sent.").
+
+        2026-10-13, run-20261013-144723 then run-20261013-152009: four WRS
+        cases generated for the SOAP-side queue while the Azure JSON API
+        (the only one with setLoadToPlanned, the first step up from OPEN)
+        was on the other queue. Generate-Payloads asks this before it
+        allocates an id; Send-Payloads asks it again before its first ADD.
+        Pass the UNRESOLVED config.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]$Config,
+        [object[]]$Cases = @(),
+        [string]$HarnessRoot = '',
+        [string]$Consequence = ''
+    )
+    $families = @{}
+    $byQueue = [ordered]@{}
+    foreach ($c in @($Cases)) {
+        if ($null -eq $c) { continue }
+        $fn = ''
+        if ($c.PSObject.Properties['Family']) { $fn = ([string]$c.Family).Trim() }
+        if (-not $fn) { $fn = 'SSM' }
+        if (-not $families.ContainsKey($fn)) { $families[$fn] = Get-HarnessFamily -Config $Config -Name $fn -HarnessRoot $HarnessRoot }
+        $fam = $families[$fn]
+        if (-not $fam.StatusPush) { continue }
+        $st = ([string]$c.Status).Trim().ToUpper()
+        if ($st -eq '' -or $st -eq ([string]$fam.AddLandsAt).Trim().ToUpper()) { continue }
+        $q = [string]$c.Queue
+        if (-not $byQueue.Contains($q)) { $byQueue[$q] = @() }
+        $byQueue[$q] += [pscustomobject]@{ TestCaseId = [string]$c.TestCaseId; Status = $st; From = [string]$fam.AddLandsAt }
+    }
+    $lines = @()
+    foreach ($q in @($byQueue.Keys)) {
+        $settings = Get-StatusApiSettings -Config (Resolve-HarnessConfigForQueue -Config $Config -Queue $q)
+        $missing = [ordered]@{}
+        foreach ($c in $byQueue[$q]) {
+            foreach ($op in @(Get-StatusTransitionPlan -TargetStatus $c.Status -FromStatus $c.From)) {
+                if (Test-StatusApiOperationAvailable -Settings $settings -Operation $op) { continue }
+                if (-not $missing.Contains($op)) { $missing[$op] = @() }
+                $missing[$op] += $c.TestCaseId
+            }
+        }
+        if ($missing.Count -eq 0) { continue }
+        $qLabel = Get-QueueLabel -Config $Config -QueueName $q
+        $opLines = @()
+        foreach ($op in @($missing.Keys)) {
+            $cases = @($missing[$op] | Sort-Object -Unique)
+            $shown = @($cases | Select-Object -First 6) -join ', '
+            if ($cases.Count -gt 6) { $shown += ", ... ($($cases.Count) cases)" }
+            $able = @(Get-QueuesWithStatusApiOperation -Config $Config -Operation $op | Where-Object { $_ -ne $q })
+            $where = 'no queue in config routing.queueLabels has a status API that drives it'
+            if ($able.Count -gt 0) {
+                $named = @($able | ForEach-Object {
+                    $tag = ''; $prof = Get-QueueProfile -Config $Config -Queue $_; if ($prof) { $tag = " [$prof]" }
+                    '{0} = {1}{2}' -f (Get-QueueLabel -Config $Config -QueueName $_), $_, $tag })
+                $where = "it is driven by the status API of: $($named -join ', ') - generate the run with -Queue $(Get-QueueLabel -Config $Config -QueueName $able[0]) (the UI's Queue box)"
+                $prof0 = Get-QueueProfile -Config $Config -Queue $able[0]
+                if ($prof0 -and $qLabel -ne $q) { $where += ", or, if the queue manager has moved that route to $qLabel, move the profile first: tools\Swap-WmAsbQueues.ps1 -Queue $qLabel" }
+            }
+            # The SOAP side plans a load only through a configured operation
+            # name (2026-11-02): say so, and what finds the name, so a run
+            # meant for THIS queue is not sent elsewhere by reflex.
+            if ($op -eq 'setLoadToPlanned' -and ([string]$settings.Protocol) -ne 'json') {
+                $where += ("; to drive it on $qLabel itself, config.statusApi.operations.setLoadToPlanned.operationName must name the SOAP operation " +
+                           "(blank today - tools\Probe-StatusApiOperation.ps1 -For setLoadToPlanned finds the name TS1 accepts without touching a load)")
+            }
+            $opLines += "$op (needed by $shown): $where"
+        }
+        $n = @($missing.Values | ForEach-Object { $_ } | Sort-Object -Unique).Count
+        $tail = ''
+        if ($Consequence) { $tail = ' ' + $Consequence.Trim() }
+        $lines += ("queue $q ($qLabel) has the $(([string]$settings.Protocol).ToUpper()) status API ($($settings.Environment)), " +
+                   "which cannot make $($missing.Count) of the calls the pushes need, so $n case(s) could never reach their status.$tail " +
+                   ($opLines -join ' | '))
+    }
+    if ($lines.Count -eq 0) { return '' }
+    return ($lines -join "`n")
 }
 
 function Copy-StatusApiJsonNode {
@@ -742,6 +976,10 @@ function Invoke-StatusApiOperation {
     $rtoEl = ''; $rtoOp = ''
     if ($Settings.PSObject.Properties['ReturnToOpenElement']) { $rtoEl = [string]$Settings.ReturnToOpenElement }
     if ($Settings.PSObject.Properties['ReturnToOpenOperationName']) { $rtoOp = [string]$Settings.ReturnToOpenOperationName }
+    $sltpEl = ''; $sltpOp = ''; $sltpTpl = ''
+    if ($Settings.PSObject.Properties['SetLoadToPlannedElement']) { $sltpEl = [string]$Settings.SetLoadToPlannedElement }
+    if ($Settings.PSObject.Properties['SetLoadToPlannedOperationName']) { $sltpOp = [string]$Settings.SetLoadToPlannedOperationName }
+    if ($Settings.PSObject.Properties['SetLoadToPlannedEnvelope']) { $sltpTpl = [string]$Settings.SetLoadToPlannedEnvelope }
     $autoAccept = ''
     if ($Settings.PSObject.Properties['TenderAutoAcceptControl']) { $autoAccept = [string]$Settings.TenderAutoAcceptControl }
     $protocol = 'soap'
@@ -774,12 +1012,16 @@ function Invoke-StatusApiOperation {
             return $failed
         }
     } else {
-        # An operation the SOAP client has no envelope for (setLoadToPlanned:
-        # OPEN -> PLANNED exists only as an APIM JSON template) is a failed
-        # RESULT naming the gap, never a guessed operation name - TS1 answered
+        # An operation the SOAP client has no envelope for is a failed RESULT
+        # naming the gap, never a guessed operation name - TS1 answered
         # "Operation name ... is not defined" to the last guess (2026-09-03).
-        $soapOps = @('processTender', 'processTenderAccept', 'ProcessLoadReturnToOpen')
-        if ($soapOps -notcontains $Operation) {
+        # setLoadToPlanned (OPEN -> PLANNED) is such an operation until
+        # config.statusApi.operations.setLoadToPlanned names it (2026-11-02);
+        # the message says which and what finds the name.
+        if ((Get-StatusApiSoapOperations -Settings $Settings) -notcontains $Operation) {
+            $why = ("operation $Operation has no SOAP envelope - only the JSON (APIM) status API " +
+                    "(config.statusApi.byQueue.<queue>.protocol json, json.templates.$Operation) drives it. Nothing sent.")
+            if ($Operation -eq 'setLoadToPlanned') { $why = Get-SetLoadToPlannedSoapGapText }
             $failed = [pscustomobject]@{
                 Operation       = $Operation
                 ShipmentNumber  = $ShipmentNumber
@@ -789,8 +1031,7 @@ function Invoke-StatusApiOperation {
                 Ok              = $false
                 IsUserException = $false
                 ElapsedMs       = 0
-                Error           = ("operation $Operation has no SOAP envelope - only the JSON (APIM) status API " +
-                                   "(config.statusApi.byQueue.<queue>.protocol json, json.templates.$Operation) drives it. Nothing sent.")
+                Error           = $why
                 Body            = ''
             }
             if ($Logger) { & $Logger $failed }
@@ -802,6 +1043,7 @@ function Invoke-StatusApiOperation {
         $body = New-StatusApiEnvelope -Operation $Operation -SystemLoadId $SystemLoadId `
                     -SystemPlanId $plan -CarrierCode $carrier -TenderAcceptedBy $by `
                     -ReturnToOpenElement $rtoEl -ReturnToOpenOperationName $rtoOp `
+                    -SetLoadToPlannedElement $sltpEl -SetLoadToPlannedOperationName $sltpOp -SetLoadToPlannedEnvelope $sltpTpl `
                     -AutoAcceptControl $autoAccept
     }
 
@@ -1762,7 +2004,16 @@ function Set-ShipmentStatus {
         # lands at PLANNED (the default, nothing moved); WRS / WMS land at
         # OPEN and climb OPEN -> PLANNED (setLoadToPlanned) -> TENDERED ->
         # TENDER_ACCEPTED. The target equal to the start needs no call.
-        [string] $FromStatus = 'PLANNED'
+        [string] $FromStatus = 'PLANNED',
+        # A carrier to accept with ONLY when the load has none once it is
+        # PLANNED (owner, 2026-10-30, the two-stop DD rows re-planned from
+        # OPEN: "keep carrier code as wenl" - only when TMS left no carrier).
+        # Unlike -CarrierCode it is not stated: the load's own CARR_CD is
+        # read first and wins whenever it is there; the fallback is used only
+        # for a load the planning step left carrier-less, and the Note says
+        # so. Blank (the default) keeps the rule that a carrier-less load is
+        # never tendered.
+        [string] $FallbackCarrierCode = ''
     )
     $target = $TargetStatus.Trim().ToUpper()
     $from = ([string]$FromStatus).Trim().ToUpper()
@@ -1878,13 +2129,28 @@ function Set-ShipmentStatus {
         $carrierDone = $true
         $result.Note = "carrier $resolvedCarrier stated by the caller (not read from the load)"
     }
+    $fallbackCarrier = "$FallbackCarrierCode".Trim()
     $resolveWalkCarrier = {
         try {
             $c = Resolve-CarrierCode -SystemLoadId $result.SystemLoadId `
                      -ShipmentNumber $ShipmentNumber -CarrierCode $CarrierCode `
                      -CarrierReader $CarrierReader
-            return [pscustomobject]@{ Carrier = [string]$c; Error = '' }
-        } catch { return [pscustomobject]@{ Carrier = ''; Error = "$($_.Exception.Message)" } }
+            return [pscustomobject]@{ Carrier = [string]$c; Error = ''; Fallback = $false }
+        } catch {
+            # The load has no carrier (or the lookup failed). With a fallback
+            # given, THAT is the carrier - said in the Note, never silently.
+            if ($fallbackCarrier -and $CarrierReader) {
+                return [pscustomobject]@{ Carrier = $fallbackCarrier; Error = ''; Fallback = $true }
+            }
+            return [pscustomobject]@{ Carrier = ''; Error = "$($_.Exception.Message)"; Fallback = $false }
+        }
+    }
+    $noteFallback = {
+        param($cr)
+        if ($cr.Fallback) {
+            $n = "carrier $($cr.Carrier) is the FALLBACK the caller gave - the load had no carrier of its own at $($ladder[$reachedIdx]) (owner, 2026-10-30)"
+            if ($result.Note) { $result.Note = "$($result.Note); $n" } else { $result.Note = $n }
+        }
     }
     if ($carrierNeeded -and -not $carrierDone -and $plan[0] -ne 'setLoadToPlanned') {
         $cr = & $resolveWalkCarrier
@@ -1897,7 +2163,8 @@ function Set-ShipmentStatus {
         }
         $resolvedCarrier = $cr.Carrier
         $carrierDone = $true
-    }
+        $upFrontFallback = $cr
+    } else { $upFrontFallback = $null }
 
     # The ladder a load climbs: PLANNED -> TENDERED -> TENDER_ACCEPTED for a
     # tender walk (PLANNED -> OPEN for return-to-open; OPEN -> PLANNED ->
@@ -1919,6 +2186,7 @@ function Set-ShipmentStatus {
 
     # Where is the load right now?
     $reachedIdx = 0
+    if ($upFrontFallback) { & $noteFallback $upFrontFallback }
     if ($StatusReader) {
         $seenNow = ''
         try {
@@ -1983,6 +2251,7 @@ function Set-ShipmentStatus {
                 }
                 $resolvedCarrier = $cr.Carrier
                 $carrierDone = $true
+                & $noteFallback $cr
             }
 
             # $resolvedCarrier was read before the first tender, so the accept

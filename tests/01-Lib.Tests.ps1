@@ -296,7 +296,7 @@ It 'Get-ManualSteps matches config.manualSteps.afterStatusPush against the run''
         [pscustomobject]@{ match = ''; step = 'ignored - no pattern' }) } }
     $cases = @(
         [pscustomobject]@{ ScenarioId = 'S01_NON_ALC'; Name = 'Non Alc'; TestCaseId = 'S01_NON_ALC@PLANNED'; LegacyShipNum = '95000001'; SystemLoadId = '111' },
-        [pscustomobject]@{ ScenarioId = 'S23_PDRY_SWAP_PDCN_DRY_REFER'; Name = 'PDRY Swap PDCN(DRY>>Refer)'; TestCaseId = 'S23_PDRY_SWAP_PDCN_DRY_REFER@TENDERED'; LegacyShipNum = '95000002'; SystemLoadId = '222' },
+        [pscustomobject]@{ ScenarioId = 'S23_PDRY_SWAP_PDCN_DRY_REFER'; Name = 'PDRY Swap PDCN(DRY>>Refer)'; TestCaseId = 'S23_PDRY_SWAP_PDCN_DRY_REFER@TENDERED'; LegacyShipNum = '95000002'; SystemLoadId = '222'; Service = 'P-DRY' },
         [pscustomobject]@{ ScenarioId = 'S22_X'; Name = 'PDRY mirror'; TestCaseId = 'S22_X@TENDER_ACCEPTED'; LegacyShipNum = '95000003'; SystemLoadId = '' })
     $steps = @(Get-ManualSteps -Config $cfgMs -Cases $cases)
     Assert-Equal 1 $steps.Count 'one step matched (the NOSUCH and blank entries drop out)'
@@ -313,11 +313,15 @@ It 'Get-ManualSteps matches config.manualSteps.afterStatusPush against the run''
     Assert-Match ($lines -join "`n") 'S23_PDRY_SWAP_PDCN_DRY_REFER@TENDERED\s+ship 95000002\s+load 222' 'ship and load id per case'
     Assert-Match ($lines -join "`n") 'ship 95000003\s+load \?' 'an unknown load id reads ?'
     Assert-Equal 0 @(Format-ManualStepBanner -Steps @()).Count 'nothing to say, no lines'
-    # The shipped config carries the PDRY step.
+    # The shipped config carries the PDRY step (picked by the record's service since 2026-10-30: a P-DRY case gets the SCDS / P-DRY one).
     $shipped = Import-HarnessConfig -Path (Join-Path $RepoRoot 'config.json')
     $ms = @(Get-ManualSteps -Config $shipped -Cases @($cases[1]))
     Assert-Equal 1 $ms.Count 'config.json: a PDRY case has a manual step'
-    Assert-Match $ms[0].Step '(?i)carrier.*SCDS.*service id.*P-DRY' 'carrier SCDS, service P-DRY'
+    Assert-Match $ms[0].Step '(?i)carrier SCDS.*service id P-DRY' 'carrier SCDS, service P-DRY'
+    Assert-Equal 0 @(Get-ManualSteps -Config $shipped -Cases @($cases[2])).Count 'a PDRY case whose record service is unknown gets none of the service-bound steps'
+    Assert-True (@(Get-ManualSteps -Config $shipped -Cases @($cases[2]) -IgnoreService).Count -gt 0) '-IgnoreService: the row still counts as a manual-step row (performance eligibility)'
+    $lib = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'lib/Harness.Common.ps1'))
+    Assert-Match $lib 'Get-ManualSteps -Config \$Config -Cases @\(\$case\) -IgnoreService\)\.Count -gt 0\) \{ return ''it needs a manual step at the gate' 'Test-PerformanceEligible asks by name alone - no ADD record exists yet to read a service from'
 }
 
 # ---------------------------------------------------------------- databases by engine and by queue (owner, 2026-09-30)
@@ -341,7 +345,7 @@ It 'Get-DbJdbcUrl spells Oracle by SID or service and MySQL by databaseName; Get
     Assert-Match (Format-DbTarget ([pscustomobject]@{ type = 'mysql'; host = 'mh'; databaseName = 'pcs_wm'; user = 'wm_ro' })) '^mysql wm_ro@mh:3306/pcs_wm$' 'a console-safe target, no password'
 }
 
-It 'Resolve-HarnessConfigForQueue: the shipped config gives PCS.WM.I2.PAYLOAD its own TMS (Azure SQL) and nothing else; a template is ignored; the original is untouched' {
+It 'Resolve-HarnessConfigForQueue: the shipped config gives the queue carrying AZURE_TMS its own TMS (Azure SQL) and nothing else; a template is ignored; the original is untouched' {
     $cfgQ = Get-Content -Path (Join-Path $RepoRoot 'config.json') -Raw | ConvertFrom-Json
     # Owner, 2026-09-30: the WM route's loads live in the Azure SQL TMS
     # (bg18ts2tmdb, SQL Server authentication) - today's WM single tests
@@ -350,9 +354,16 @@ It 'Resolve-HarnessConfigForQueue: the shipped config gives PCS.WM.I2.PAYLOAD it
     # message log does not (no WM message store is known); the status API
     # moves too since 2026-10-05 - the Azure APIM JSON endpoint (tests/13
     # covers the transport; here only that it resolves).
-    $r = Resolve-HarnessConfigForQueue -Config $cfgQ -Queue 'PCS.WM.I2.PAYLOAD'
+    # Since 2026-10-13 the entries are keyed by the PROFILE name AZURE_TMS
+    # and routing.queueProfiles says which of the two WM-side queues carries
+    # it - they get interchanged on the queue manager - so this test derives
+    # the queue and never pins its name (tests/18 covers the indirection).
+    $pair = Get-AzureQueuePair
+    $azureQ = $pair.Azure; $otherQ = $pair.Other
+    $r = Resolve-HarnessConfigForQueue -Config $cfgQ -Queue $azureQ
     Assert-True (-not [object]::ReferenceEquals($cfgQ, $r)) 'a copy'
-    Assert-Equal 'PCS.WM.I2.PAYLOAD' ([string]$r._resolvedForQueue) 'stamped'
+    Assert-Equal $azureQ ([string]$r._resolvedForQueue) 'stamped with the queue'
+    Assert-Equal 'AZURE_TMS' ([string]$r._resolvedProfile) 'and the profile it was reached through'
     Assert-Equal 'sqlserver' (Get-DbType $r.loadDatabase) 'the WM TMS is SQL Server'
     Assert-Equal 'otldgx8t2ubgijn8f437kd9x.database.windows.net' ([string]$r.loadDatabase.host)
     Assert-Equal 'bg18ts2tmdb' ([string]$r.loadDatabase.databaseName)
@@ -369,19 +380,19 @@ It 'Resolve-HarnessConfigForQueue: the shipped config gives PCS.WM.I2.PAYLOAD it
     Assert-Equal 'json' ([string]$r.statusApi.protocol) 'as a JSON transport'
     Assert-Equal 'TMS_APIM_KEY' ([string]$r.statusApi.credentialTarget) 'with its own secret'
     Assert-Match ([string]$r.statusApi.baseUrl) '^https://apim-tms-non-prod\.azure-api\.net/v1/Post/dp%2Finteractive%2FtransportLoadUpdates%2Fv1$' 'the APIM route, %2F kept'
-    Assert-True ($null -eq $cfgQ.statusApi.PSObject.Properties['protocol']) 'the shipped section names no protocol - SOAP by default (ASB / LA; tests/13 proves the transport)'
-    Assert-True (Test-QueueSectionOverride -Config $cfgQ -Queue 'PCS.WM.I2.PAYLOAD' -Section 'statusApi') 'statusApi moves for WM'
-    Assert-True (Test-QueueSectionOverride -Config $cfgQ -Queue 'PCS.WM.I2.PAYLOAD' -Section 'loadDatabase') 'loadDatabase moves for WM'
-    Assert-True (-not (Test-QueueSectionOverride -Config $cfgQ -Queue 'PCS.WM.I2.PAYLOAD' -Section 'database')) 'database does not'
-    Assert-True (-not (Test-QueueSectionOverride -Config $cfgQ -Queue 'PCS.WM.I2.PAYLOAD_ASB' -Section 'loadDatabase')) 'ASB is a different queue'
-    Assert-True ([object]::ReferenceEquals($cfgQ, (Resolve-HarnessConfigForQueue -Config $cfgQ -Queue 'PCS.WM.I2.PAYLOAD_ASB'))) 'ASB: the ORIGINAL object'
+    Assert-True ($null -eq $cfgQ.statusApi.PSObject.Properties['protocol']) 'the shipped section names no protocol - SOAP by default (the other WM-side queue / LA; tests/13 proves the transport)'
+    Assert-True (Test-QueueSectionOverride -Config $cfgQ -Queue $azureQ -Section 'statusApi') 'statusApi moves for the Azure queue'
+    Assert-True (Test-QueueSectionOverride -Config $cfgQ -Queue $azureQ -Section 'loadDatabase') 'loadDatabase moves for the Azure queue'
+    Assert-True (-not (Test-QueueSectionOverride -Config $cfgQ -Queue $azureQ -Section 'database')) 'database does not'
+    Assert-True (-not (Test-QueueSectionOverride -Config $cfgQ -Queue $otherQ -Section 'loadDatabase')) 'the other WM-side queue carries no profile - a different queue'
+    Assert-True ([object]::ReferenceEquals($cfgQ, (Resolve-HarnessConfigForQueue -Config $cfgQ -Queue $otherQ))) 'the other WM-side queue: the ORIGINAL object'
     Assert-True ([object]::ReferenceEquals($cfgQ, (Resolve-HarnessConfigForQueue -Config $cfgQ -Queue 'PCS.LA.I2.PAYLOAD'))) 'LA: untouched'
     Assert-True ([object]::ReferenceEquals($cfgQ, (Resolve-HarnessConfigForQueue -Config $cfgQ -Queue ''))) 'no queue: untouched'
-    Assert-Equal 'PCS.WM.I2.PAYLOAD' ([string](Resolve-HarnessConfigForQueue -Config $cfgQ -Queue 'pcs.wm.i2.payload')._resolvedForQueue) 'matched case-insensitively, stamped as the entry spells it'
-    $notes = @(Get-QueueDbNotes -Config $cfgQ -Queue 'PCS.WM.I2.PAYLOAD')
+    Assert-Equal $azureQ ([string](Resolve-HarnessConfigForQueue -Config $cfgQ -Queue $azureQ.ToLower())._resolvedForQueue) 'matched case-insensitively, stamped as config spells it'
+    $notes = @(Get-QueueDbNotes -Config $cfgQ -Queue $azureQ)
     Assert-Equal 2 $notes.Count 'two notes - the load side and the status API (2026-10-05); the message log stays'
-    Assert-Match $notes[0] '^loadDatabase: PCS\.WM\.I2\.PAYLOAD -> sqlserver hu_ro_tmuser@otldgx8t2ubgijn8f437kd9x\.database\.windows\.net:1433/bg18ts2tmdb \(config\.loadDatabase\.byQueue\)$'
-    Assert-Match $notes[1] '^statusApi: PCS\.WM\.I2\.PAYLOAD -> https://apim-tms-non-prod\.azure-api\.net/v1/Post/dp%2Finteractive%2FtransportLoadUpdates%2Fv1 \(config\.statusApi\.byQueue\)$'
+    Assert-Match $notes[0] ('^loadDatabase: ' + [regex]::Escape($azureQ) + ' -> sqlserver hu_ro_tmuser@otldgx8t2ubgijn8f437kd9x\.database\.windows\.net:1433/bg18ts2tmdb \(config\.loadDatabase\.byQueue\.AZURE_TMS - routing\.queueProfiles\)$') 'the note names the profile the entry was reached through'
+    Assert-Match $notes[1] ('^statusApi: ' + [regex]::Escape($azureQ) + ' -> https://apim-tms-non-prod\.azure-api\.net/v1/Post/dp%2Finteractive%2FtransportLoadUpdates%2Fv1 \(config\.statusApi\.byQueue\.AZURE_TMS - routing\.queueProfiles\)$')
     # A template (blank host) is ignored; a filled-in entry on the message log would merge the same way.
     $cfgT = Get-Content -Path (Join-Path $RepoRoot 'config.json') -Raw | ConvertFrom-Json
     $cfgT.database.byQueue | Add-Member -NotePropertyName 'PCS.LA.I2.PAYLOAD' -NotePropertyValue ([pscustomobject]@{ type = 'mysql'; host = ''; port = 3306; databaseName = 'x'; user = 'u' })
@@ -441,4 +452,149 @@ It 'Verify-Ids checks each id in its queue''s database and Send-Payloads resolve
     $lib = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'lib/Harness.Common.ps1'))
     Assert-Match $lib '\$url = Get-DbJdbcUrl -Section \$db\s+\$cp  = @\(\$jar, \$classDir\)' 'DbCheck''s URL comes from the engine-aware builder'
     Assert-True ($lib -notmatch 'jdbc:oracle:thin:@//\$\(\$db\.host\)') 'no hard-coded Oracle URL left on the DbCheck path'
+}
+
+# ---------------------------------------------------------------- manual steps have a STAGE; the stop before the push (owner, 2026-10-30)
+It 'Get-ManualSteps knows two stages - beforeStatusPush (the stop after the setup messages, loads PLANNED) and afterStatusPush (the Send MODIFY gate) - and the shipped PDRY step sits BEFORE the push' {
+    # Owner, 2026-10-30: "pdry changes can only be done in planned status
+    # and hence we need to wait after setup messages".
+    $cfgMs = [pscustomobject]@{ manualSteps = [pscustomobject]@{
+        beforeStatusPush = @([pscustomobject]@{ match = '*PDRY*'; step = 'carrier SCDS, service P-DRY' })
+        afterStatusPush  = @([pscustomobject]@{ match = 'S01*'; step = 'after the push' }) } }
+    $cases = @(
+        [pscustomobject]@{ ScenarioId = 'S01_NON_ALC'; Name = 'Non Alc'; TestCaseId = 'S01_NON_ALC@PLANNED'; LegacyShipNum = '95000001'; SystemLoadId = '111' },
+        [pscustomobject]@{ ScenarioId = 'S23_PDRY_SWAP_PDCN_DRY_REFER'; Name = 'PDRY Swap'; TestCaseId = 'S23_PDRY_SWAP_PDCN_DRY_REFER@TENDERED'; LegacyShipNum = '95000002'; SystemLoadId = ''; Service = 'P-DRY' })
+    $all = @(Get-ManualSteps -Config $cfgMs -Cases $cases)
+    Assert-Equal 2 $all.Count 'no -Stage = every stage (for "does this case need a manual step at all")'
+    Assert-Equal 'beforeStatusPush;afterStatusPush' (($all | ForEach-Object { $_.Stage }) -join ';') 'in run order, each record naming its stage'
+    $before = @(Get-ManualSteps -Config $cfgMs -Cases $cases -Stage 'beforeStatusPush')
+    Assert-Equal 1 $before.Count; Assert-Equal '*PDRY*' $before[0].Match; Assert-Equal '95000002' ([string]$before[0].Cases[0].LegacyShipNum)
+    $after = @(Get-ManualSteps -Config $cfgMs -Cases $cases -Stage 'afterStatusPush')
+    Assert-Equal 1 $after.Count; Assert-Equal 'S01*' $after[0].Match
+    Assert-Throws { Get-ManualSteps -Config $cfgMs -Cases $cases -Stage 'duringLunch' } 'must be one of'
+    # The banner heads itself by stage; -Title overrides.
+    $lb = @(Format-ManualStepBanner -Steps $before)
+    Assert-Match $lb[1] 'MANUAL STEP BEFORE THE STATUS PUSH' 'the pre-push stop says so'
+    Assert-Match $lb[1] 'PLANNED' 'and why it is now'
+    $la = @(Format-ManualStepBanner -Steps $after)
+    Assert-Match $la[1] 'MANUAL STEP BEFORE SEND MODIFY' 'the gate as before'
+    Assert-Match (@(Format-ManualStepBanner -Steps $all))[1] 'MANUAL STEP BEFORE SEND MODIFY' 'mixed stages read as the gate'
+    Assert-Equal '!!  CUSTOM' (@(Format-ManualStepBanner -Steps $before -Title '!!  CUSTOM'))[1]
+    # Legacy: a Stage-less step record (older callers) still gets the gate heading.
+    Assert-Match (@(Format-ManualStepBanner -Steps @([pscustomobject]@{ Match = 'x'; Step = 's'; Cases = @() })))[1] 'BEFORE SEND MODIFY'
+    # The shipped config: the PDRY step is BEFORE the push now, nothing after; a PDRY row still counts as needing a manual step (performance eligibility).
+    $shipped = Import-HarnessConfig -Path (Join-Path $RepoRoot 'config.json')
+    $sb = @(Get-ManualSteps -Config $shipped -Cases @($cases[1]) -Stage 'beforeStatusPush')
+    Assert-Equal 1 $sb.Count 'config.json: the PDRY step is at the stop before the push'
+    Assert-Match $sb[0].Step '(?i)carrier SCDS.*service id P-DRY.*equipment type 1BVDP'
+    Assert-Equal 0 @(Get-ManualSteps -Config $shipped -Cases @($cases[1]) -Stage 'afterStatusPush').Count 'and no longer at the Send MODIFY gate'
+    Assert-Equal 1 @(Get-ManualSteps -Config $shipped -Cases @($cases[1])).Count 'still a manual-step case overall'
+    Assert-True ([bool]$shipped.prePushCheck.enabled) 'config.json: the stop before the push is on'
+}
+
+It 'a manual step can be picked by the SERVICE the ADD record carries: Get-RecordServiceToken reads bytes 221-230, Get-ManualStepCases puts it on each case, and the shipped steps name carrier / service / equipment per load (owner, 2026-10-30)' {
+    # Owner, after run-20261030-190459: "please also include R-dry test
+    # cases - and also mention what to change to MATU, P-REEFER, 1LARP;
+    # SCDS, P-DRY, 1BVDP; UP, R-DRY, SLDR".
+    $shipped = Import-HarnessConfig -Path (Join-Path $RepoRoot 'config.json')
+    # A record with the equipment type at 216-220 and the service at 221-230, like a real one.
+    function New-Rec([string]$eq, [string]$svc) { return ('x' * 215) + $eq.PadRight(5) + $svc.PadRight(10) + ('y' * 10) }
+    function New-Msg([string]$rec) { return "<PCSHeader><Action>ADD   </Action></PCSHeader><Data>$rec</Data>" }
+    Assert-Equal 'P-REEFER' (Get-RecordServiceToken -PayloadText (New-Msg (New-Rec '1BVRP' 'P-REEFER')) -Config $shipped)
+    Assert-Equal 'P-DRY' (Get-RecordServiceToken -PayloadText (New-Msg (New-Rec '1BVDP' 'P-DRY')))  'default offsets without config'
+    Assert-Equal 'R-DRY' (Get-RecordServiceToken -PayloadText (New-Msg (New-Rec '1FCDR' 'R-DRY')) -Config $shipped)
+    Assert-Equal '' (Get-RecordServiceToken -PayloadText '<RMRLoadDetails RMRKey="800001"/>' -Config $shipped) 'no <Data> record (a WMS message) = unknown, never a throw'
+    Assert-Equal '' (Get-RecordServiceToken -PayloadText (New-Msg 'short') -Config $shipped) 'too short = unknown'
+    Assert-Equal 'Z' (Get-RecordServiceToken -PayloadText (New-Msg 'abcZ') -Config ([pscustomobject]@{ manualSteps = [pscustomobject]@{ recordService = [pscustomobject]@{ offset = 4; length = 1 } } })) 'the offsets come from config'
+    # Cases from a run folder: the token comes off each ADD's file.
+    $runDir = Join-Path $TestTmp 'manual-cases'
+    New-Item -ItemType Directory -Force -Path $runDir | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $runDir 'a_ADD.xml'), (New-Msg (New-Rec '1BVRP' 'P-REEFER')))
+    [System.IO.File]::WriteAllText((Join-Path $runDir 'b_ADD.xml'), (New-Msg (New-Rec '1BVDP' 'P-DRY')))
+    [System.IO.File]::WriteAllText((Join-Path $runDir 'c_ADD.xml'), (New-Msg (New-Rec '1FCDR' 'R-DRY')))
+    $rows = @(
+        [pscustomobject]@{ ScenarioId = 'S22_PDRY_SWAP_PDCN_REFER_DRY'; Name = 'PDRY Swap PDCN(Refer>>DRY)'; TestCaseId = 'S22_PDRY_SWAP_PDCN_REFER_DRY@TENDERED'; LegacyShipNum = '95010122'; Status = 'TENDERED'; QueueLabel = 'WM'; MsgType = 'ADD'; File = 'a_ADD.xml' },
+        [pscustomobject]@{ ScenarioId = 'S23_PDRY_SWAP_PDCN_DRY_REFER'; Name = 'PDRY Swap PDCN(DRY>>Refer)'; TestCaseId = 'S23_PDRY_SWAP_PDCN_DRY_REFER@TENDERED'; LegacyShipNum = '95010123'; Status = 'TENDERED'; QueueLabel = 'WM'; MsgType = 'ADD'; File = 'b_ADD.xml' },
+        [pscustomobject]@{ ScenarioId = 'S18_RDRY_PICK_DELIVERY_CHANGE'; Name = 'RDRY Pick Delivery Change'; TestCaseId = 'S18_RDRY_PICK_DELIVERY_CHANGE@TENDERED'; LegacyShipNum = '95010118'; Status = 'TENDERED'; QueueLabel = 'WM'; MsgType = 'ADD'; File = 'c_ADD.xml' },
+        [pscustomobject]@{ ScenarioId = 'S01_NON_ALC'; Name = 'Non Alc'; TestCaseId = ''; LegacyShipNum = '95010042'; Status = 'PLANNED'; QueueLabel = 'WM'; MsgType = 'ADD'; File = 'missing_ADD.xml' })
+    $cases = @(Get-ManualStepCases -Rows $rows -RunDir $runDir -Config $shipped -LoadIds @{ '95010122' = '23760389' })
+    Assert-Equal 4 $cases.Count
+    Assert-Equal 'P-REEFER;P-DRY;R-DRY;' (($cases | ForEach-Object { $_.Service }) -join ';') 'the service token per case; a missing file reads blank'
+    Assert-Equal '23760389' $cases[0].SystemLoadId 'load ids from the caller (status-results / the check list)'
+    Assert-Equal 'S01_NON_ALC@PLANNED' $cases[3].TestCaseId 'a blank TestCaseId is derived'
+    # The shipped steps: one per combination, each load gets exactly its own.
+    $steps = @(Get-ManualSteps -Config $shipped -Cases $cases -Stage 'beforeStatusPush')
+    Assert-Equal 3 $steps.Count 'reefer PDRY, dry PDRY, RDRY'
+    $byShip = @{}
+    foreach ($st in $steps) { foreach ($c in $st.Cases) { $byShip[[string]$c.LegacyShipNum] = [string]$st.Step } }
+    Assert-Equal 3 $byShip.Count 'the S01 case gets none'
+    Assert-Match $byShip['95010122'] 'CARRIER MATU, SERVICE ID P-REEFER, EQUIPMENT TYPE 1LARP' 'the reefer PDRY load'
+    Assert-Match $byShip['95010123'] 'CARRIER SCDS, SERVICE ID P-DRY, EQUIPMENT TYPE 1BVDP' 'the dry PDRY load'
+    Assert-Match $byShip['95010118'] 'CARRIER UP, SERVICE ID R-DRY, EQUIPMENT TYPE SLDR' 'the RDRY load'
+    Assert-Equal 'P-REEFER;P-DRY;R-DRY' (($steps | ForEach-Object { $_.Service }) -join ';') 'each record names the service it matched'
+    # An entry with a service never matches a case whose token is unknown; an entry without one still matches by name alone.
+    $unknown = [pscustomobject]@{ ScenarioId = 'S22_PDRY_X'; Name = 'PDRY'; TestCaseId = 'S22_PDRY_X@TENDERED'; LegacyShipNum = '1'; SystemLoadId = ''; Service = '' }
+    Assert-Equal 0 @(Get-ManualSteps -Config $shipped -Cases @($unknown) -Stage 'beforeStatusPush').Count 'no token, no service-bound step'
+    $plain = [pscustomobject]@{ manualSteps = [pscustomobject]@{ beforeStatusPush = @([pscustomobject]@{ match = '*PDRY*'; step = 'anything' }) } }
+    Assert-Equal 1 @(Get-ManualSteps -Config $plain -Cases @($unknown) -Stage 'beforeStatusPush').Count 'name-only entries are as before'
+    # The banner shows each load's record service next to its ids.
+    $lines = @(Format-ManualStepBanner -Steps $steps)
+    Assert-Match ($lines -join "`n") 'S22_PDRY_SWAP_PDCN_REFER_DRY@TENDERED\s+ship 95010122\s+load 23760389\s+\(record service P-REEFER\)'
+    Assert-Match ($lines -join "`n") 'SET CARRIER UP, SERVICE ID R-DRY, EQUIPMENT TYPE SLDR'
+    # Send-Payloads and the UI build their cases through the same lib function.
+    $sp = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
+    Assert-Match $sp 'return @\(Get-ManualStepCases -Rows \$Rows -RunDir \$dir -Config \$cfg -LoadIds \$loadIds\)' 'Send-Payloads'
+    $ui = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'ui/Start-Harness.ps1'))
+    Assert-Match $ui '\$cases = @\(Get-ManualStepCases -Rows @\(Import-Csv -Path \$manifestPath \| Where-Object \{ \[string\]\$_\.MsgType -eq ''ADD'' \}\) -RunDir \$dir -Config \$cfg -LoadIds \$loadIds\)' 'the UI'
+}
+
+It 'Test-PrePushCheckWanted: a regression run stops before the push when a setup message went out or a pre-push manual step applies - never a single test, never when switched off' {
+    $on = [pscustomobject]@{ prePushCheck = [pscustomobject]@{ enabled = $true } }
+    Assert-True (Test-PrePushCheckWanted -Config $on -IsSingleTest $false -HasSetupMessages $true -HasManualSteps $false) 'setup messages (the DD rows)'
+    Assert-True (Test-PrePushCheckWanted -Config $on -IsSingleTest $false -HasSetupMessages $false -HasManualSteps $true) 'a PDRY case'
+    Assert-True (Test-PrePushCheckWanted -Config $on -IsSingleTest $false -HasSetupMessages $true -HasManualSteps $true) 'both'
+    Assert-True (-not (Test-PrePushCheckWanted -Config $on -IsSingleTest $false -HasSetupMessages $false -HasManualSteps $false)) 'nothing to check = straight to the push'
+    Assert-True (-not (Test-PrePushCheckWanted -Config $on -IsSingleTest $true -HasSetupMessages $true -HasManualSteps $true)) 'a single test never stops (owner: "in regression testing")'
+    $off = [pscustomobject]@{ prePushCheck = [pscustomobject]@{ enabled = $false } }
+    Assert-True (-not (Test-PrePushCheckWanted -Config $off -IsSingleTest $false -HasSetupMessages $true -HasManualSteps $true)) 'enabled false switches it off'
+    Assert-True (Test-PrePushCheckWanted -Config ([pscustomobject]@{ mq = 1 }) -IsSingleTest $false -HasSetupMessages $true) 'no block = on'
+}
+
+It 'Get-RemainingSettleSeconds waits only what is left of a settle since the last message; Get-LastSentUtcFromRunlog finds that moment in the run log' {
+    $now = [datetime]::new(2026, 10, 30, 17, 0, 0, [System.DateTimeKind]::Utc)
+    Assert-Equal 240 (Get-RemainingSettleSeconds -SettleSeconds 240 -LastSentUtc ([datetime]::MinValue) -NowUtc $now) 'no moment known = the whole wait'
+    Assert-Equal 240 (Get-RemainingSettleSeconds -SettleSeconds 240 -LastSentUtc $now -NowUtc $now) 'sent just now = the whole wait'
+    Assert-Equal 140 (Get-RemainingSettleSeconds -SettleSeconds 240 -LastSentUtc $now.AddSeconds(-100) -NowUtc $now) '100 s ago = 140 s left'
+    Assert-Equal 0 (Get-RemainingSettleSeconds -SettleSeconds 240 -LastSentUtc $now.AddSeconds(-300) -NowUtc $now) 'long past = nothing'
+    Assert-Equal 0 (Get-RemainingSettleSeconds -SettleSeconds 240 -LastSentUtc $now.AddSeconds(-240) -NowUtc $now) 'exactly = nothing'
+    Assert-Equal 0 (Get-RemainingSettleSeconds -SettleSeconds 0 -LastSentUtc $now -NowUtc $now) 'no wait = nothing'
+    Assert-Equal 240 (Get-RemainingSettleSeconds -SettleSeconds 240 -LastSentUtc $now.AddSeconds(60) -NowUtc $now) 'a clock in the future = the whole wait, never negative'
+    Assert-Equal 101 (Get-RemainingSettleSeconds -SettleSeconds 240 -LastSentUtc $now.AddSeconds(-139.5) -NowUtc $now) 'rounded up (100.5 -> 101), never under'
+    $rows = @(
+        [pscustomobject]@{ TimestampUtc = '2026-10-30T16:49:13Z'; ScenarioId = 'S01'; MsgType = 'ADD';    Queue = 'Q'; LegacyShipNum = '1'; Status = 'OK' },
+        [pscustomobject]@{ TimestampUtc = '2026-10-30T16:55:42Z'; ScenarioId = 'S28'; MsgType = 'MODIFY'; Queue = 'Q'; LegacyShipNum = '2'; Status = 'OK' },
+        [pscustomobject]@{ TimestampUtc = '2026-10-30T16:58:00Z'; ScenarioId = 'S28'; MsgType = 'MODIFY'; Queue = 'Q'; LegacyShipNum = '3'; Status = 'FAIL' },
+        [pscustomobject]@{ TimestampUtc = '2026-10-30T17:30:00Z'; ScenarioId = 'S01'; MsgType = 'MODIFY'; Queue = 'Q'; LegacyShipNum = '1'; Status = 'OK' })
+    $keys = @{ 'S01|ADD|Q|1' = $true; 'S28|MODIFY|Q|2' = $true; 'S28|MODIFY|Q|3' = $true }
+    $last = Get-LastSentUtcFromRunlog -RunlogRows $rows -Keys $keys
+    Assert-Equal ([datetime]::new(2026, 10, 30, 16, 55, 42, [System.DateTimeKind]::Utc)) $last 'the latest OK row among the keys - the FAIL and the MODIFY-phase row do not count'
+    Assert-Equal ([System.DateTimeKind]::Utc) $last.Kind 'read as UTC'
+    Assert-Equal ([datetime]::MinValue) (Get-LastSentUtcFromRunlog -RunlogRows $rows -Keys @{ 'S99|ADD|Q|9' = $true }) 'no match = MinValue (the whole wait)'
+    Assert-Equal ([datetime]::MinValue) (Get-LastSentUtcFromRunlog -RunlogRows @() -Keys $keys) 'no rows = MinValue'
+}
+
+It 'Format-PrePushCheckLines lists each case with ship id, load id, the status TMS holds, stops / legs, setup sent and the manual step, then the counts by status; the CSV columns are fixed' {
+    Assert-Equal 'TimestampUtc,RunId,ScenarioId,TestCaseId,Status,QueueLabel,LegacyShipNum,SystemLoadId,StatusNow,Stops,Legs,SetupSent,ManualStep,Note' ($HarnessPrePushCheckColumns -join ',')
+    Assert-Equal 'check-before-push.csv' (Split-Path (Get-PrePushCheckPath -RunDir 'C:\x\run-1') -Leaf)
+    $rows = @(
+        [pscustomobject]@{ TestCaseId = 'S28_DD_ALCHOHOL_CHANGE@TENDERED'; LegacyShipNum = '95009992'; SystemLoadId = '23760139'; StatusNow = 'OPEN'; Status = 'TENDERED'; Stops = '3'; Legs = '2'; SetupSent = 'True'; ManualStep = ''; Note = '' },
+        [pscustomobject]@{ TestCaseId = 'S17_PDRY_PICK_DELIVERY_CHANGE@TENDERED'; LegacyShipNum = '95009982'; SystemLoadId = ''; StatusNow = 'PLANNED'; Status = 'TENDERED'; Stops = '2'; Legs = '1'; SetupSent = 'False'; ManualStep = 'carrier SCDS'; Note = 'facts: boom' },
+        [pscustomobject]@{ TestCaseId = 'S01_NON_ALC@PLANNED'; LegacyShipNum = '95009907'; SystemLoadId = '23760122'; StatusNow = 'PLANNED'; Status = 'PLANNED'; Stops = ''; Legs = ''; SetupSent = 'False'; ManualStep = ''; Note = '' })
+    $lines = @(Format-PrePushCheckLines -Rows $rows)
+    Assert-Equal 4 $lines.Count 'three cases and the counts'
+    Assert-Match $lines[0] 'S28_DD_ALCHOHOL_CHANGE@TENDERED\s+ship 95009992\s+load 23760139\s+now OPEN\s+wants TENDERED\s+setup sent; stops 3 legs 2'
+    Assert-Match $lines[1] 'ship 95009982\s+load \?\s+now PLANNED\s+wants TENDERED\s+stops 2 legs 1; MANUAL: carrier SCDS; facts: boom' 'an unknown load id reads ?, the manual step and the note ride along'
+    Assert-Match $lines[2] 'S01_NON_ALC@PLANNED\s+ship 95009907\s+load 23760122\s+now PLANNED\s+wants PLANNED$' 'no stops / legs, no extras'
+    Assert-Equal '  now: 1 at OPEN, 2 at PLANNED' $lines[3]
+    Assert-Equal 0 @(Format-PrePushCheckLines -Rows @()).Count
 }

@@ -10,6 +10,20 @@
     The two phases are -MsgTypes ADD and -MsgTypes MODIFY,MODIFY2,...,MODIFY5
     -Resume, which is how the UI runs them with the owner's check in between.
 
+    THREE stages since 2026-10-30 for a REGRESSION run that sends setup
+    messages (the two-stop DD rows) or holds a PDRY case (a manual step that
+    can only be done while the load is PLANNED): -MsgTypes ADD sends the
+    ADDs and the setup round and then STOPS before any status push, writing
+    out/<RunId>/check-before-push.csv (ship id, load id, the status TMS
+    holds, stops, legs per case) and the manual-step banner; the owner
+    checks; `-MsgTypes ADD -Resume` is the PUSH stage - it finishes what is
+    left of the settle wait since the last setup message, pushes every case
+    (a setup case found at OPEN is re-planned first: setLoadToPlanned, then
+    the tender / accept, the accept falling back to WENL only when the load
+    has no carrier - config.statusApi.setupCases) and opens the gate; then
+    the MODIFY phase as before. A single test, and a run with neither, keeps
+    the two phases.
+
     Gates before anything is sent (unless -DryRun):
       - verify-payloads.csv must exist with PASS for every manifest file
         (guardrail 7 - Test-Payload.ps1 must run between generate and send)
@@ -108,6 +122,7 @@ $manifestAll = $manifest   # before -Only / -MsgTypes narrow it
 $runQueues = @(Get-ManifestQueues -Rows $manifestAll)
 $queueDbNotes = @()
 $script:statusApiMismatch = ''
+$cfgUnresolved = $cfg   # before the run's queue is merged in - for "which OTHER queue could" questions (Get-QueuesWithStatusApiOperation)
 if ($runQueues.Count -gt 0) {
     $resolved = @{}
     foreach ($q in $runQueues) {
@@ -320,6 +335,17 @@ if (-not $DryRun) {
 # reads their status after MODIFY (2026-09-30).
 $wantsStatus = @(@($manifest) + @($allSetupClosers) | Where-Object { (Get-RowValue $_ 'Status') -ne '' }).Count -gt 0
 
+# A PERFORMANCE run (owner, 2026-10-14; manifest column RunKind, stamped by
+# Generate-Payloads -RunKind): N cases of one kind at their landing status,
+# so the status phase verifies each shipment and its load id in the
+# database and calls nothing, and ONE wait - timing.performanceSettleSeconds
+# (120) - stands after the ADDs and after the MODIFYs in place of every
+# other wait rule (single test, regression floor, per-queue, per-family).
+$performanceRun = Test-PerformanceManifest -Manifest $manifestAll
+if ($performanceRun) {
+    Write-Host "  kind   : PERFORMANCE run - $(Get-PerformanceSettleSeconds -Config $cfg -Manifest $manifestAll)s after the ADDs and after the MODIFYs (timing.performanceSettleSeconds); every case at its landing status, verified in the database, no status call" -ForegroundColor Cyan
+}
+
 # Which message closes each test case - the one after which the status is
 # observed. From ActionSequence when the manifest carries it, else the
 # highest-Seq message of the case. Computed over the UNFILTERED manifest so a
@@ -391,6 +417,53 @@ function Test-RowNeedsCall { param($Row)
     $s = ([string](Get-RowValue $Row 'Status')).Trim().ToUpper()
     return ($s -ne '' -and $s -ne (Get-RowLandsAt $Row))
 }
+# SETUP CASES (owner, 2026-10-30: "DD setups are gonna lead to it being in
+# open so change to planned first and then tender or tender accept and keep
+# carrier code as wenl"). A case with a SETUP message (the second stop of a
+# two-stop DD row, sent before the push) is dropped to OPEN by the Azure TMS
+# when the stop attaches - run-20261030-164849: all 33 such cases, every
+# load at OPEN with 3 stops / 2 legs, same payloads and timing as the
+# 2026-10-23 run that held PLANNED. So such a case FOUND at OPEN before its
+# push is walked up from OPEN (setLoadToPlanned, then the tender / accept -
+# the WRS / WMS ladder) instead of being refused as off the ladder, and the
+# accept falls back to config.statusApi.setupCases.fallbackCarrierCode
+# (WENL) only when the re-planned load has no carrier of its own. Nothing
+# changes for a case without a setup message: a single-stop load at OPEN is
+# still refused by name - that is a real TMS fault worth seeing. Known from
+# the WHOLE manifest, so the push stage after the pre-push stop (a fresh
+# process, -Resume) sees the same cases.
+$setupCaseKeys = @{}
+foreach ($m in $manifestAll) {
+    if ((Get-ManifestPhase $m) -eq 'SETUP') { $setupCaseKeys[('{0}|{1}|{2}' -f $m.ScenarioId, (Get-RowValue $m 'Status'), $m.Queue)] = $true }
+}
+function Test-RowSetupCase { param($Row)
+    return $setupCaseKeys.ContainsKey(('{0}|{1}|{2}' -f $Row.ScenarioId, (Get-RowValue $Row 'Status'), $Row.Queue))
+}
+$setupCaseRules = Get-StatusApiSetupCaseRules -Config $cfg
+function Get-RowPushPlan { param($Row, [string]$AfterAddName)
+    # Where this case's walk starts and what carrier the accept may fall
+    # back to, given the status the load was just read at. The family's
+    # landing status and no fallback for every ordinary case; for an SSM
+    # setup case: the fallback carrier, and OPEN as the start when the load
+    # is THERE and the queue's status API can plan it (the JSON template, or
+    # the SOAP operation config.statusApi.operations.setLoadToPlanned names
+    # since 2026-11-02 - on a SOAP queue without it the load stays refused
+    # by name).
+    $plan = @{ From = (Get-RowLandsAt $Row); Fallback = ''; Replanned = $false }
+    if (-not (Test-RowSetupCase $Row) -or (Get-RowFamily $Row) -ne 'SSM' -or -not (Test-RowPushed $Row)) { return $plan }
+    $plan.Fallback = [string]$setupCaseRules.FallbackCarrierCode
+    if ($setupCaseRules.ReplanFromOpen -and ([string]$AfterAddName).Trim().ToUpper() -eq 'OPEN' -and $statusSettings -and
+        (Test-StatusApiOperationAvailable -Settings $statusSettings -Operation 'setLoadToPlanned')) {
+        $plan.From = 'OPEN'; $plan.Replanned = $true
+    }
+    return $plan
+}
+$script:replanNote = 'found at OPEN after its setup message - re-planned from there (setLoadToPlanned first; owner, 2026-10-30)'
+function Add-ReplanNote { param($Result)
+    # Said on the result so the regression Notes carry it next to the push outcome.
+    if ($null -eq $Result -or -not $Result.PSObject.Properties['Note']) { return }
+    if ($Result.Note) { $Result.Note = "$script:replanNote; $($Result.Note)" } else { $Result.Note = $script:replanNote }
+}
 $manifestFamilies = @($manifestAll | ForEach-Object { Get-RowFamily $_ } | Sort-Object -Unique)
 if ($wantsStatus -and -not $SkipStatusPush -and -not $DryRun) {
     $statusSettings = Get-StatusApiSettings -Config $cfg
@@ -415,6 +488,24 @@ if ($wantsStatus -and -not $SkipStatusPush -and -not $DryRun) {
         throw ("the status API $what '$tgt' is not set, and $needsCall case(s) in this run need a status call. Nothing was sent. " +
                "Store it once with:  cmdkey /generic:$tgt /user:api /pass   (or set `$env:${tgt}_TOKEN for this session) and run again.")
     }
+    # The OPERATIONS the pushes need must exist on THIS queue's status API,
+    # checked before the first ADD for the same reason as the secret: a
+    # case whose walk needs a call the API cannot make can never pass, and
+    # finding that out after the ADDs costs the ids and the settle wait
+    # (2026-10-13, run-20261013-144723: four WRS cases on the SOAP-side
+    # queue, 3 of 4 failed by name at "setLoadToPlanned has no SOAP
+    # envelope" - the Azure JSON API was on the OTHER queue; the owner had
+    # picked WM in the Queue box). The remedy names the queue(s) whose
+    # status API has the operation. Only the ADD rows are looked at: the
+    # pushes happen in the ADD phase, and a MODIFY phase must still send
+    # the MODIFYs of the cases that did pass. Generate-Payloads asks the
+    # same question (Get-StatusApiOperationGap) before it allocates an id;
+    # this is the second line, for a manifest made elsewhere or a queue
+    # manager that flipped the routes after the run was generated.
+    $gapCases = @($manifest | Where-Object { $_.MsgType -eq 'ADD' } | ForEach-Object {
+        [pscustomobject]@{ TestCaseId = [string](Get-RowValue $_ 'TestCaseId'); Status = [string](Get-RowValue $_ 'Status'); Queue = [string]$_.Queue; Family = (Get-RowFamily $_) } })
+    $gap = Get-StatusApiOperationGap -Config $cfgUnresolved -Cases $gapCases -HarnessRoot $PSScriptRoot -Consequence 'Nothing was sent.'
+    if ($gap) { throw "this run's $gap" }
     # The TMS load database readers - load id, status poll, carrier. Built
     # ONCE here, before the first message, so a password prompt cannot land
     # in the middle of a run. A configured-but-incomplete section is reported
@@ -519,6 +610,10 @@ $script:sent = 0; $script:skipped = 0; $script:failed = 0
 # 2026-09-07: 4 auto-accept lanes threw the whole ADD phase and left 83 good
 # cases stuck behind a gate that never opened.
 $script:pushFailed = 0
+# Set when this process stopped BEFORE the status push for the owner's check
+# (Invoke-PrePushStop, 2026-10-30): nothing after the setup round runs, and
+# the summary names the push stage as the next command.
+$script:stoppedBeforePush = $false
 $cancelled = $false
 
 function Test-Cancelled {
@@ -665,6 +760,10 @@ function Get-QueueSettleFloor {
     # timing.<Key> maps a queue NAME (exact, case-insensitive; keys starting
     # with _ are notes) to seconds. Returns the largest minimum among $Queues
     # and the queue that set it; Seconds 0 when none applies.
+    # The entry may be keyed by the queue's PROFILE (routing.queueProfiles,
+    # 2026-10-13: the WM / ASB names get interchanged on the queue manager,
+    # so the Azure waits are keyed AZURE_TMS and follow whichever queue
+    # carries that profile) or by the queue name - Find-QueueRuleEntry.
     param([Parameter(Mandatory = $true)][string]$Key, [string[]]$Queues = @())
     $best = @{ Seconds = 0; Queue = '' }
     $tp = $cfg.PSObject.Properties['timing']
@@ -672,13 +771,11 @@ function Get-QueueSettleFloor {
     $map = $tp.Value.$Key
     if ($null -eq $map) { return $best }
     foreach ($q in @($Queues | Where-Object { $_ } | Sort-Object -Unique)) {
-        foreach ($p in $map.PSObject.Properties) {
-            if ($p.Name -like '_*') { continue }
-            if ([string]$p.Name -ne [string]$q) { continue }
-            $secs = 0
-            try { $secs = [int]$p.Value } catch { $secs = 0 }
-            if ($secs -gt $best.Seconds) { $best = @{ Seconds = $secs; Queue = [string]$q } }
-        }
+        $p = Find-QueueRuleEntry -Config $cfg -Map $map -Queue ([string]$q)
+        if (-not $p) { continue }
+        $secs = 0
+        try { $secs = [int]$p.Value } catch { $secs = 0 }
+        if ($secs -gt $best.Seconds) { $best = @{ Seconds = $secs; Queue = [string]$q } }
     }
     return $best
 }
@@ -725,11 +822,20 @@ function Get-RegressionFloorSeconds {
     # and never to the 5 s pause between one push and the next. A single
     # test is not a regression run and keeps its own waits: 0 there, and 0
     # when the key is absent.
+    # Since 2026-10-15 the MODIFY-phase waits have their OWN floor (owner:
+    # "in wm after each modify phase u can reduce time to 100 secs and in
+    # asb queue"): -Key 'modifyRegressionMinimumSeconds' (100) at the round
+    # gap and the after-last settle, so 100 holds in a matrix run on either
+    # queue while regressionMinimumSeconds (150) keeps the ADD-side waits.
+    # A -Key the config does not carry falls back to regressionMinimumSeconds.
+    param([string]$Key = 'regressionMinimumSeconds')
     $tp = $cfg.PSObject.Properties['timing']
-    if (-not ($tp -and $tp.Value -and $tp.Value.PSObject.Properties['regressionMinimumSeconds'])) { return 0 }
+    if (-not ($tp -and $tp.Value)) { return 0 }
+    if (-not $tp.Value.PSObject.Properties[$Key]) { $Key = 'regressionMinimumSeconds' }
+    if (-not $tp.Value.PSObject.Properties[$Key]) { return 0 }
     if (Test-SingleTestRun) { return 0 }
     $v = 0
-    try { $v = [int]$tp.Value.regressionMinimumSeconds } catch { $v = 0 }
+    try { $v = [int]$tp.Value.$Key } catch { $v = 0 }
     if ($v -lt 0) { $v = 0 }
     return $v
 }
@@ -793,6 +899,11 @@ function Get-CaseChangeLabels {
     $key = ('{0}|{1}|{2}' -f $Row.ScenarioId, (Get-RowValue $Row 'Status'), $Row.Queue)
     if ($script:caseChangeGroups.ContainsKey($key)) { return @($script:caseChangeGroups[$key]) }
     $labels = @()
+    # An EDI or TU message (manifest PayloadKind, 2026-10-14 / 2026-10-21)
+    # reports a status event, it changes no load field: its record is not
+    # a registry change over the baseline, so the Changes cells stay blank
+    # rather than listing every group a PICKED record happens to differ in.
+    if ((Get-RowValue $Row 'PayloadKind').Trim() -ne '') { $script:caseChangeGroups[$key] = @(); return @() }
     try {
         $groups = @()
         if ($readers -and $readers.Settings -and $readers.Settings.PSObject.Properties['ChangeFacts']) { $groups = @($readers.Settings.ChangeFacts) }
@@ -973,10 +1084,20 @@ try {
             $known = ''
             if ($LoadIdMap -and $LoadIdMap.ContainsKey([string]$item.Ship)) { $known = [string]$LoadIdMap[[string]$item.Ship] }
             $from = [string]$item.FromStatus; if (-not $from) { $from = 'PLANNED' }
+            # A setup case found at OPEN starts its walk there (2026-10-30) - the
+            # same rule as the sequential path's Get-RowPushPlan, decided here
+            # from this worker's own status read.
+            $replanned = $false
+            if ([bool]$item.ReplanFromOpen -and ([string]$after.Name).Trim().ToUpper() -eq 'OPEN') { $from = 'OPEN'; $replanned = $true }
             $out.Result = Set-ShipmentStatus -ShipmentNumber ([string]$item.Ship) -TargetStatus ([string]$item.Required) `
                             -Settings $settings -SystemLoadId $known -Token $Token -Config $cfg `
                             -LoadIdReader $loadIdReader -StatusReader $statusReader -CarrierReader $carrierReader `
-                            -VerifyOnly:([bool]$item.VerifyOnly) -FromStatus $from -CarrierCode ([string]$item.CarrierCode)
+                            -VerifyOnly:([bool]$item.VerifyOnly) -FromStatus $from -CarrierCode ([string]$item.CarrierCode) `
+                            -FallbackCarrierCode ([string]$item.FallbackCarrierCode)
+            if ($replanned -and $out.Result -and $out.Result.PSObject.Properties['Note']) {
+                $n = [string]$item.ReplanNote
+                if ($out.Result.Note) { $out.Result.Note = "$n; $($out.Result.Note)" } else { $out.Result.Note = $n }
+            }
         } catch {
             $out.Error = "$($_.Exception.Message)"
         }
@@ -1000,10 +1121,16 @@ function Invoke-ParallelStatusPush {
     $cancel = $CancelFlag
     if (-not $cancel) { $cancel = [hashtable]::Synchronized(@{ Cancelled = $false }) }
     $work = [System.Collections.Queue]::Synchronized((New-Object System.Collections.Queue))
+    # Whether this queue's status API can re-plan an OPEN load at all - decided
+    # once here; each worker applies it to the status it reads (2026-10-30).
+    $canReplan = [bool]($setupCaseRules.ReplanFromOpen -and $statusSettings -and (Test-StatusApiOperationAvailable -Settings $statusSettings -Operation 'setLoadToPlanned'))
     for ($i = 0; $i -lt $Rows.Count; $i++) {
+        $setupCase = [bool]((Test-RowSetupCase $Rows[$i]) -and (Get-RowFamily $Rows[$i]) -eq 'SSM' -and (Test-RowPushed $Rows[$i]))
+        $fallback = ''; if ($setupCase) { $fallback = [string]$setupCaseRules.FallbackCarrierCode }
         $work.Enqueue(@{ Index = $i; Ship = [string]$Rows[$i].LegacyShipNum; Required = (Get-RowValue $Rows[$i] 'Status')
                          Family = (Get-RowFamily $Rows[$i]); VerifyOnly = (-not (Test-RowPushed $Rows[$i]))
-                         FromStatus = (Get-RowLandsAt $Rows[$i]); CarrierCode = (Get-RowCarrierCode $Rows[$i]) })
+                         FromStatus = (Get-RowLandsAt $Rows[$i]); CarrierCode = (Get-RowCarrierCode $Rows[$i])
+                         ReplanFromOpen = ($setupCase -and $canReplan); FallbackCarrierCode = $fallback; ReplanNote = $script:replanNote })
     }
     $results = [System.Collections.Queue]::Synchronized((New-Object System.Collections.Queue))
     $sync = [hashtable]::Synchronized(@{ Work = $work; Results = $results; Cancel = $cancel })
@@ -1080,6 +1207,100 @@ $script:lastSendError = ''
 # Everything from here on runs inside one try so the readers' DbQuery server
 # (one JVM for the run, 2026-09-14) is closed however the run ends.
 try {
+function Get-GateCases {
+    # The ADD rows as the case records Get-ManualSteps matches on, with the
+    # load ids status-results.csv knows (blank before the push).
+    param([object[]]$Rows)
+    $loadIds = @{}
+    if (Test-Path $statusResultsPath) {
+        foreach ($sr in @(Import-Csv -Path $statusResultsPath)) {
+            $id = (Get-RowValue $sr 'SystemLoadId').Trim()
+            if ($id) { $loadIds[[string]$sr.LegacyShipNum] = $id }
+        }
+    }
+    # The lib builds them (Service = the ADD record's service token, so a
+    # reefer PDRY load gets its own step - owner, 2026-10-30); the UI calls
+    # the same function, so both stops name the same steps.
+    return @(Get-ManualStepCases -Rows $Rows -RunDir $dir -Config $cfg -LoadIds $loadIds)
+}
+
+function Invoke-PrePushStop {
+    <#
+        THE STOP BEFORE THE STATUS PUSH (owner, 2026-10-30: "in regression
+        testing for modify after sending setup messages stop the process and
+        ask me to check then we can go ahead and change operational status
+        and then send modify ... pdry changes can only be done in planned
+        status and hence we need to wait after setup messages").
+
+        Called with the cases owed a push, right after the setup round and
+        BEFORE the settle wait. Returns $true - and this process ends the ADD
+        phase here, nothing pushed - when this process sent an ADD or a setup
+        message and Test-PrePushCheckWanted says the run stops: a regression
+        run with setup messages or a pre-push manual step (the PDRY rows).
+        What the owner gets: check-before-push.csv in the run folder (one
+        row per case: ship id, load id, the status TMS holds NOW, stops,
+        legs, whether its setup message went out, its manual step), the same
+        list on screen, the manual-step banner, and the next command - the
+        push stage, `-MsgTypes ADD -Resume`, which finishes the settle wait
+        from the last setup message and pushes. $false = carry on as before
+        (a single test, nothing to check, or the push stage itself, which
+        sent nothing in its own process).
+    #>
+    param([object[]]$ToPush)
+    $sentHere = $addsSentNow.Count + $setupsSentNow.Count
+    if ($sentHere -eq 0 -or $DryRun -or -not $statusSettings) { return $false }
+    $cases = @(Get-GateCases -Rows $ToPush)
+    $manual = @(Get-ManualSteps -Config $cfg -Cases $cases -Stage 'beforeStatusPush')
+    $hasSetup = ($setupCaseKeys.Count -gt 0)
+    if (-not (Test-PrePushCheckWanted -Config $cfg -IsSingleTest (Test-SingleTestRun) -HasSetupMessages $hasSetup -HasManualSteps ($manual.Count -gt 0))) { return $false }
+
+    $what = @(); if ($hasSetup) { $what += 'setup messages went out' }; if ($manual.Count -gt 0) { $what += "$($manual.Count) manual step(s) before the push" }
+    Write-Host ''
+    Write-Host "--- STOP BEFORE THE STATUS PUSH: $($what -join '; ') - reading what TMS holds for $($cases.Count) case(s) ---" -ForegroundColor White
+    $ppPath = Get-PrePushCheckPath -RunDir $dir
+    if (Test-Path $ppPath) { Remove-Item -Path $ppPath -Force }
+    $stepByCase = @{}
+    foreach ($st in $manual) { foreach ($c in @($st.Cases)) { $k = [string]$c.TestCaseId; if ($stepByCase.ContainsKey($k)) { $stepByCase[$k] += '; ' + $st.Step } else { $stepByCase[$k] = [string]$st.Step } } }
+    $setupSentShips = @{}
+    foreach ($s in $setupsSentNow) { $setupSentShips[[string]$s.LegacyShipNum] = $true }
+    foreach ($s in $setups) { $k = ('{0}|{1}|{2}|{3}' -f $s.ScenarioId, $s.MsgType, $s.Queue, $s.LegacyShipNum); if ($alreadyOk.ContainsKey($k)) { $setupSentShips[[string]$s.LegacyShipNum] = $true } }
+    $written = @()
+    foreach ($c in $cases) {
+        $row = $null
+        foreach ($r in @($ToPush)) { if ([string]$r.LegacyShipNum -eq [string]$c.LegacyShipNum) { $row = $r; break } }
+        $now = Read-StatusName -Ship ([string]$c.LegacyShipNum) -Row $row
+        $fr = Get-FamilyReaders $row
+        $frFacts = $null; $frLegs = $null; $frLoadId = $null
+        if ($fr) { $frFacts = $fr.FactsReader; $frLegs = $fr.LegsReader; $frLoadId = $fr.LoadIdReader }
+        $lid = [string]$c.SystemLoadId
+        if (-not $lid -and $frLoadId) { try { $ids = @(& $frLoadId ([string]$c.LegacyShipNum) | Where-Object { "$_" -ne '' }); if ($ids.Count -eq 1) { $lid = [string]$ids[0] } } catch { } }
+        $facts = $null
+        try { $facts = Read-LoadFacts -ShipmentNumber ([string]$c.LegacyShipNum) -SystemLoadId $lid -FactsReader $frFacts -LegsReader $frLegs } catch { $facts = [pscustomobject]@{ Stops = ''; Legs = ''; Error = "$($_.Exception.Message)" } }
+        $note = @(); if ($now.Error) { $note += "status: $($now.Error)" }; if ($facts -and $facts.PSObject.Properties['Error'] -and $facts.Error) { $note += "facts: $($facts.Error)" }
+        $man = ''; if ($stepByCase.ContainsKey([string]$c.TestCaseId)) { $man = $stepByCase[[string]$c.TestCaseId] }
+        $rec = @{ TimestampUtc = Get-UtcTimestamp; RunId = $thisRunId; ScenarioId = [string]$c.ScenarioId; TestCaseId = [string]$c.TestCaseId
+                  Status = [string]$c.Status; QueueLabel = [string]$c.QueueLabel; LegacyShipNum = [string]$c.LegacyShipNum; SystemLoadId = $lid
+                  StatusNow = [string]$now.Name; Stops = [string]$facts.Stops; Legs = [string]$facts.Legs
+                  SetupSent = [string]$setupSentShips.ContainsKey([string]$c.LegacyShipNum); ManualStep = $man; Note = ($note -join ' | ') }
+        Add-CsvRow -Path $ppPath -Columns $HarnessPrePushCheckColumns -Row $rec
+        $written += [pscustomobject]$rec
+    }
+    foreach ($line in @(Format-PrePushCheckLines -Rows $written)) { Write-Host $line -ForegroundColor Cyan }
+    if ($manual.Count -gt 0) {
+        # The load ids read above go on the banner.
+        $byShip = @{}; foreach ($w in $written) { $byShip[[string]$w.LegacyShipNum] = [string]$w.SystemLoadId }
+        foreach ($st in $manual) { foreach ($c in @($st.Cases)) { if ($byShip.ContainsKey([string]$c.LegacyShipNum)) { $c.SystemLoadId = $byShip[[string]$c.LegacyShipNum] } } }
+        Write-Host ''
+        foreach ($line in @(Format-ManualStepBanner -Steps $manual)) { Write-Host $line -ForegroundColor Yellow -BackgroundColor DarkRed }
+    }
+    Write-Host ''
+    Write-Host "Check list: $ppPath" -ForegroundColor Cyan
+    Write-Host 'STOPPED BEFORE THE STATUS PUSH - nothing pushed, no MODIFY sent. Check the shipments in TMS (the two stops after the setup messages; the manual step above if any), then say go ahead:' -ForegroundColor Yellow
+    Write-Host "Next:  .\Send-Payloads.ps1 -RunId $thisRunId -MsgTypes ADD -Resume     # the push stage: finishes the settle wait from the last setup message, pushes every case, opens the gate" -ForegroundColor White
+    $script:stoppedBeforePush = $true
+    return $true
+}
+
 # ================================================================ ADD phase
 $addsSentNow = @()
 $setupsSentNow = @()
@@ -1170,16 +1391,42 @@ if (-not $cancelled -and $statusSettings -and $adds.Count -gt 0) {
         $toPush += $row
     }
 
-    if ($toPush.Count -gt 0) {
+    # The stop before the push (owner, 2026-10-30): a regression run with
+    # setup messages or a pre-push manual step ends its ADD phase HERE, with
+    # the check list written; the push stage is -MsgTypes ADD -Resume.
+    if ($toPush.Count -gt 0 -and -not (Invoke-PrePushStop -ToPush $toPush)) {
         # One settle wait before any status is touched: after the setup
         # round when there was one (the ADDs already had theirs), else after
         # the ADDs.
-        $settleFor = $addsSentNow.Count; $settleWhat = 'ADD(s)'
-        if ($setupsSentNow.Count -gt 0) { $settleFor = $setupsSentNow.Count; $settleWhat = 'setup message(s)' }
+        #
+        # WHAT THE WAIT COUNTS FROM (2026-10-30): the messages THIS process
+        # sent - the full wait, as always. In the push stage after the
+        # pre-push stop (and in a -Resume after a cancel mid-push) nothing
+        # was sent in this process: the basis is then the run's own ADDs /
+        # setup messages as runlog.csv records them, and only what is LEFT
+        # of the wait since the last of them is waited (owner: "stop at
+        # once, finish the wait after go-ahead" - the checking time counts).
+        $settleAdds = @($addsSentNow); $settleSetups = @($setupsSentNow)
+        $lastSentUtc = [datetime]::MinValue    # MinValue = "just now": the whole wait
+        $settleBasis = 'sent in this process'
+        if ($settleAdds.Count -eq 0 -and $settleSetups.Count -eq 0 -and (Test-Path $runlogPath)) {
+            $rl = @(Import-Csv -Path $runlogPath)
+            $okKeys = @{}
+            foreach ($r in $rl) { if ([string]$r.Status -eq 'OK') { $okKeys[('{0}|{1}|{2}|{3}' -f $r.ScenarioId, $r.MsgType, $r.Queue, $r.LegacyShipNum)] = $true } }
+            $settleAdds = @($adds | Where-Object { $okKeys.ContainsKey(('{0}|{1}|{2}|{3}' -f $_.ScenarioId, $_.MsgType, $_.Queue, $_.LegacyShipNum)) })
+            $settleSetups = @($setups | Where-Object { $okKeys.ContainsKey(('{0}|{1}|{2}|{3}' -f $_.ScenarioId, $_.MsgType, $_.Queue, $_.LegacyShipNum)) })
+            $basisRows = $settleAdds; if ($settleSetups.Count -gt 0) { $basisRows = $settleSetups }
+            $basisKeys = @{}
+            foreach ($b in $basisRows) { $basisKeys[('{0}|{1}|{2}|{3}' -f $b.ScenarioId, $b.MsgType, $b.Queue, $b.LegacyShipNum)] = $true }
+            $lastSentUtc = Get-LastSentUtcFromRunlog -RunlogRows $rl -Keys $basisKeys
+            $settleBasis = 'from runlog.csv - the push stage after the stop, counted from the last message sent'
+        }
+        $settleFor = $settleAdds.Count; $settleWhat = 'ADD(s)'
+        if ($settleSetups.Count -gt 0) { $settleFor = $settleSetups.Count; $settleWhat = 'setup message(s)' }
         if ($settleFor -gt 0) {
             $settle = Get-SettleSeconds -SentCount $settleFor
             $settleKey = 'timing.addSettleSeconds / batchSettleSeconds'
-            if ($setupsSentNow.Count -gt 0) {
+            if ($settleSetups.Count -gt 0) {
                 # A setup message is a MODIFY on the wire, and the owner wants
                 # four minutes after any MODIFY before the next thing happens
                 # (2026-09-24): timing.setupSettleSeconds, absent = the settle.
@@ -1193,7 +1440,7 @@ if (-not $cancelled -and $statusSettings -and $adds.Count -gt 0) {
             # five DD single tests) every push found ONE leg, and a stop
             # sent to a load already tendered never attaches. The 60 s is for
             # the plain ADD -> push flow (S27 and the same-destination rows).
-            if ($setupsSentNow.Count -eq 0) {
+            if ($settleSetups.Count -eq 0) {
                 $oneCase = Get-SingleTestSettleSeconds
                 if ($oneCase -ge 0) { $settle = $oneCase; $settleKey = 'timing.singleTestSettleSeconds - this run is a single test case' }
             }
@@ -1212,17 +1459,35 @@ if (-not $cancelled -and $statusSettings -and $adds.Count -gt 0) {
             # further (WM: 160).
             $floorR = Get-RegressionFloorSeconds
             if ($floorR -gt $settle) { $settle = $floorR; $settleKey = "timing.regressionMinimumSeconds - no regression stage wait under ${floorR}s" }
-            $floor = Get-AddSettleFloor -Queues @($addsSentNow | ForEach-Object { [string]$_.Queue })
+            $floor = Get-AddSettleFloor -Queues @($settleAdds | ForEach-Object { [string]$_.Queue })
             if ($floor.Seconds -gt $settle) {
                 $settle = $floor.Seconds
                 $settleKey = "timing.addSettleMinimumByQueue - at least $($floor.Seconds)s after an ADD to $($floor.Queue)"
             }
-            if ($settle -gt 0) {
+            # A PERFORMANCE run (owner, 2026-10-28: "after sending payloads in
+            # performance testing only wait 40 secs"; 2026-10-14: "after add
+            # and modify are sent wait for 120 secs"): timing.performanceSettleSeconds
+            # REPLACES every rule above - the owner's number for this run
+            # shape. Never after a setup round (no performance case sends one).
+            if ($settleSetups.Count -eq 0) {
+                $perf = Get-PerformanceSettleSeconds -Config $cfg -Manifest $manifestAll
+                if ($perf -ge 0) { $settle = $perf; $settleKey = 'timing.performanceSettleSeconds - performance run (owner, 2026-10-14)' }
+            }
+            $wait = Get-RemainingSettleSeconds -SettleSeconds $settle -LastSentUtc $lastSentUtc
+            if ($wait -gt 0) {
                 Write-Host ''
-                Write-Host "--- $settleFor $settleWhat sent. Waiting ${settle}s ($settleKey) for TMS to absorb them before touching any status ---" -ForegroundColor White
-                Start-Sleep -Seconds $settle
+                $left = ''; if ($wait -ne $settle) { $left = " - ${wait}s still owed" }
+                Write-Host "--- $settleFor $settleWhat sent ($settleBasis). Waiting ${settle}s ($settleKey)$left for TMS to absorb them before touching any status ---" -ForegroundColor White
+                Start-Sleep -Seconds $wait
+            } elseif ($settle -gt 0) {
+                Write-Host ''
+                Write-Host "--- $settleFor $settleWhat sent ($settleBasis). The ${settle}s wait ($settleKey) has already passed - pushing now ---" -ForegroundColor White
             }
         }
+        # The owner's go-ahead: the check list's presence meant "the push is
+        # owed"; the pushes start now, so it goes (the UI's first gate closes).
+        $ppPath = Get-PrePushCheckPath -RunDir $dir
+        if (Test-Path $ppPath) { Remove-Item -Path $ppPath -Force; Write-Host '  go-ahead: the pre-push check list is cleared - pushing every case to its status' -ForegroundColor Cyan }
         Write-Host ''
         $regressionCsv = Get-RegressionCsvPath -Config $cfg -HarnessRoot $PSScriptRoot -RunDir $dir -CreateIfMissing
         $regressionRows = @()
@@ -1314,10 +1579,15 @@ if (-not $cancelled -and $statusSettings -and $adds.Count -gt 0) {
                     $sres = [pscustomobject]@{ SystemLoadId = $lid; StatusReached = 'NOT PUSHED'; Ok = $false; ElapsedMs = 0
                                                Error = "not pushed: $script:statusApiMismatch" }
                 } else {
+                    # A setup case found at OPEN starts its walk there (Get-RowPushPlan, 2026-10-30).
+                    $pp = Get-RowPushPlan -Row $row -AfterAddName $afterAdd.Name
+                    if ($pp.Replanned) { Write-Host ("  {0,-34} ship {1}  {2}" -f '', $ship, $script:replanNote) -ForegroundColor Yellow }
                     $sres = Set-ShipmentStatus -ShipmentNumber $ship -TargetStatus $required `
                                 -Settings $statusSettings -SystemLoadId $known -Token $StatusToken -Config $cfg `
                                 -LoadIdReader $rLoadId -StatusReader $rStatus -CarrierReader $rCarrier `
-                                -VerifyOnly:(-not $pushed) -FromStatus (Get-RowLandsAt $row) -CarrierCode (Get-RowCarrierCode $row)
+                                -VerifyOnly:(-not $pushed) -FromStatus ([string]$pp.From) -CarrierCode (Get-RowCarrierCode $row) `
+                                -FallbackCarrierCode ([string]$pp.Fallback)
+                    if ($pp.Replanned) { Add-ReplanNote -Result $sres }
                 }
                 $lastCaseCalled = [bool]($sres -and $sres.PSObject.Properties['Calls'] -and @($sres.Calls).Count -gt 0)
                 $regressionRows += (Write-CaseOutcome -Row $row -AfterAdd $afterAdd -Result $sres)
@@ -1341,25 +1611,15 @@ if (-not $cancelled -and $statusSettings -and $adds.Count -gt 0) {
 # cannot be missed, with every matching case's ship id and load id (from
 # status-results.csv, this process's pushes included). Single test and
 # regression matrix alike. Nothing is printed when no case matches.
-if (-not $cancelled -and -not $DryRun -and $adds.Count -gt 0) {
-    $loadIds = @{}
-    if (Test-Path $statusResultsPath) {
-        foreach ($sr in @(Import-Csv -Path $statusResultsPath)) {
-            $id = (Get-RowValue $sr 'SystemLoadId').Trim()
-            if ($id) { $loadIds[[string]$sr.LegacyShipNum] = $id }
-        }
-    }
-    $gateCases = @()
-    foreach ($row in $adds) {
-        $required = (Get-RowValue $row 'Status')
-        $tcId = (Get-RowValue $row 'TestCaseId')
-        if (-not $tcId) { $tcId = Get-TestCaseId -ScenarioId ([string]$row.ScenarioId) -Status $required }
-        $ship = [string]$row.LegacyShipNum
-        $load = ''; if ($loadIds.ContainsKey($ship)) { $load = $loadIds[$ship] }
-        $gateCases += [pscustomobject]@{ ScenarioId = [string]$row.ScenarioId; Name = (Get-RowValue $row 'Name'); TestCaseId = $tcId
-                                          LegacyShipNum = $ship; SystemLoadId = $load }
-    }
-    $manual = @(Get-ManualSteps -Config $cfg -Cases $gateCases)
+#
+# Since 2026-10-30 the stage is NAMED: this is the afterStatusPush gate. The
+# PDRY step itself moved to beforeStatusPush - the stop after the setup
+# messages, while the loads are still PLANNED (Invoke-PrePushStop) - so this
+# list is empty in the shipped config; whatever is put under afterStatusPush
+# still shows here. Nothing when this process stopped before the push.
+if (-not $cancelled -and -not $DryRun -and -not $script:stoppedBeforePush -and $adds.Count -gt 0) {
+    $gateCases = @(Get-GateCases -Rows $adds)
+    $manual = @(Get-ManualSteps -Config $cfg -Cases $gateCases -Stage 'afterStatusPush')
     if ($manual.Count -gt 0) {
         Write-Host ''
         foreach ($line in @(Format-ManualStepBanner -Steps $manual)) { Write-Host $line -ForegroundColor Yellow -BackgroundColor DarkRed }
@@ -1369,7 +1629,7 @@ if (-not $cancelled -and -not $DryRun -and $adds.Count -gt 0) {
 
 # ================================================================ MODIFY phase
 $closedNow = @()
-if (-not $cancelled -and $mods.Count -gt 0) {
+if (-not $cancelled -and -not $script:stoppedBeforePush -and $mods.Count -gt 0) {
     # IN ROUNDS (owner, 2026-09-15: "send all 1st modify, then all 2nd
     # modify, and so on" - TMS can take up to ten minutes over a MODIFY, so a
     # case's MODIFY2 must not follow its MODIFY straight away). Round 1 is
@@ -1384,14 +1644,20 @@ if (-not $cancelled -and $mods.Count -gt 0) {
     # A single test case: 60 s after each MODIFY stage (owner, 2026-09-29).
     $oneCase = Get-SingleTestSettleSeconds
     if ($oneCase -ge 0) { $roundGap = $oneCase }
-    # Regression runs: no stage wait under 150 s (owner, 2026-09-30).
-    $floorR = Get-RegressionFloorSeconds
+    # Regression runs: no MODIFY-stage wait under
+    # timing.modifyRegressionMinimumSeconds (100 since 2026-10-15, owner: "in
+    # wm after each modify phase u can reduce time to 100 secs and in asb
+    # queue"); the 150 s regressionMinimumSeconds keeps the ADD side only.
+    $floorR = Get-RegressionFloorSeconds -Key 'modifyRegressionMinimumSeconds'
     if ($floorR -gt $roundGap) { $roundGap = $floorR }
     # A MINIMUM by queue after a MODIFY (owner, 2026-09-30: "after modify
     # keep at least 240 secs only for this queue" - WM): the gap between the
     # rounds, when a MODIFY of this phase goes to such a queue. Raises only.
     $floorM = Get-ModifySettleFloor -Queues @($mods | ForEach-Object { [string]$_.Queue })
     if ($floorM.Seconds -gt $roundGap) { $roundGap = $floorM.Seconds }
+    # A PERFORMANCE run: timing.performanceSettleSeconds replaces the lot (owner, 2026-10-14).
+    $perfGap = Get-PerformanceSettleSeconds -Config $cfg -Manifest $manifestAll
+    if ($perfGap -ge 0) { $roundGap = $perfGap }
     $rounds = @()
     foreach ($kind in (Get-HarnessModifyMsgTypes)) {
         $inRound = @($mods | Where-Object { [string]$_.MsgType -eq $kind })
@@ -1436,7 +1702,7 @@ if (-not $cancelled -and $mods.Count -gt 0) {
 # that row alone) there is no settle wait: its messages went out before the
 # push, four minutes and the pushes ago.
 $closedInModifyPhase = $closedNow.Count
-if (-not $cancelled -and $runsModifyPhase -and $statusSettings -and $allSetupClosers.Count -gt 0) {
+if (-not $cancelled -and -not $script:stoppedBeforePush -and $runsModifyPhase -and $statusSettings -and $allSetupClosers.Count -gt 0) {
     $pushOutcome = @{}       # last status-results row per case, INCLUDING this process's pushes
     if (Test-Path $statusResultsPath) {
         foreach ($sr in @(Import-Csv -Path $statusResultsPath)) {
@@ -1488,15 +1754,23 @@ if (-not $cancelled -and $statusSettings -and $closedNow.Count -gt 0 -and $statu
     # still only raise it. SSM is not listed and keeps the waits above.
     $byF = Get-FamilySettleSeconds -Key 'afterLastModifySettleByFamily' -Families @($closedNow | ForEach-Object { Get-RowFamily $_ })
     if ($byF.Seconds -gt 0) { $settle = $byF.Seconds; $settleKey = "timing.afterLastModifySettleByFamily - $($byF.Seconds)s after the last MODIFY of a $($byF.Family) case, before the status read and the report" }
-    # Regression runs: no stage wait under 150 s (owner, 2026-09-30).
-    $floorR = Get-RegressionFloorSeconds
-    if ($floorR -gt $settle) { $settle = $floorR; $settleKey = "timing.regressionMinimumSeconds - no regression stage wait under ${floorR}s" }
-    # The same per-queue MODIFY minimum before the status read (WM: 240).
+    # Regression runs: no MODIFY-stage wait under
+    # timing.modifyRegressionMinimumSeconds (100 since 2026-10-15; the 150 s
+    # regressionMinimumSeconds keeps the ADD side only).
+    $floorR = Get-RegressionFloorSeconds -Key 'modifyRegressionMinimumSeconds'
+    if ($floorR -gt $settle) { $settle = $floorR; $settleKey = "timing.modifyRegressionMinimumSeconds - no MODIFY-stage regression wait under ${floorR}s" }
+    # The same per-queue MODIFY minimum before the status read (WM: 100 since 2026-10-15).
     $floorM = Get-ModifySettleFloor -Queues @($closedNow | ForEach-Object { [string]$_.Queue })
     if ($floorM.Seconds -gt $settle) {
         $settle = $floorM.Seconds
         $settleKey = "timing.modifySettleMinimumByQueue - at least $($floorM.Seconds)s after a MODIFY to $($floorM.Queue)"
     }
+    # A PERFORMANCE run (owner, 2026-10-28: "after sending payloads in
+    # performance testing only wait 40 secs be it any performance testing at
+    # the end"; 120 from 2026-10-14): timing.performanceSettleSeconds replaces every
+    # rule above before the status-after-MODIFY read and the report.
+    $perfSettle = Get-PerformanceSettleSeconds -Config $cfg -Manifest $manifestAll
+    if ($perfSettle -ge 0) { $settle = $perfSettle; $settleKey = 'timing.performanceSettleSeconds - performance run (owner, 2026-10-14)' }
     if ($closedInModifyPhase -eq 0) {
         # Only all-setup cases: their last message went out before the push.
         $settle = 0
@@ -1519,18 +1793,38 @@ if (-not $cancelled -and $statusSettings -and $closedNow.Count -gt 0 -and $statu
         $tcId = (Get-RowValue $row 'TestCaseId')
         if (-not $tcId) { $tcId = Get-TestCaseId -ScenarioId ([string]$row.ScenarioId) -Status $required }
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $after = Read-StatusName -Ship $ship -Row $row
+        # A message to NO shipment (a Budex GetLocDetail request, 2026-11-03:
+        # the manifest row has a blank LegacyShipNum) has nothing to read
+        # afterwards: recorded as such, never queried, never a failure.
+        $after = $null
+        if ($ship -eq '') { $after = [pscustomobject]@{ Name = 'N/A (no shipment)'; Error = '' } }
+        else { $after = Read-StatusName -Ship $ship -Row $row }
         $sw.Stop()
         $changed = ($required -ne '' -and $after.Name -ne $required.ToUpper())
+        # A case whose message DELETES the shipment (manifest ExpectedStatus
+        # ABSENT - the TU Delete rows, 2026-10-27: "this payload will cause
+        # it to get deleted and shipment wont exist"): NOT FOUND is the pass
+        # and is reported as DELETED; a shipment still there is the failure,
+        # by its status. Verify-Ids PostRun enforces the same expectation.
+        $expectAbsent = ((Get-RowValue $row 'ExpectedStatus').Trim().ToUpper() -eq 'ABSENT')
+        if ($expectAbsent -and -not $after.Error) {
+            if ($after.Name -eq 'NOT FOUND') { $after = [pscustomobject]@{ Name = 'DELETED'; Error = '' }; $changed = $false }
+            else { $after = [pscustomobject]@{ Name = $after.Name; Error = "expected the shipment to be GONE after $($row.MsgType) but it is still in TMS at $($after.Name)" }; $changed = $true }
+        }
         # What TMS made of the load after the MODIFYs - the same four facts
         # as after the push, so the two can be read side by side: the
         # service it was re-rated to, and whether a second leg exists.
-        # Through the row's family's readers (its key format).
+        # Through the row's family's readers (its key format). A deleted
+        # shipment has no facts to read.
         $fr = Get-FamilyReaders $row
         $frFacts = $null; $frLegs = $null; $frLegDetails = $null
         if ($fr) { $frFacts = $fr.FactsReader; $frLegs = $fr.LegsReader; $frLegDetails = $fr.LegDetailsReader }
-        $facts = Read-LoadFacts -ShipmentNumber $ship -SystemLoadId (Get-KnownLoadId $row) `
-                     -FactsReader $frFacts -LegsReader $frLegs -LegDetailsReader $frLegDetails
+        $facts = $null
+        if ($after.Name -eq 'DELETED' -or $ship -eq '') { $facts = [pscustomobject]@{ Carrier = ''; Service = ''; Stops = ''; Legs = ''; LegRows = @(); LegDetails = @(); Error = '' } }
+        else {
+            $facts = Read-LoadFacts -ShipmentNumber $ship -SystemLoadId (Get-KnownLoadId $row) `
+                         -FactsReader $frFacts -LegsReader $frLegs -LegDetailsReader $frLegDetails
+        }
         # The same "what changed" groups as after the push, read now.
         $changeFacts = @(); if ($readers -and $readers.Settings.PSObject.Properties['ChangeFacts']) { $changeFacts = @($readers.Settings.ChangeFacts) }
         $changes = Format-ChangeFacts -Facts $facts -Groups (Get-CaseChangeLabels $row) -ChangeFacts $changeFacts
@@ -1573,7 +1867,9 @@ if ($statusBlocked.Count -gt 0) {
     Write-Host ("Status: {0} test case(s) never reached their required status; their MODIFYs are SKIPPED:" -f $statusBlocked.Count) -ForegroundColor Yellow
     foreach ($k in $statusBlocked.Keys) { Write-Host "  $k - $($statusBlocked[$k])" -ForegroundColor Yellow }
 }
-if (-not $DryRun) {
+if ($script:stoppedBeforePush) {
+    Write-Host "STOPPED BEFORE THE STATUS PUSH (owner's check). Next:  .\Send-Payloads.ps1 -RunId $thisRunId -MsgTypes ADD -Resume     # the push stage, when you say go ahead" -ForegroundColor Yellow
+} elseif (-not $DryRun) {
     Write-Host "Next:  .\Verify-Ids.ps1 -Mode PostRun -RunId $thisRunId" -ForegroundColor White
 }
 Write-Host ''

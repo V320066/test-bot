@@ -35,8 +35,10 @@
     never written to disk and never logged.
 
     A queue with its own TMS and status API (config.*.byQueue) is resolved
-    with -Queue, exactly as Send-Payloads resolves a run: for
-    PCS.WM.I2.PAYLOAD that is the Azure SQL TMS and the APIM JSON endpoint
+    with -Queue, exactly as Send-Payloads resolves a run: for the queue
+    carrying the AZURE_TMS profile (routing.queueProfiles - the WM / ASB
+    routes get interchanged, tools\Swap-WmAsbQueues.ps1 -Show says which)
+    that is the Azure SQL TMS and the APIM JSON endpoint
     (subscription key from TMS_APIM_KEY / Credential Manager TMS_APIM_KEY),
     and -WhatIfEnvelope then prints the JSON bodies instead of envelopes.
 
@@ -58,10 +60,18 @@ param(
     [string] $Token        = '',
     [string] $LoadDbPassword = '',
     # The queue the shipment was sent to. A queue with its own TMS and status
-    # API (config.*.byQueue - PCS.WM.I2.PAYLOAD since 2026-10-05) is resolved
-    # here exactly as Send-Payloads resolves it for a run; blank = the
-    # shipped sections (the Oracle TMS and the TS1 SOAP service).
+    # API (config.*.byQueue - the AZURE_TMS profile, on whichever WM-side
+    # queue routing.queueProfiles names, 2026-10-13) is resolved here
+    # exactly as Send-Payloads resolves it for a run; blank = the shipped
+    # sections (the Oracle TMS and the TS1 SOAP service).
     [string] $Queue = '',
+    # Where the load STARTS (2026-11-02). PLANNED, the default, is where an
+    # SSM ADD lands; OPEN is where a WRS / WMS ADD lands (and where TMS
+    # drops a two-stop setup load), and from there the walk is
+    # setLoadToPlanned first - the APIM JSON template on the Azure queue,
+    # config.statusApi.operations.setLoadToPlanned on the SOAP side.
+    [ValidateSet('PLANNED', 'OPEN')]
+    [string] $FromStatus = 'PLANNED',
     # Print the exact request bodies and send nothing. The offline path, and
     # the way to eyeball an envelope before it goes anywhere near TS1.
     [switch] $WhatIfEnvelope
@@ -84,10 +94,10 @@ if ($Queue) {
     $cfg = Resolve-HarnessConfigForQueue -Config $cfg -Queue $Queue
 }
 $settings = Get-StatusApiSettings -Config $cfg
-$plan = @(Get-StatusTransitionPlan -TargetStatus $TargetStatus)
+$plan = @(Get-StatusTransitionPlan -TargetStatus $TargetStatus -FromStatus $FromStatus)
 
 Write-Host ''
-Write-Host "Set-ShipmentStatus  $ShipmentNumber -> $TargetStatus" -ForegroundColor White
+Write-Host "Set-ShipmentStatus  $ShipmentNumber -> $TargetStatus (from $FromStatus)" -ForegroundColor White
 Write-Host "  environment: $($settings.Environment) [$($settings.Protocol)]  $($settings.BaseUrl)" -ForegroundColor DarkGray
 foreach ($n in $queueNotes) { Write-Host "  $n" -ForegroundColor DarkGray }
 
@@ -112,6 +122,10 @@ if ($plan.Count -gt 0) { Write-Host "  calls      : $($plan -join ' then ')" -Fo
 else { Write-Host '  calls      : none - PLANNED is verified by reading CUR_OPTLSTAT_ID, not by calling anything' -ForegroundColor DarkGray }
 if ($TargetStatus -eq 'OPEN') {
     Write-Host "  operation  : $($settings.ReturnToOpenOperationName)  plan id $($settings.SystemPlanId)  (verified live 2026-09-03; the DB poll is the proof, never the HTTP code)" -ForegroundColor DarkGray
+}
+if ($plan -contains 'setLoadToPlanned' -and $settings.Protocol -ne 'json') {
+    if ("$($settings.SetLoadToPlannedOperationName)".Trim() -eq '') { Write-Host "  operation  : setLoadToPlanned - NOT CONFIGURED on this SOAP status API (config.statusApi.operations.setLoadToPlanned.operationName); the walk will be refused by name" -ForegroundColor Yellow }
+    else { Write-Host "  operation  : $($settings.SetLoadToPlannedOperationName)  plan id $($settings.SystemPlanId)  (config.statusApi.operations.setLoadToPlanned; the DB poll is the proof)" -ForegroundColor DarkGray }
 }
 if ($TargetStatus -eq 'TENDER_ACCEPTED' -and -not $CarrierCode -and -not ($readers -and $readers.CarrierReader)) {
     Write-Host '  NOTE: processTenderAccept reads the carrier from the load. With no carrier reader configured,' -ForegroundColor Yellow
@@ -139,7 +153,10 @@ if ($WhatIfEnvelope) {
             Write-Host (New-StatusApiEnvelope -Operation $op -SystemLoadId $loadId -SystemPlanId $planId `
                             -CarrierCode $carrier -TenderAcceptedBy $settings.TenderAcceptedBy `
                             -ReturnToOpenElement $settings.ReturnToOpenElement `
-                            -ReturnToOpenOperationName $settings.ReturnToOpenOperationName)
+                            -ReturnToOpenOperationName $settings.ReturnToOpenOperationName `
+                            -SetLoadToPlannedElement $settings.SetLoadToPlannedElement `
+                            -SetLoadToPlannedOperationName $settings.SetLoadToPlannedOperationName `
+                            -SetLoadToPlannedEnvelope $settings.SetLoadToPlannedEnvelope)
         }
     }
     Write-Host ''
@@ -157,7 +174,7 @@ if ($readers) {
 try {
     $res = Set-ShipmentStatus -ShipmentNumber $ShipmentNumber -TargetStatus $TargetStatus `
                 -Settings $settings -SystemLoadId $SystemLoadId -SystemPlanId $SystemPlanId `
-                -CarrierCode $CarrierCode -Token $Token -Config $cfg `
+                -CarrierCode $CarrierCode -Token $Token -Config $cfg -FromStatus $FromStatus `
                 -LoadIdReader $loadIdReader -StatusReader $statusReader -CarrierReader $carrierReader
 } finally {
     # The readers' DbQuery server (one JVM for the whole call) goes with us.

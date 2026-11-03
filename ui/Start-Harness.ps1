@@ -53,6 +53,7 @@ if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
 
 . (Join-Path $RepoRoot 'lib/Harness.Common.ps1')
 . (Join-Path $RepoRoot 'lib/StatusApi.Common.ps1')
+. (Join-Path $RepoRoot 'lib/Performance.Common.ps1')   # the performance kinds: existing shipments, the EDI flows (2026-10-14) and the TU status messages (2026-10-21)
 
 # ============================================================== shared state
 # The ONLY thing the runspace and the UI thread both touch. Synchronized so
@@ -66,6 +67,13 @@ $sync['Phase']      = ''
 $sync['RunId']      = ''
 $sync['Error']      = ''
 $sync['AddDone']    = $false
+# The FIRST gate (owner, 2026-10-30): the ADD phase of a regression run with
+# setup messages or a PDRY case stops BEFORE the status push and leaves
+# out\<RunId>\check-before-push.csv; while that file exists the push is owed.
+# The box and the button below then read 'Push Status'; the push stage
+# (Send-Payloads -MsgTypes ADD -Resume) clears the file, and the second gate
+# (Send MODIFY) opens as before.
+$sync['PushPending'] = $false
 
 $script:Runspace   = $null
 $script:Shell      = $null
@@ -118,7 +126,7 @@ try {
     # "it says PCS.LA.I2.PAYLOAD but should have written PCS.WM.I2.PAYLOAD").
     $script:QueueChoices = @()
     foreach ($p in $cfg.routing.queueLabels.PSObject.Properties) {
-        if ($p.Name -notlike '_*') { $script:QueueChoices += [pscustomobject]@{ Label = [string]$p.Value; Name = [string]$p.Name } }
+        if ($p.Name -notlike '_*') { $script:QueueChoices += [pscustomobject]@{ Label = [string]$p.Value; Name = [string]$p.Name; Profile = (Get-QueueProfile -Config $cfg -Queue ([string]$p.Name)) } }
     }
     if ($script:QueueChoices.Count -eq 0) { throw 'config routing.queueLabels names no queues' }
     # Default to the side the registry rows themselves target when they all
@@ -196,6 +204,20 @@ $rbNonSsm.Size = New-Object System.Drawing.Size(140, 22)
 $rbNonSsm.Enabled = ($scenariosNonSsm.Count -gt 0)
 $form.Controls.Add($rbNonSsm)
 
+# The fourth mode (owner, 2026-10-14): PERFORMANCE - N shipments of ONE kind
+# (ADD SSM / ADD non-SSM / MODIFY SSM / MODIFY non-SSM) cut from the registry
+# the harness already has for that kind, every case at the status its ADD
+# lands at (verified in the database, no status call), 40 s after the ADDs
+# and after the MODIFYs, the same scripts and the same gate. The cut is the
+# core's (tools\New-PerformanceRegistry.ps1 over lib New-PerformanceRegistry
+# - which rows qualify, the renaming, the landing status); the window only
+# picks the kind and the count.
+$rbPerf = New-Object System.Windows.Forms.RadioButton
+$rbPerf.Text = 'Performance'
+$rbPerf.Location = New-Object System.Drawing.Point(416, 46)
+$rbPerf.Size = New-Object System.Drawing.Size(110, 22)
+$form.Controls.Add($rbPerf)
+
 # ---- scenario filter -----------------------------------------------------
 $txtFilter = New-Object System.Windows.Forms.TextBox
 $txtFilter.Location = New-Object System.Drawing.Point(12, 74)
@@ -256,6 +278,63 @@ $lblStatusHint.Size = New-Object System.Drawing.Size(342, 22)
 $lblStatusHint.Anchor = 'Top, Left, Right'
 $form.Controls.Add($lblStatusHint)
 
+# ---- performance: kind + shipments (Performance mode only) ---------------
+# The kinds come from the core (Get-PerformanceKinds), so a new kind is a
+# library entry, not a UI change. These three sit on the status row and
+# swap in for the status combo when the Performance mode is picked.
+$cboPerfKind = New-Object System.Windows.Forms.ComboBox
+$cboPerfKind.Location = New-Object System.Drawing.Point(104, 233)
+$cboPerfKind.Size = New-Object System.Drawing.Size(170, 22)
+$cboPerfKind.DropDownStyle = 'DropDownList'
+# The four built-in kinds plus one per EDI flow (scenarios-edi.csv) - the
+# core's list, read once the config is known to load.
+$script:PerfKinds = @()
+if ($script:ConfigOk) { try { $script:PerfKinds = @(Get-AllPerformanceKinds -Config $cfg -HarnessRoot $RepoRoot) } catch { $script:PerfKinds = @(Get-PerformanceKinds); Write-Host "EDI / TU kinds off: $($_.Exception.Message)" } }
+foreach ($pk in $script:PerfKinds) { [void]$cboPerfKind.Items.Add($pk.Label) }
+if ($cboPerfKind.Items.Count -gt 0) { $cboPerfKind.SelectedIndex = 0 }
+$cboPerfKind.Visible = $false
+$form.Controls.Add($cboPerfKind)
+
+$lblPerfCount = New-Object System.Windows.Forms.Label
+$lblPerfCount.Text = 'shipments:'
+$lblPerfCount.Location = New-Object System.Drawing.Point(282, 236)
+$lblPerfCount.Size = New-Object System.Drawing.Size(68, 22)
+$lblPerfCount.Visible = $false
+$form.Controls.Add($lblPerfCount)
+
+$nudPerfCount = New-Object System.Windows.Forms.NumericUpDown
+$nudPerfCount.Location = New-Object System.Drawing.Point(352, 233)
+$nudPerfCount.Size = New-Object System.Drawing.Size(64, 22)
+$nudPerfCount.Minimum = 1
+$nudPerfCount.Maximum = 999
+$nudPerfCount.Value = 10
+$nudPerfCount.Visible = $false
+$form.Controls.Add($nudPerfCount)
+
+$lblPerfHint = New-Object System.Windows.Forms.Label
+$lblPerfHint.ForeColor = [System.Drawing.Color]::Gray
+$lblPerfHint.Location = New-Object System.Drawing.Point(424, 236)
+$lblPerfHint.Size = New-Object System.Drawing.Size(200, 22)
+$lblPerfHint.Anchor = 'Top, Left, Right'
+$lblPerfHint.Visible = $false
+$form.Controls.Add($lblPerfHint)
+
+function Get-SelectedPerfKind {
+    # The core's kind record for the combo's pick ('' when none).
+    $kinds = @($script:PerfKinds)
+    if ($cboPerfKind.SelectedIndex -lt 0 -or $cboPerfKind.SelectedIndex -ge $kinds.Count) { return $null }
+    return $kinds[$cboPerfKind.SelectedIndex]
+}
+function Test-PerfKindIsFlow { param($KindInfo) return (Test-PerformanceKindIsFlow $KindInfo) }   # an EDI or TU kind: one flow, nothing to tick (the core says)
+function Get-PerfSourceScenarios {
+    # The loaded registry a kind cuts from: the SSM list or the non-SSM one;
+    # an EDI or TU kind has no scenario list (its one row is the kind itself).
+    param($KindInfo)
+    if (Test-PerfKindIsFlow $KindInfo) { return @() }
+    if ($KindInfo -and $KindInfo.RegistryKey -eq 'modifyNonSsm') { return @($scenariosNonSsm) }
+    return @($scenarios)
+}
+
 # ---- buttons -------------------------------------------------------------
 $btnRun = New-Object System.Windows.Forms.Button
 $btnRun.Text = 'Run ADD + Push Status'
@@ -293,13 +372,22 @@ $cboQueue = New-Object System.Windows.Forms.ComboBox
 $cboQueue.Location = New-Object System.Drawing.Point(456, 268)
 $cboQueue.Size = New-Object System.Drawing.Size(168, 22)
 $cboQueue.DropDownStyle = 'DropDownList'
-# The dropped list is wider than the box so the longest name
-# ('ASB  PCS.WM.I2.PAYLOAD_ASB') reads in full while choosing.
-$cboQueue.DropDownWidth = 240
+# The dropped list is wider than the box so the longest row
+# ('ASB  PCS.WM.I2.PAYLOAD_ASB  [AZURE_TMS]') reads in full while choosing.
+# The bracketed name is the queue's PROFILE (config routing.queueProfiles,
+# 2026-10-13): the rule set - TMS database, status API, waits - that queue
+# carries today. The WM / ASB routes get interchanged on the queue manager,
+# so the profile moves between them (tools/Swap-WmAsbQueues.ps1) while the
+# labels stay with their names; the box shows where it is right now.
+$cboQueue.DropDownWidth = 330
 $cboQueue.Anchor = 'Top, Right'
 $cboQueue.Enabled = $false
 if ($script:ConfigOk) {
-    foreach ($c in $script:QueueChoices) { [void]$cboQueue.Items.Add(('{0}  {1}' -f $c.Label, $c.Name)) }
+    foreach ($c in $script:QueueChoices) {
+        $row = ('{0}  {1}' -f $c.Label, $c.Name)
+        if ($c.Profile) { $row += ('  [{0}]' -f $c.Profile) }
+        [void]$cboQueue.Items.Add($row)
+    }
     for ($i = 0; $i -lt $script:QueueChoices.Count; $i++) { if ($script:QueueChoices[$i].Name -eq $script:DefaultQueue) { $cboQueue.SelectedIndex = $i } }
     if ($cboQueue.SelectedIndex -lt 0) { $cboQueue.SelectedIndex = 0 }
     $cboQueue.Enabled = $true
@@ -453,8 +541,28 @@ $workScript = {
             if ($Opts.StatusOverride) { $genArgs['Statuses'] = @($Opts.StatusOverride) }
             # The queue side chosen in the window, applied to every row.
             if ($Opts.Queue) { $genArgs['Queue'] = [string]$Opts.Queue }
-            & (Join-Path $RepoRoot 'Generate-Payloads.ps1') @genArgs 6>&1 |
-                ForEach-Object { Send-Line ([string]$_) }
+            # Performance mode (2026-10-14): the core cuts a registry of
+            # N cases of the chosen kind into the run folder first, and the
+            # generator is told the run kind so the sender applies the
+            # performance waits. Same generator, same files, same gate.
+            if ($Opts.PerfKind) {
+                # Performance mode: New-PerformanceRun.ps1 builds the whole
+                # run - an ADD kind cuts the registry and generates; a MODIFY
+                # kind finds the harness-made shipments that exist in the
+                # queue's database and generates one MODIFY each; an EDI kind
+                # finds shipments at the flow's status and builds the
+                # messages. The -Only list is the ticked rows. It generates
+                # with -RunKind PERFORMANCE itself; nothing is sent.
+                $Sync['Phase'] = 'Building performance run'
+                Send-Line "=== New-PerformanceRun ($($Opts.PerfKind) x $($Opts.PerfCount)) ==="
+                & (Join-Path $RepoRoot 'New-PerformanceRun.ps1') -ConfigPath $Opts.ConfigPath `
+                    -Kind ([string]$Opts.PerfKind) -Count ([int]$Opts.PerfCount) -RunId $Opts.RunId -Queue ([string]$Opts.Queue) `
+                    -Only @($Opts.Only) -OutRoot $Opts.OutRoot -StateDir $Opts.StateDir 6>&1 |
+                    ForEach-Object { Send-Line ([string]$_) }
+            } else {
+                & (Join-Path $RepoRoot 'Generate-Payloads.ps1') @genArgs 6>&1 |
+                    ForEach-Object { Send-Line ([string]$_) }
+            }
 
             if ($Sync['Cancelled']) { Send-Line 'Cancelled before verification.'; return }
 
@@ -467,6 +575,30 @@ $workScript = {
 
             if ($Sync['Cancelled']) { Send-Line 'Cancelled before sending.'; return }
 
+            if ($Opts.PerfKind -and $Opts.PerfMsgType -ne 'ADD') {
+                # A MODIFY or EDI performance run sends NOTHING in this
+                # phase: the shipments already exist (New-PerformanceRun
+                # found them in the database - existing-shipments.csv), the
+                # payloads are proved, and the gate opens on that list.
+                # Send MODIFY sends them. (owner: "i want to check db and
+                # then do it, do for already existing shipments")
+                Send-Line ''
+                Send-Line '=== Existing shipments (nothing sent in this phase) ==='
+                $listPath = Join-Path (Join-Path $Opts.OutRoot $Opts.RunId) 'existing-shipments.csv'
+                if (Test-Path $listPath) {
+                    foreach ($e in @(Import-Csv -Path $listPath)) {
+                        if ($e.PSObject.Properties['Location'] -and "$($e.Location)" -ne '' -and "$($e.ShipmentNumber)" -eq '') {
+                            # A message to no shipment (a Budex GetLocDetail request, 2026-11-03): the location it asks about.
+                            Send-Line ("  location {0}  {1} ({2})" -f $e.Location, $e.Action, $e.Flow)
+                            continue
+                        }
+                        Send-Line ("  {0}  load {1}  {2}  carrier {3}  {4}" -f $e.ShipmentNumber, $e.LoadId, $e.Status, $e.Carrier, $(if ($e.PSObject.Properties['Modify']) { "modify $($e.Modify) (created by $($e.Creator))" } else { "$($e.Action) ($($e.Flow))" }))
+                    }
+                    Send-Line "  list: $listPath"
+                }
+                Send-Line 'Check them in TMS if you like, then tick the box and press Send MODIFY to send the messages.'
+                $Sync['AddDone'] = $true
+            } else {
             # Guardrail 13: none of the run's shipment numbers may already
             # exist - in PCS (COMM_DTL) or as a shipment in TMS (SHPM_T). A
             # failure here stops the phase before anything reaches the queue;
@@ -493,7 +625,40 @@ $workScript = {
                 -OutRoot $Opts.OutRoot -RunId $Opts.RunId -MsgTypes @('ADD') `
                 -CancelFlag $Sync 6>&1 | ForEach-Object { Send-Line ([string]$_) }
 
-            $Sync['AddDone'] = $true
+            if ($Opts.PerfMsgType -eq 'ADD') {
+                # An ADD performance run has no MODIFY phase: the report
+                # after the ADDs is its result, and the gate stays shut.
+                Send-Line ''
+                Send-Line 'Performance ADD run: there is no MODIFY phase - the report below is the result.'
+                $Sync['AddDone'] = $false
+            } elseif (Test-Path $Opts.PrePushCheckPath) {
+                # The sender STOPPED before the status push (owner, 2026-10-30:
+                # setup messages went out, or a PDRY case needs its manual
+                # step while the loads are PLANNED). The check list is the
+                # thing to read now; the push stage runs from the first gate.
+                $Sync['PushPending'] = $true
+                $Sync['AddDone'] = $false
+            } else {
+                $Sync['AddDone'] = $true
+            }
+            }   # end of the ADD-sending path
+        }
+        elseif ($Opts.Phase -eq 'PUSH') {
+            # THE PUSH STAGE (owner, 2026-10-30): after the owner's check at the
+            # first gate. Nothing is sent to the queue - every ADD and setup
+            # message is already OK in the run log, so -Resume skips them -
+            # the sender finishes what is left of the settle wait since the
+            # last setup message, pushes every case to its status (a setup
+            # case found at OPEN re-planned first) and clears the check list.
+            $Sync['Phase'] = 'Pushing statuses'
+            Send-Line ''
+            Send-Line '=== Send-Payloads (push stage: -MsgTypes ADD -Resume - nothing re-sent, the statuses are pushed) ==='
+            & (Join-Path $RepoRoot 'Send-Payloads.ps1') -ConfigPath $Opts.ConfigPath `
+                -OutRoot $Opts.OutRoot -RunId $Opts.RunId -MsgTypes @('ADD') `
+                -Resume -CancelFlag $Sync 6>&1 | ForEach-Object { Send-Line ([string]$_) }
+            # Still there = cancelled before the pushes began: the gate stays on Push Status.
+            $Sync['PushPending'] = [bool](Test-Path $Opts.PrePushCheckPath)
+            $Sync['AddDone'] = -not $Sync['PushPending']
         }
         else {
             $Sync['Phase'] = 'Sending MODIFYs'
@@ -521,7 +686,11 @@ $workScript = {
 
         # The interim report after ADD is the whole reason the gate works: it
         # is what the operator reads to check shipment ids against test names
-        # before deciding to tick the box.
+        # before deciding to tick the box. At the FIRST gate (the stop before
+        # the push) there are no status results yet: the check list the
+        # sender printed is the thing to read, and the report comes after
+        # the push stage.
+        if ($Sync['PushPending']) { return }
         $Sync['Phase'] = 'Writing report'
         Send-Line ''
         Send-Line '=== Publish-RunReport ==='
@@ -547,7 +716,11 @@ function Start-Work {
     param([string]$Phase, [string]$RunId, [string[]]$Only, [string]$StatusOverride, [string]$Queue = '',
           # The registry the run generates from (2026-10-06): the SSM one,
           # or the non-SSM one behind the Modify Non-SSM mode.
-          [string]$RegistryCsv = '')
+          [string]$RegistryCsv = '',
+          # Performance mode (2026-10-14): the kind (a Get-PerformanceKinds
+          # record's Kind) and how many shipments; blank / 0 = not a
+          # performance run.
+          [string]$PerfKind = '', [int]$PerfCount = 0)
 
     $sync['Cancelled'] = $false
     $sync['Completed'] = $false
@@ -555,14 +728,20 @@ function Start-Work {
     $sync['RunId'] = $RunId
     $csv = $RegistryCsv
     if (-not $csv) { $csv = $ScenarioCsv }
+    $perfMsgType = ''
+    if ($PerfKind) { $perfMsgType = [string](Get-AnyPerformanceKind -Config $cfg -Kind $PerfKind -HarnessRoot $RepoRoot).MsgType }
 
     $opts = @{
         Phase = $Phase; RunId = $RunId; Only = $Only; StatusOverride = $StatusOverride; Queue = $Queue
+        PerfKind = $PerfKind; PerfCount = $PerfCount; PerfMsgType = $perfMsgType
         ConfigPath = $ConfigPath; ScenarioCsv = $csv
         OutRoot = (Join-Path $RepoRoot 'out'); StateDir = (Join-Path $RepoRoot 'state')
         # Every MODIFY kind the core knows (MODIFY, MODIFY2 .. MODIFY5) - read
         # here, where the libraries are loaded; the runspace only runs scripts.
         ModifyTypes = @(Get-HarnessModifyMsgTypes)
+        # Where the sender leaves its check list when it stops before the
+        # push (2026-10-30) - resolved here for the same reason.
+        PrePushCheckPath = (Get-PrePushCheckPath -RunDir (Join-Path (Join-Path $RepoRoot 'out') $RunId))
     }
 
     $script:Runspace = [runspacefactory]::CreateRunspace()
@@ -602,8 +781,8 @@ function Stop-Work {
     $script:AsyncState = $null
     $btnAbort.Enabled = $false
     $btnRun.Enabled = $script:ConfigOk
-    # Unfreeze the queue choice only when no run is waiting at the gate.
-    $cboQueue.Enabled = ($script:ConfigOk -and -not $sync['AddDone'])
+    # Unfreeze the queue choice only when no run is waiting at a gate.
+    $cboQueue.Enabled = ($script:ConfigOk -and -not $sync['AddDone'] -and -not $sync['PushPending'])
 }
 
 # ============================================================== progress
@@ -657,10 +836,24 @@ $timer.Add_Tick({
             $lblProgress.Text = 'Done'
         }
 
+        # THE FIRST GATE (owner, 2026-10-30): the ADD phase stopped before the
+        # status push - setup messages went out and / or a PDRY case needs
+        # its manual step while the loads are PLANNED. The check list the
+        # sender wrote goes in the log, the box and the button read Push
+        # Status, and the push stage runs when the owner says go ahead.
+        if ($sync['PushPending'] -and -not $sync['Cancelled']) {
+            Show-PrePushCheck -RunId ([string]$sync['RunId'])
+            Show-ManualSteps -RunId ([string]$sync['RunId']) -Stage 'beforeStatusPush'
+            $chkVerified.Enabled = $true
+            Write-UiLog ''
+            Write-UiLog 'STOPPED BEFORE THE STATUS PUSH. Check the shipments above in TMS (two stops after the setup messages; the'
+            Write-UiLog 'manual step if one is shown), then tick the box and press Push Status. The settle wait that is still owed'
+            Write-UiLog 'since the last setup message runs first, then every case is pushed to its status and the Send MODIFY gate opens.'
+        }
         # The gate opens only after the ADD phase actually completed.
         if ($sync['AddDone'] -and -not $sync['Cancelled']) {
             $chkVerified.Enabled = $true
-            Show-ManualSteps -RunId ([string]$sync['RunId'])
+            Show-ManualSteps -RunId ([string]$sync['RunId']) -Stage 'afterStatusPush'
             Write-UiLog ''
             Write-UiLog 'ADD phase complete. The interim report above lists every shipment id against its test name,'
             Write-UiLog 'and the regression CSV (path in the log above, under results\) has the load id, the status after'
@@ -677,30 +870,29 @@ function Show-ManualSteps {
     # status-results.csv for the load ids): the banner in the log, the red
     # notice above the gate, the red gate checkbox. Nothing when no case
     # matches. Never lets a read failure stop the gate from opening.
-    param([string]$RunId)
+    # -Stage (2026-10-30): beforeStatusPush at the first gate (the loads are
+    # PLANNED - the PDRY step), afterStatusPush at the Send MODIFY gate.
+    param([string]$RunId, [string]$Stage = '')
     try {
         if (-not $RunId) { return }
         $dir = Join-Path (Join-Path $RepoRoot 'out') $RunId
         $manifestPath = Join-Path $dir 'manifest.csv'
         if (-not (Test-Path $manifestPath)) { return }
         $loadIds = @{}
-        $srPath = Join-Path $dir 'status-results.csv'
-        if (Test-Path $srPath) {
-            foreach ($sr in @(Import-Csv -Path $srPath)) {
+        # Load ids: status-results.csv after the push; before it, the check
+        # list the sender wrote at the stop.
+        foreach ($src in @((Join-Path $dir 'status-results.csv'), (Get-PrePushCheckPath -RunDir $dir))) {
+            if (-not (Test-Path $src)) { continue }
+            foreach ($sr in @(Import-Csv -Path $src)) {
                 $id = (Get-RowValue $sr 'SystemLoadId').Trim()
-                if ($id) { $loadIds[[string]$sr.LegacyShipNum] = $id }
+                if ($id -and -not $loadIds.ContainsKey([string]$sr.LegacyShipNum)) { $loadIds[[string]$sr.LegacyShipNum] = $id }
             }
         }
-        $cases = @()
-        foreach ($m in @(Import-Csv -Path $manifestPath | Where-Object { [string]$_.MsgType -eq 'ADD' })) {
-            $ship = [string]$m.LegacyShipNum
-            $load = ''; if ($loadIds.ContainsKey($ship)) { $load = $loadIds[$ship] }
-            $tcId = (Get-RowValue $m 'TestCaseId')
-            if (-not $tcId) { $tcId = Get-TestCaseId -ScenarioId ([string]$m.ScenarioId) -Status (Get-RowValue $m 'Status') }
-            $cases += [pscustomobject]@{ ScenarioId = [string]$m.ScenarioId; Name = (Get-RowValue $m 'Name'); TestCaseId = $tcId
-                                         LegacyShipNum = $ship; SystemLoadId = $load }
-        }
-        $steps = @(Get-ManualSteps -Config $cfg -Cases $cases)
+        # The same case records Send-Payloads builds (the lib's, with each
+        # ADD record's service token), so the window names the same steps
+        # for the same loads as the console does.
+        $cases = @(Get-ManualStepCases -Rows @(Import-Csv -Path $manifestPath | Where-Object { [string]$_.MsgType -eq 'ADD' }) -RunDir $dir -Config $cfg -LoadIds $loadIds)
+        $steps = @(Get-ManualSteps -Config $cfg -Cases $cases -Stage $Stage)
         if ($steps.Count -eq 0) { return }
         Write-UiLog ''
         foreach ($line in @(Format-ManualStepBanner -Steps $steps)) { Write-UiLog $line }
@@ -710,6 +902,7 @@ function Show-ManualSteps {
         # may be maximised) - and only once; Hide-ManualSteps gives it back.
         if (-not $script:ManualShown) { $txtLog.Height = [Math]::Max(60, $txtLog.Height - 30); $script:ManualShown = $true }
         $chkVerified.Text = 'I have done the MANUAL STEP above and verified the shipments and their statuses'
+        if ($sync['PushPending']) { $chkVerified.Text = 'I have done the MANUAL STEP above and checked the shipments after the setup messages' }
         $chkVerified.Size = New-Object System.Drawing.Size(470, 24)
         $chkVerified.ForeColor = [System.Drawing.Color]::Firebrick
         $chkVerified.Font = New-Object System.Drawing.Font($script:GateFont, [System.Drawing.FontStyle]::Bold)
@@ -728,12 +921,44 @@ function Hide-ManualSteps {
     $chkVerified.Font = $script:GateFont
 }
 
+# ============================================================== the first gate: the check before the push (owner, 2026-10-30)
+function Show-PrePushCheck {
+    # The check list Send-Payloads wrote when it stopped before the status
+    # push (out\<RunId>\check-before-push.csv): one line per case - ship id,
+    # load id, the status TMS holds, stops / legs, whether its setup message
+    # went out - formatted by the same lib function the console uses. The
+    # box reads 'checked the shipments after the setup messages', the button
+    # 'Push Status'. Never lets a read failure stop the gate from opening.
+    param([string]$RunId)
+    try {
+        if (-not $RunId) { return }
+        $dir = Join-Path (Join-Path $RepoRoot 'out') $RunId
+        $path = Get-PrePushCheckPath -RunDir $dir
+        Write-UiLog ''
+        Write-UiLog '=== Check before the status push (the loads as TMS holds them now) ==='
+        if (Test-Path $path) {
+            foreach ($line in @(Format-PrePushCheckLines -Rows @(Import-Csv -Path $path))) { Write-UiLog $line }
+            Write-UiLog "  list: $path"
+        } else {
+            Write-UiLog '  (no check list was written - see the sender output above)'
+        }
+        $chkVerified.Text = 'I have checked the shipments after the setup messages (two stops, status)'
+        $chkVerified.Size = New-Object System.Drawing.Size(470, 24)
+    } catch {
+        Write-UiLog "(pre-push check list not shown: $($_.Exception.Message))"
+    }
+}
+
 # ============================================================== the gate
 function Update-ModifyGate {
     # Send MODIFY needs BOTH: the ADD phase finished, and the operator has
     # ticked the box. There is deliberately no other route to a MODIFY.
+    # The same box and button serve the FIRST gate (2026-10-30): while the
+    # push is pending they read Push Status and start the push stage, which
+    # is the only way to the second gate.
     $running = -not $sync['Completed']
-    $btnModify.Enabled = ($sync['AddDone'] -and $chkVerified.Checked -and -not $running)
+    if ($sync['PushPending']) { $btnModify.Text = 'Push Status' } else { $btnModify.Text = 'Send MODIFY' }
+    $btnModify.Enabled = (($sync['AddDone'] -or $sync['PushPending']) -and $chkVerified.Checked -and -not $running)
 }
 
 # ============================================================== events
@@ -749,23 +974,106 @@ $btnNone.Add_Click({
 $modeChanged = {
     $single = $rbSingle.Checked
     $nonSsm = $rbNonSsm.Checked
+    $perf = $rbPerf.Checked
     $cboStatus.Enabled = $single
+    # Performance mode swaps the status combo for the kind + shipments
+    # controls; the other modes get the status row back.
+    $cboStatus.Visible = -not $perf
+    $lblStatusHint.Visible = -not $perf
+    $cboPerfKind.Visible = $perf
+    $lblPerfCount.Visible = $perf
+    $nudPerfCount.Visible = $perf
+    $lblPerfHint.Visible = $perf
+    $lblStatus.Text = 'Target status:'
+    if ($perf) { $lblStatus.Text = 'Perf kind:' }
     # The test cases page follows the mode: the SSM registry for Full
-    # regression / Single test, the non-SSM registry for Modify Non-SSM.
+    # regression / Single test, the non-SSM registry for Modify Non-SSM,
+    # and in Performance mode the rows the core says qualify for the kind
+    # (read-only - the run cycles them; the cut is the core's, not a tick).
     $wantList = $scenarios
     if ($nonSsm) { $wantList = $scenariosNonSsm }
-    if (-not [object]::ReferenceEquals($script:AllScenarios, $wantList)) {
+    if ($perf) {
+        $kinfo = Get-SelectedPerfKind
+        $wantList = @()
+        if ($kinfo -and (Test-PerfKindIsFlow $kinfo)) {
+            # An EDI or TU kind is one flow: the page names it, nothing to tick.
+            # A kind of several rows (EDI_214 = 214 A + 214 AA, EDI_990 = 990 D
+            # + 990 A, DELETE_NONSSM = Delete WRS + Delete WMS) lists each row:
+            # the N shipments are dealt over them equally (the core's Rows).
+            $flowRows = @($kinfo.Flow)
+            if ($kinfo.PSObject.Properties['Rows'] -and @($kinfo.Rows).Count -gt 1) { $flowRows = @($kinfo.Rows) }
+            # To what: the core's Target when the kind says (a Budex kind:
+            # a spread over three statuses, or the locations list - no
+            # shipment), else shipments at the kind's status.
+            $where = "shipments the database holds at $($kinfo.Status)"
+            if ($kinfo.PSObject.Properties['Target'] -and "$($kinfo.Target)" -ne '') { $where = [string]$kinfo.Target }
+            $wantList = @($flowRows | ForEach-Object { [pscustomobject]@{ ScenarioId = $_.ScenarioId; Name = ('{0} to {1}{2}' -f $_.Action, $where, $(if ($flowRows.Count -gt 1) { ' - 1 in {0} of the messages' -f $flowRows.Count } else { '' })) } })
+            $lblPerfHint.Text = "$($kinfo.Label): $where$(if ($flowRows.Count -gt 1) { " dealt equally over $($flowRows.Count) payloads" } else { '' })"
+        } elseif ($kinfo) {
+            # ADD kinds: the rows whose ADD is cycled. MODIFY kinds: the
+            # MODIFY scenarios applied to the existing shipments, cycled -
+            # tick one to make every message that change (owner: "do non
+            # alc change"). The core says which rows qualify.
+            $wantList = @(Get-PerformanceEligibleScenarios -Scenarios (Get-PerfSourceScenarios $kinfo) -Kind $kinfo.Kind -Config $cfg -HarnessRoot $RepoRoot |
+                          Where-Object { $_.Eligible } | ForEach-Object { $_.Scenario })
+            if ($kinfo.MsgType -eq 'ADD') { $lblPerfHint.Text = "$($kinfo.Label): $($wantList.Count) row(s) to cycle - tick which" }
+            else { $lblPerfHint.Text = "$($kinfo.Label): tick the MODIFY(s) to apply" }
+        }
         $script:AllScenarios = $wantList
         Update-ScenarioList
+        for ($i = 0; $i -lt $clbScenarios.Items.Count; $i++) { $clbScenarios.SetItemChecked($i, $true) }
+        $clbScenarios.Enabled = ($kinfo -and -not (Test-PerfKindIsFlow $kinfo))
+    } else {
+        $clbScenarios.Enabled = $true
+        if (-not [object]::ReferenceEquals($script:AllScenarios, $wantList)) {
+            $script:AllScenarios = $wantList
+            Update-ScenarioList
+        }
     }
     if ($nonSsm) {
         # Since 2026-10-08 the non-SSM registry is a matrix too (owner: "i
         # want all status"): the ADD lands at OPEN and the push climbs from
         # there (setLoadToPlanned, tender, accept) to every applicable status.
         $lblStatusHint.Text = 'modify non-SSM: ADD lands at OPEN, pushed from there to every applicable status, gate, then MODIFY'
+        # That walk starts with setLoadToPlanned: the JSON status API's
+        # template, or - since 2026-11-02 (owner: "modify non ssm for asb
+        # queue is not working use the soap calls we use for modify") -
+        # the SOAP operation config.statusApi.operations.setLoadToPlanned
+        # names. A queue whose status API has neither would fail every
+        # case above OPEN by name (2026-10-13, run-20261013-144723: the box
+        # stood on the SOAP-side queue and 3 of 4 cases failed before
+        # anyone looked). Point the box at a queue whose status API can
+        # make the call when the current choice cannot - the same question
+        # Send-Payloads asks before its first ADD; the operator can still
+        # pick another queue by hand. With the SOAP name configured every
+        # queue can, and the box stays where the operator put it.
+        if ($script:ConfigOk -and $cboQueue.Enabled) {
+            $cur = Get-SelectedQueue
+            $able = @(Get-QueuesWithStatusApiOperation -Config $cfg -Operation 'setLoadToPlanned')
+            if ($able.Count -gt 0 -and $able -notcontains $cur) {
+                for ($i = 0; $i -lt $script:QueueChoices.Count; $i++) { if ($script:QueueChoices[$i].Name -eq $able[0]) { $cboQueue.SelectedIndex = $i } }
+                Write-UiLog "Queue box   : switched to $(Get-QueueLabel -Config $cfg -QueueName $able[0]) = $($able[0]) for Modify Non-SSM - its walk starts with setLoadToPlanned, which that queue's status API has and $cur's does not (a SOAP service plans a load only once config.statusApi.operations.setLoadToPlanned names the operation); $cur would fail every case above OPEN by name."
+            }
+        }
     }
     $btnRun.Text = 'Run ADD + Push Status'
-    if ($single) {
+    if ($perf) {
+        $btnRun.Text = 'Run Performance'
+        $kinfo = Get-SelectedPerfKind
+        if ($kinfo) {
+            $flow = 'ADDs, 40 s, each verified in the database, report'
+            if ($kinfo.MsgType -eq 'MODIFY') { $flow = 'NO ADD: existing shipments found in the database, report, gate, the messages, 40 s, report' }
+            $lblStatusHint.Text = "performance: N x $($kinfo.Label) - $flow"
+            # A kind that names ITS OWN queue (the Budex kinds, 2026-11-03:
+            # "only for these 4 thats PCS.WM.SCI.PAYLOAD" - the core's
+            # Queue): the box moves there; New-PerformanceRun refuses any
+            # other queue by name, so the operator sees it before the run.
+            if ($script:ConfigOk -and $cboQueue.Enabled -and $kinfo.PSObject.Properties['Queue'] -and "$($kinfo.Queue)" -ne '' -and (Get-SelectedQueue) -ne [string]$kinfo.Queue) {
+                for ($i = 0; $i -lt $script:QueueChoices.Count; $i++) { if ($script:QueueChoices[$i].Name -eq [string]$kinfo.Queue) { $cboQueue.SelectedIndex = $i } }
+                Write-UiLog "Queue box   : switched to $($kinfo.QueueLabel) = $($kinfo.Queue) for $($kinfo.Label) - the Budex kinds go to that queue only (config.performance.budex.queue)"
+            }
+        }
+    } elseif ($single) {
         $lblStatusHint.Text = 'single test mode: one scenario at this one status'
         # Single-select: keep only the first ticked row.
         $first = -1
@@ -781,6 +1089,8 @@ $modeChanged = {
 $rbFull.Add_CheckedChanged($modeChanged)
 $rbSingle.Add_CheckedChanged($modeChanged)
 $rbNonSsm.Add_CheckedChanged($modeChanged)
+$rbPerf.Add_CheckedChanged($modeChanged)
+$cboPerfKind.Add_SelectedIndexChanged({ if ($rbPerf.Checked) { & $modeChanged } })
 
 $clbScenarios.Add_ItemCheck({
     param($sender, $e)
@@ -795,8 +1105,24 @@ $clbScenarios.Add_ItemCheck({
 $chkVerified.Add_CheckedChanged({ Update-ModifyGate })
 
 $btnRun.Add_Click({
+    $perfKind = $null
+    if ($rbPerf.Checked) {
+        # Performance mode: the core picks the rows; the window supplies the
+        # kind, the count and the queue. A kind whose registry is off (the
+        # non-SSM one missing) is refused here, before any id is burned.
+        $perfKind = Get-SelectedPerfKind
+        if (-not $perfKind) { return }
+        if ($perfKind.RegistryKey -eq 'modifyNonSsm' -and $scenariosNonSsm.Count -eq 0) {
+            [System.Windows.Forms.MessageBox]::Show("$($perfKind.Label) needs the non-SSM registry, which is off (see the startup log).", 'Registry missing', 'OK', 'Warning') | Out-Null
+            return
+        }
+        if ($script:AllScenarios.Count -eq 0) {
+            [System.Windows.Forms.MessageBox]::Show("No row of the registry qualifies for $($perfKind.Label).", 'Nothing to send', 'OK', 'Warning') | Out-Null
+            return
+        }
+    }
     $ids = @(Get-SelectedScenarioIds)
-    if ($ids.Count -eq 0) {
+    if (-not $perfKind -and $ids.Count -eq 0) {
         [System.Windows.Forms.MessageBox]::Show('Tick at least one scenario first.', 'Nothing selected', 'OK', 'Warning') | Out-Null
         return
     }
@@ -810,6 +1136,7 @@ $btnRun.Add_Click({
     $chkVerified.Checked = $false
     $chkVerified.Enabled = $false
     $sync['AddDone'] = $false
+    $sync['PushPending'] = $false
     Hide-ManualSteps
     $txtLog.Clear()
 
@@ -820,6 +1147,36 @@ $btnRun.Add_Click({
     # Messages in the ADD phase = one per scenario-side.
     $script:PhaseTotal = 0
     $queue = Get-SelectedQueue
+    if ($perfKind) {
+        $count = [int]$nudPerfCount.Value
+        $isFlow = Test-PerfKindIsFlow $perfKind
+        $perfOnly = @()
+        if (-not $isFlow) {
+            # The ticked rows: an ADD kind cycles their ADDs, a MODIFY kind
+            # applies their MODIFYs to the existing shipments.
+            $perfOnly = $ids
+            if ($perfOnly.Count -eq 0) {
+                [System.Windows.Forms.MessageBox]::Show('Tick at least one row to cycle.', 'Nothing selected', 'OK', 'Warning') | Out-Null
+                return
+            }
+        }
+        Write-UiLog "Run $runId  -  PERFORMANCE $($perfKind.Label): $count shipment(s)"
+        Write-UiLog "Queue: $queue"
+        if ($isFlow) {
+            # An EDI or TU kind: the core's own description of the row (what
+            # is looked for, what is put in) - the window adds nothing.
+            Write-UiLog "Flow: $($perfKind.Description); verified; report; then the gate, the messages, timing.performanceSettleSeconds, report"
+        } elseif ($perfKind.MsgType -eq 'ADD') {
+            Write-UiLog "Rows cycled: $($perfOnly -join ', ')"
+            Write-UiLog 'Flow: ADDs, then timing.performanceSettleSeconds, each shipment verified in the database at its landing status (no status call), report; no MODIFY phase'
+        } else {
+            Write-UiLog "MODIFY(s) applied, cycled: $($perfOnly -join ', ')"
+            Write-UiLog "Flow: NO ADD - $count harness-made shipment(s) that exist in that queue's database at $(Get-PerformanceKindStatus -Config $cfg -KindInfo $perfKind) with a load, newest first; one MODIFY each; verified; report; then the gate, the MODIFYs, timing.performanceSettleSeconds, report"
+        }
+        Write-UiLog ''
+        Start-Work -Phase 'ADD' -RunId $runId -Only $perfOnly -StatusOverride '' -Queue $queue -PerfKind $perfKind.Kind -PerfCount $count
+        return
+    }
     $registry = ''
     if ($rbNonSsm.Checked) { $registry = $NonSsmScenarioCsv }
     Write-UiLog "Run $runId  -  $($ids.Count) scenario(s): $($ids -join ', ')"
@@ -833,6 +1190,22 @@ $btnRun.Add_Click({
 $btnModify.Add_Click({
     $runId = [string]$sync['RunId']
     if (-not $runId) { return }
+    if ($sync['PushPending']) {
+        # THE FIRST GATE (owner, 2026-10-30): go ahead with the status push.
+        # Nothing is re-sent; the sender finishes the settle wait still owed
+        # since the last setup message, pushes, and the Send MODIFY gate
+        # opens on completion.
+        $answer = [System.Windows.Forms.MessageBox]::Show(
+            "Push every case of run $runId to its operational status now?`r`n`r`nThe wait still owed since the last setup message runs first. A two-stop load found at OPEN is set to PLANNED first, then tendered as its case asks.",
+            'Push Status', 'YesNo', 'Question')
+        if ($answer -ne 'Yes') { return }
+        $script:PhaseTotal = 0
+        $chkVerified.Checked = $false
+        $chkVerified.Enabled = $false
+        Hide-ManualSteps
+        Start-Work -Phase 'PUSH' -RunId $runId -Only @() -StatusOverride ''
+        return
+    }
     $answer = [System.Windows.Forms.MessageBox]::Show(
         "Send the MODIFY messages for run $runId?`r`n`r`nScenarios that never reached their required status will be skipped.",
         'Send MODIFY', 'YesNo', 'Question')
@@ -907,7 +1280,11 @@ $form.Add_Shown({
 
     Update-ScenarioList
     Write-UiLog "Environment : $($cfg.mq.queueManager)  $($cfg.mq.host):$($cfg.mq.port)  $($cfg.mq.channel)"
-    Write-UiLog "Queues      : $(@($script:QueueChoices | ForEach-Object { '{0} = {1}' -f $_.Label, $_.Name }) -join ', ')  -  pick one in the Queue box; the run goes there"
+    Write-UiLog "Queues      : $(@($script:QueueChoices | ForEach-Object { if ($_.Profile) { '{0} = {1} [{2}]' -f $_.Label, $_.Name, $_.Profile } else { '{0} = {1}' -f $_.Label, $_.Name } }) -join ', ')  -  pick one in the Queue box; the run goes there"
+    $profiled = @($script:QueueChoices | Where-Object { $_.Profile })
+    if ($profiled.Count -gt 0) {
+        Write-UiLog "Profiles    : $(@($profiled | ForEach-Object { '[{0}] on {1} ({2})' -f $_.Profile, $_.Label, $_.Name }) -join ', ')  -  the queue's TMS database, status API and waits (config routing.queueProfiles; tools\Swap-WmAsbQueues.ps1 moves it between WM and ASB)"
+    }
     Write-UiLog "Database    : $($cfg.database.user)@$($cfg.database.host):$($cfg.database.port)/$($cfg.database.serviceName)"
     Write-UiLog "Scenarios   : $($scenarios.Count) enabled in $ScenarioCsv"
     if ($scenariosNonSsm.Count -gt 0) {
@@ -916,6 +1293,21 @@ $form.Add_Shown({
     } elseif ($script:NonSsmNote) {
         Write-UiLog "Non-SSM     : $($script:NonSsmNote)"
     }
+    # Performance mode (2026-10-14): which rows of each registry qualify
+    # for each kind - the core's verdict, so the operator sees the cut
+    # before picking a count.
+    $perfParts = @()
+    foreach ($pk in $script:PerfKinds) {
+        if (Test-PerfKindIsFlow $pk) {
+            $to = 'shipments at ' + $pk.Status
+            if ($pk.PSObject.Properties['Target'] -and "$($pk.Target)" -ne '') { $to = [string]$pk.Target }
+            $perfParts += ('{0} ({1})' -f $pk.Label, $to); continue
+        }
+        $n = @(Get-PerformanceEligibleScenarios -Scenarios (Get-PerfSourceScenarios $pk) -Kind $pk.Kind -Config $cfg -HarnessRoot $RepoRoot | Where-Object { $_.Eligible }).Count
+        if ($pk.MsgType -eq 'ADD') { $perfParts += ('{0} ({1} row(s))' -f $pk.Label, $n) }
+        else { $perfParts += ('{0} (existing shipments at {1}, {2} MODIFY(s))' -f $pk.Label, (Get-PerformanceKindStatus -Config $cfg -KindInfo $pk), $n) }
+    }
+    Write-UiLog "Performance : $($perfParts -join ', ') - N shipments of one kind; ADD kinds send ADDs, the others go to shipments that already exist in the queue's database; $(Get-PerformanceSettleSeconds -Config $cfg -Manifest @([pscustomobject]@{ RunKind = 'PERFORMANCE' }))s after the ADDs and after the MODIFYs (timing.performanceSettleSeconds), same gate"
     Write-UiLog ''
 
     # Credentials: prompt at startup only when they are not already
@@ -954,16 +1346,24 @@ $form.Add_Shown({
         # queue's APIM JSON endpoint since 2026-10-05) has its own secret;
         # say up front whether THAT one resolves, because Send-Payloads
         # stops before the first ADD when it does not.
+        # An entry is keyed by a queue name or by a PROFILE name
+        # (routing.queueProfiles, 2026-10-13); either way the line names
+        # the QUEUE(s) it applies to, so the operator sees which side of
+        # the Queue box has the JSON API today.
         $bqp = $cfg.statusApi.PSObject.Properties['byQueue']
         if ($bqp -and $bqp.Value) {
             foreach ($qe in @($bqp.Value.PSObject.Properties | Where-Object { $_.Name -notlike '_*' })) {
-                if (-not (Test-QueueSectionOverride -Config $cfg -Queue $qe.Name -Section 'statusApi')) { continue }
-                $sq = Get-StatusApiSettings -Config (Resolve-HarnessConfigForQueue -Config $cfg -Queue $qe.Name)
-                if (Test-StatusApiTokenAvailable -Settings $sq) {
-                    Write-UiLog "Status API ($($qe.Name)): $($sq.Environment) [$($sq.Protocol)] - secret resolved (env or Credential Manager '$($sq.CredentialTarget)')."
-                } else {
-                    Write-UiLog "Status API ($($qe.Name)): $($sq.Environment) [$($sq.Protocol)] - secret NOT resolvable; a run on this queue will stop before its first ADD. Set it with:"
-                    Write-UiLog "  cmdkey /generic:$($sq.CredentialTarget) /user:api /pass"
+                foreach ($qn in @(Get-QueuesForRuleKey -Config $cfg -Key $qe.Name)) {
+                    if (-not (Test-QueueSectionOverride -Config $cfg -Queue $qn -Section 'statusApi')) { continue }
+                    $sq = Get-StatusApiSettings -Config (Resolve-HarnessConfigForQueue -Config $cfg -Queue $qn)
+                    $who = $qn
+                    if ([string]$qe.Name -ne $qn) { $who = ('{0} = {1} [{2}]' -f (Get-QueueLabel -Config $cfg -QueueName $qn), $qn, [string]$qe.Name) }
+                    if (Test-StatusApiTokenAvailable -Settings $sq) {
+                        Write-UiLog "Status API ($who): $($sq.Environment) [$($sq.Protocol)] - secret resolved (env or Credential Manager '$($sq.CredentialTarget)')."
+                    } else {
+                        Write-UiLog "Status API ($who): $($sq.Environment) [$($sq.Protocol)] - secret NOT resolvable; a run on this queue will stop before its first ADD. Set it with:"
+                        Write-UiLog "  cmdkey /generic:$($sq.CredentialTarget) /user:api /pass"
+                    }
                 }
             }
         }

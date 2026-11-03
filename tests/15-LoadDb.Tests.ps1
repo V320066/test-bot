@@ -443,7 +443,7 @@ It 'the four facts ride on status-results.csv, status-after-modify.csv and the r
     Assert-True ($HarnessStatusResultColumns -contains 'Changes') 'status-results has Changes'
     Assert-True ($HarnessAfterModifyColumns -contains 'Changes') 'status-after-modify has Changes'
     $t = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
-    Assert-Equal 2 ([regex]::Matches($t, 'Read-LoadFacts -ShipmentNumber')).Count 'once after the push, once after the MODIFYs'
+    Assert-Equal 3 ([regex]::Matches($t, 'Read-LoadFacts -ShipmentNumber')).Count 'once after the push, once after the MODIFYs - and once at the stop before the push (the check list, 2026-10-30)'
     Assert-Match $t 'CarrierAfterAdd = \$facts\.Carrier' 'after the push -> the regression CSV'
     Assert-Match $t 'LegsAfterModify = \$facts\.Legs' 'after the MODIFYs -> the regression CSV'
     Assert-Match $t 'FactsReader = \$readers\.FactsReader' 'the readers come from the same New-LoadDbReaders set'
@@ -534,11 +534,13 @@ It 'the setup round is sent AFTER the ADD settle wait and gets its own settle be
     # MODIFY2 ...) with timing.setupGapSeconds between rounds.
     Assert-Match $t 'before sending \$\(\$setupRound\.Kind\)' 'a wait between setup rounds'
     Assert-True ($t -notmatch 'foreach \(\$row in \$addPhase\)') 'the ADD phase no longer interleaves setups with ADDs'
-    Assert-Match $t "\`$settleFor = \`$setupsSentNow\.Count; \`$settleWhat = 'setup message\(s\)'" 'the wait before the pushes follows the setup round when there was one'
+    # Since 2026-10-30 the basis is $settleSetups / $settleAdds: this process's messages, or - in the push stage after the pre-push stop - the run's from runlog.csv.
+    Assert-Match $t "\`$settleFor = \`$settleSetups\.Count; \`$settleWhat = 'setup message\(s\)'" 'the wait before the pushes follows the setup round when there was one'
+    Assert-Match $t '\$settleAdds = @\(\$addsSentNow\); \$settleSetups = @\(\$setupsSentNow\)' 'what this process sent, first'
     # 2026-09-30: the single-test 60 s must NOT shorten the wait after a
     # setup round - five DD single tests pushed a minute after the stop
     # message and found one leg. The override is guarded by "no setup sent".
-    Assert-Match $t 'if \(\$setupsSentNow\.Count -eq 0\) \{\s*\$oneCase = Get-SingleTestSettleSeconds' 'the single-test settle applies only when no setup message went out; after a setup round the four minutes stand'
+    Assert-Match $t 'if \(\$settleSetups\.Count -eq 0\) \{\s*\$oneCase = Get-SingleTestSettleSeconds' 'the single-test settle applies only when no setup message went out; after a setup round the four minutes stand'
 }
 
 # ---------------------------------------------------------------- pre-flight on the TMS side
@@ -735,7 +737,7 @@ It 'an all-setup case (every MODIFY sent before the push) joins the status-after
     # no wait when nothing was sent in the MODIFY phase: their messages went out before the push
     Assert-Match $t 'if \(\$closedInModifyPhase -eq 0\) \{[\s\S]{0,200}\$settle = 0' 'no after-last-MODIFY settle for a run of all-setup cases alone'
     # the waits themselves are untouched by this
-    Assert-Equal 260 ([int]$script:Cfg.timing.afterLastModifySettleSeconds) 'afterLastModifySettleSeconds unchanged'
+    Assert-Equal 100 ([int]$script:Cfg.timing.afterLastModifySettleSeconds) 'afterLastModifySettleSeconds as shipped (100 since 2026-10-15; 260 before)'
     Assert-Equal 240 ([int]$script:Cfg.timing.setupSettleSeconds) 'setupSettleSeconds unchanged'
 }
 
@@ -743,7 +745,7 @@ It 'an all-setup case (every MODIFY sent before the push) joins the status-after
 It 'Send-Payloads prints the manual-step banner at the end of the ADD phase - where the UI stops - for every matching case' {
     $t = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
     Assert-Match $t 'Get-ManualSteps -Config \$cfg -Cases \$gateCases' 'the config rule against the run''s ADD cases'
-    Assert-Match $t 'if \(-not \$cancelled -and -not \$DryRun -and \$adds\.Count -gt 0\) \{[\s\S]{0,1600}Get-ManualSteps' 'after the pushes, only when ADDs went out (single test and matrix alike), never in a dry run'
+    Assert-Match $t 'if \(-not \$cancelled -and -not \$DryRun -and -not \$script:stoppedBeforePush -and \$adds\.Count -gt 0\) \{[\s\S]{0,1600}Get-ManualSteps -Config \$cfg -Cases \$gateCases -Stage ''afterStatusPush''' 'after the pushes, only when ADDs went out (single test and matrix alike), never in a dry run, never when this process stopped before the push (2026-10-30)'
     Assert-Match $t '\$loadIds\[\[string\]\$sr\.LegacyShipNum\] = \$id' 'load ids from status-results.csv, this process''s pushes included'
     Assert-Match $t 'Format-ManualStepBanner -Steps \$manual\)\) \{ Write-Host \$line -ForegroundColor Yellow -BackgroundColor DarkRed \}' 'highlighted: yellow on dark red'
     # and it comes BEFORE the MODIFY phase
@@ -778,7 +780,7 @@ It 'a sqlserver load section needs no driver jar or JVM: settings, connection st
     # The WM route's TMS (owner, 2026-09-30: Azure SQL, SQL Server
     # authentication). Settings: type, DatabaseName, an identifier URL, no jar.
     $cfg = New-LoadCfg
-    $r = Resolve-HarnessConfigForQueue -Config $cfg -Queue 'PCS.WM.I2.PAYLOAD'
+    $r = Resolve-HarnessConfigForQueue -Config $cfg -Queue (Get-AzureQueuePair).Azure   # whichever WM-side queue carries AZURE_TMS today (2026-10-13)
     $w = Get-LoadDbSettings -Config $r
     Assert-Equal 'sqlserver' $w.Type
     Assert-Equal 'bg18ts2tmdb' $w.DatabaseName

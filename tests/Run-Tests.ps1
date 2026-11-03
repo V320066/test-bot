@@ -89,6 +89,7 @@ function New-TestConfig {
     if ($cfg.timing.PSObject.Properties['addSettleMinimumByQueue']) { $cfg.timing.addSettleMinimumByQueue = [pscustomobject]@{} }
     if ($cfg.timing.PSObject.Properties['modifySettleMinimumByQueue']) { $cfg.timing.modifySettleMinimumByQueue = [pscustomobject]@{} }
     if ($cfg.timing.PSObject.Properties['regressionMinimumSeconds']) { $cfg.timing.regressionMinimumSeconds = 0 }
+    if ($cfg.timing.PSObject.Properties['modifyRegressionMinimumSeconds']) { $cfg.timing.modifyRegressionMinimumSeconds = 0 }
     if ($cfg.PSObject.Properties['statusApi'] -and $cfg.statusApi.PSObject.Properties['pushGapSeconds']) { $cfg.statusApi.pushGapSeconds = 0 }
     if ($cfg.PSObject.Properties['loadDatabase']) { $cfg.loadDatabase.host = '' }
     # A byQueue entry with a host (the WM queue's Azure SQL TMS since
@@ -161,7 +162,28 @@ function Assert-Throws {
     if ($Pattern -and ($err -notmatch $Pattern)) { throw "exception [$err] did not match '$Pattern'. $Msg" }
 }
 
-# Shared accessor used across test files.
+# Shared accessors used across test files.
+function Get-AzureQueuePair {
+    # The two WM-side queues of the shipped config, by LABEL (WM / ASB), and
+    # which of them carries the Azure profile AZURE_TMS TODAY
+    # (routing.queueProfiles, 2026-10-13). The routes get interchanged on
+    # the queue manager, so no test pins WHICH queue by name: everything
+    # Azure-side is asserted on .Azure and the shipped Oracle / SOAP
+    # behaviour on .Other, whichever way round config.json stands.
+    $cfg = Get-Content -Path (Join-Path $script:RepoRoot 'config.json') -Raw | ConvertFrom-Json
+    $wm = ''; $asb = ''
+    foreach ($p in $cfg.routing.queueLabels.PSObject.Properties) {
+        if ([string]$p.Value -eq 'WM')  { $wm  = [string]$p.Name }
+        if ([string]$p.Value -eq 'ASB') { $asb = [string]$p.Name }
+    }
+    if (-not $wm -or -not $asb) { throw 'config.json routing.queueLabels must label a WM and an ASB queue' }
+    $carriers = @(Get-QueuesForRuleKey -Config $cfg -Key 'AZURE_TMS' | Where-Object { $_ -eq $wm -or $_ -eq $asb })
+    if ($carriers.Count -ne 1) { throw "exactly one of $wm / $asb must carry AZURE_TMS in routing.queueProfiles - found [$($carriers -join ',')]" }
+    $azure = [string]$carriers[0]
+    $other = $wm; if ($azure -eq $wm) { $other = $asb }
+    return [pscustomobject]@{ Profile = 'AZURE_TMS'; Azure = $azure; Other = $other; Wm = $wm; Asb = $asb }
+}
+
 function Get-RunManifest {
     param([string]$RunDirPath)
     return @(Import-Csv -Path (Join-Path $RunDirPath 'manifest.csv'))

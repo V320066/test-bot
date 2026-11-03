@@ -102,12 +102,36 @@ the readers up from config.
 
 ### c3. The WM queue's own TMS - PCS.WM.I2.PAYLOAD lands in Azure SQL
 
-Loads sent to `PCS.WM.I2.PAYLOAD` are processed by a DIFFERENT TMS from the
-Oracle instance in step c2: an Azure SQL Database (SQL Server,
+**Which queue feeds the Azure TMS changes** - the routes behind
+`PCS.WM.I2.PAYLOAD` (WM) and `PCS.WM.I2.PAYLOAD_ASB` (ASB) get interchanged
+on the queue manager. The Azure rule set (this database, the JSON status
+API below, the Azure waits) is the profile `AZURE_TMS` in `config.json`,
+and `routing.queueProfiles` says which queue carries it (since 2026-10-12:
+`PCS.WM.I2.PAYLOAD_ASB`). When it flips again, ONE command moves every
+property at once and prints what each queue now resolves to:
+
+```powershell
+.\tools\Swap-WmAsbQueues.ps1 -Show        # where is AZURE_TMS right now?
+.\tools\Swap-WmAsbQueues.ps1              # toggle WM <-> ASB
+.\tools\Swap-WmAsbQueues.ps1 -Queue ASB   # or name the side (idempotent)
+```
+
+The Queue box in the UI shows the profile in brackets on the queue that has
+it. Never swap the names or labels in config.json by hand: the Queue box
+then lies (2026-10-13). **Modify Non-SSM needs the queue that carries the
+profile** (its walk starts at OPEN with `setLoadToPlanned`, a JSON-only
+call): the UI moves the Queue box there by itself in that mode, and a run
+aimed at the other queue is refused at Generate - no id allocated, no
+payload written - and again at Send before its first ADD, each time with
+the reason and the `-Queue` to use. SSM regression works on either queue, but its loads land
+in that queue's TMS - the Oracle one on the SOAP side.
+
+Loads sent to the queue carrying `AZURE_TMS` are processed by a DIFFERENT
+TMS from the Oracle instance in step c2: an Azure SQL Database (SQL Server,
 `bg18ts2tmdb`, read-only login `hu_ro_tmuser`, SQL Server authentication).
 Proved 2026-09-30: WM single tests failed every status push with "no load
 id found" while the loads sat in that database with load ids and status
-305. `config.json loadDatabase.byQueue."PCS.WM.I2.PAYLOAD"` names it, and
+305. `config.json loadDatabase.byQueue.AZURE_TMS` names it, and
 everything that knows the run's queue reads it instead of the Oracle TMS:
 `Send-Payloads` (load ids, status polls, load facts, one connection per
 run), `Verify-Ids` (the TMS side, per id's queue), `Probe-LoadDb -Queue`.
@@ -126,8 +150,9 @@ columns are inherited unchanged.
 
 **The status API of THAT TMS is JSON** (owner, 2026-10-05): the non-prod
 Azure APIM `transportLoadUpdates` endpoint, under
-`statusApi.byQueue."PCS.WM.I2.PAYLOAD"` with `protocol: json` and the
-owner's request templates. It needs ONE secret outside the file, the APIM
+`statusApi.byQueue.AZURE_TMS` with `protocol: json` and the
+owner's request templates (the `-Queue` examples below name the queue
+carrying the profile today; `-Show` above tells you which). It needs ONE secret outside the file, the APIM
 subscription key, stored once (never pasted into chat or a file):
 
 ```powershell
@@ -179,7 +204,11 @@ queue with its own message store - none is known for WM today.
 .\Test-Payload.ps1  -RunId <RunId>                   # REQUIRED - proves the payloads
 .\Verify-Ids.ps1    -Mode PreFlight -RunId <RunId>   # REQUIRED - ids absent in PCS AND TMS; Send-Payloads refuses ADDs without it
 .\Send-Payloads.ps1 -RunId <RunId> -DryRun           # walk it first
-.\Send-Payloads.ps1 -RunId <RunId> -MsgTypes ADD     # all ADDs, settle, push every case; writes results\<date-time>.csv
+.\Send-Payloads.ps1 -RunId <RunId> -MsgTypes ADD     # all ADDs, the setup round (DD second stops), then it STOPS: out\<RunId>\check-before-push.csv
+#   ...the stop before the push (2026-10-30): check the list (ship id, load id, status TMS holds, stops, legs); PDRY rows:
+#      set carrier SCDS / service P-DRY in TMS NOW (the loads are PLANNED). Then say go ahead:
+.\Send-Payloads.ps1 -RunId <RunId> -MsgTypes ADD -Resume   # the push stage: finishes the settle wait owed since the last setup message, pushes every
+#                                                          # case (a two-stop load found at OPEN is set to PLANNED first), writes results\<date-time>.csv
 #   ...check the CSV (shipment id, load id, status after ADD, status reached), then:
 .\Send-Payloads.ps1 -RunId <RunId> -MsgTypes MODIFY,MODIFY2 -Resume   # all MODIFYs, settle, status after MODIFY into the same CSV
 .\Verify-Ids.ps1    -Mode PostRun  -RunId <RunId>    # ADDed ids must now be shipments in TMS (the PCS log does not see the WM route)
@@ -188,11 +217,17 @@ queue with its own message store - none is known for WM today.
 ```
 
 Or the same through `ui\Start-Harness.cmd`, Regression mode: pick the queue
-side in the **Queue** box (LA = legacy WebMethods, WM = Azure Logic Apps,
-ASB = `PCS.WM.I2.PAYLOAD_ASB`, the Azure Service Bus route; the banner
-follows it; headless equivalent `Generate-Payloads -Queue WM`), Send ADD, read
-the CSV, tick, Send MODIFY. The `PassFail` column in the CSV is yours; the
-harness never writes it and keeps whatever you type when it updates the file.
+side in the **Queue** box (LA = legacy WebMethods, WM = `PCS.WM.I2.PAYLOAD`,
+ASB = `PCS.WM.I2.PAYLOAD_ASB`; the row with `[AZURE_TMS]` after it is the
+queue that feeds the Azure TMS today - see section c3 when the queue
+manager flips the two; the banner follows the choice; headless equivalent
+`Generate-Payloads -Queue WM`), Run ADD + Push Status, and then TWO gates
+(since 2026-10-30): the window stops after the setup messages with the
+check list in the log - check the loads in TMS (two stops; the PDRY
+carrier / service change, while they are PLANNED), tick, **Push Status**;
+then read the CSV, tick, **Send MODIFY**. A single test has only the
+second gate. The `PassFail` column in the CSV is yours; the harness never
+writes it and keeps whatever you type when it updates the file.
 
 ### Modify Non-SSM (the WRS / WMS families, 2026-10-06)
 
@@ -207,8 +242,8 @@ The carrier is read from the load once it is PLANNED; a load that
 `setLoadToPlanned` leaves without one fails its TENDER_ACCEPTED case by
 name at PLANNED (nothing tendered). After the last MODIFY a non-SSM run
 waits 250 s (`timing.afterLastModifySettleByFamily`, owner 2026-10-08)
-before the status read, then PostRun and the report follow; the WM
-queue's 150 s is for SSM runs.
+before the status read, then PostRun and the report follow; the 100 s
+after the last MODIFY (since 2026-10-15, WM and ASB alike) is for SSM runs.
 
 ```powershell
 # regenerate the registry from a COPY of the workbook (the owner keeps it open);
@@ -233,6 +268,92 @@ The mode is off (with the reason in the startup log) when the registry
 file is missing. A single non-SSM case at one status is headless only:
 `Generate-Payloads -ScenarioCsv scenarios-nonssm.csv -Only <id> -Statuses
 <status>`.
+
+### Performance (N shipments of one kind, 2026-10-14)
+
+A performance run sends N messages of ONE kind. The waits are
+`timing.performanceSettleSeconds` (40 s since 2026-10-28, 120 before) after
+the ADDs and after the MODIFYs, and the report is the usual one (status, load id, carrier,
+service, legs, changes).
+
+- **ADD SSM / ADD non-SSM**: N ADDs cut from the registry (only rows that
+  need exactly one ADD and no setup message; tick which rows to cycle).
+  Each shipment is verified in the TMS database of the queue you chose at
+  the status its ADD lands at (SSM PLANNED, WRS / WMS OPEN), no status
+  API call. No MODIFY phase.
+- **MODIFY SSM / MODIFY non-SSM: no ADD is sent.** The harness takes N
+  shipments it created earlier that EXIST in that queue's database with a
+  load at the kind's status (SSM PLANNED, non-SSM OPEN;
+  `config.performance.kinds`), newest first, and gives each ONE MODIFY:
+  the shipment's own record plus the change of the MODIFY scenario(s) you
+  tick (tick S01 alone for a non-alc change on every shipment). Too few
+  such shipments = the run refuses by name, with how many are at which
+  status - send ADDs first (the ADD kind) or lower the count.
+- **EDI 214 / EDI 990** (the EDI sheet, `scenarios-edi.csv`; since
+  2026-10-28 one kind per flow - EDI 214 = the 214 A and 214 AA payloads,
+  EDI 990 = the 990 D and 990 A payloads): no ADD. N shipments found in
+  that queue's database at the flow's status (IN_TRANSIT 335 for the
+  214s, TENDERED for the 990s) with a carrier - any shipment with an
+  SSM-shaped key - dealt over the kind's payloads in turn, so each
+  payload goes to an equal share of the shipments and the messages
+  alternate; each message is its payload with the shipment number and
+  the carrier code put in (the elements the sheet lists for that row),
+  nothing else changed.
+- **TU Tenderupdate / TU Picked / TU Download / TU closed** (the TU
+  sheet, `scenarios-tu.csv`, 2026-10-21): no ADD. N shipments the harness
+  created earlier that exist in that queue's database at the row's
+  status - the tender update at TENDERED, the other three at
+  TENDER_ACCEPTED (so they come from regression runs, not from ADD
+  kinds); the row's message with the shipment number, the load's own
+  carrier (the tender update) and the dates moved a week ahead put in,
+  nothing else changed. Scaled is on the sheet but switched off.
+- **Budex Accept/Decline / Budex Other / Budex GetAvailable / Budex
+  GetLocDetails** (the Budex sheet, `scenarios-budex.csv`, 2026-11-03):
+  no ADD. The first three take N shipments found in that queue's database
+  with a carrier, spread equally over TENDERED / IN_TRANSIT /
+  TENDER_ACCEPTED, dealt over the kind's payloads in turn (Accept +
+  Decline; ArrivalTSPUpd + SET + TSPUpd + ShipTSP); each message is its
+  payload with the load id and carrier put in (GetAvailable: the shipment
+  number, carrier, the status as Tendered / In Transit / Accepted and the
+  load's own start / end dates). GetLocDetails sends N requests cycling
+  over GRAN / LA / STL / OHCO / FCL / BLDV equally - no shipment, no
+  database, nothing to read afterwards. **All four go to the SCI queue,
+  `PCS.WM.SCI.PAYLOAD`, only**: the Queue box moves there when you pick a
+  Budex kind, and a run aimed anywhere else is refused by name.
+
+In the window: **Performance**, pick the kind in `Perf kind:`, the number
+in `shipments:`, the queue in the Queue box, tick the rows (ADD: which
+ADDs to cycle; MODIFY: which changes to apply), **Run Performance**. An
+ADD kind sends its ADDs and writes the report. A MODIFY, EDI or TU kind
+sends NOTHING at that point: the log lists the shipments it found (ship,
+load id, status, carrier - also `out\<RunId>\existing-shipments.csv`),
+check them in TMS if you like, tick the box, **Send MODIFY** sends the
+messages, waits 40 s, reads the status after and writes the report.
+
+Headless (one entry point builds; the usual scripts send):
+
+```
+.\New-PerformanceRun.ps1 -Kind MODIFY_SSM -Count 45 -Queue WM -Only S01_NON_ALC   # -Report: what the database holds, nothing written
+.\Test-Payload.ps1  -RunId <RunId>
+.\Send-Payloads.ps1 -RunId <RunId> -MsgTypes MODIFY            # MODIFY and EDI kinds: the messages, 40 s, status read, report
+.\Publish-RunReport.ps1 -RunId <RunId>
+
+.\New-PerformanceRun.ps1 -Kind ADD_SSM -Count 50 -Queue WM           # an ADD kind, then:
+.\Test-Payload.ps1  -RunId <RunId>
+.\Verify-Ids.ps1    -Mode PreFlight -RunId <RunId>
+.\Send-Payloads.ps1 -RunId <RunId> -MsgTypes ADD               # ADDs, 40 s, verified in the database, report
+
+.\tools\Import-EdiSheet.ps1 -OutPath scenarios-edi.csv -Force       # after changing the EDI sheet
+
+.\New-PerformanceRun.ps1 -Kind TU_PICKED -Count 20 -Queue WM -Report  # what the database holds for a TU kind, nothing written
+.\New-PerformanceRun.ps1 -Kind TU_TENDERUPDATE -Count 20 -Queue WM    # then Test-Payload, Send-Payloads -MsgTypes MODIFY as above
+.\tools\Import-TuSheet.ps1 -OutPath scenarios-tu.csv -Force         # after changing the TU sheet
+
+.\New-PerformanceRun.ps1 -Kind BUDEX_ACCEPT_DECLINE -Report               # what the Azure database holds for a Budex kind, nothing written (the SCI queue is implied)
+.\New-PerformanceRun.ps1 -Kind BUDEX_OTHER -Count 20                      # then Test-Payload, Send-Payloads -MsgTypes MODIFY as above
+.\New-PerformanceRun.ps1 -Kind BUDEX_GETLOCDETAIL -Count 12               # the location requests - no database needed
+.\tools\Import-BudexSheet.ps1 -OutPath scenarios-budex.csv -Force       # after changing the Budex sheet
+```
 
 ### Never reusing a shipment id
 
