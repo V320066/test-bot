@@ -172,12 +172,12 @@ It 'the shipped config: the labels are the queue manager''s names, exactly one W
     $otApi = Get-StatusApiSettings -Config $ot
     Assert-Equal 'soap' $otApi.Protocol 'TS1 SOAP'
     Assert-Equal 5 ([int]$otApi.PushGapSeconds) 'the shipped 5 s'
-    # The waits: 140 / 100 / 100 on the carrier (the MODIFY ones 100 since 2026-10-15), nothing on the other.
+    # The waits: 95 / 100 / 100 on the carrier (the ADD one 95 since 2026-11-05, the MODIFY ones 100 since 2026-10-15), nothing on the other.
     $t = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
     foreach ($name in 'Get-QueueSettleFloor', 'Get-AddSettleFloor', 'Get-ModifySettleFloor') {
         $m = [regex]::Match($t, "(?ms)^function $name \{.*?^\}"); Invoke-Expression $m.Value
     }
-    Assert-Equal 140 ([int](Get-AddSettleFloor -Queues @($pair.Azure)).Seconds) 'after the ADDs'
+    Assert-Equal 95 ([int](Get-AddSettleFloor -Queues @($pair.Azure)).Seconds) 'after the ADDs'
     Assert-Equal 100 ([int](Get-ModifySettleFloor -Queues @($pair.Azure)).Seconds) 'after a MODIFY'
     Assert-Equal 100 ([int](Get-QueueSettleFloor -Key 'afterLastModifySettleByQueue' -Queues @($pair.Azure)).Seconds) 'after the last MODIFY'
     Assert-Equal 0 ([int](Get-AddSettleFloor -Queues @($pair.Other)).Seconds) 'the other: ordinary waits'
@@ -224,7 +224,7 @@ It 'tools/Swap-WmAsbQueues.ps1 moves AZURE_TMS between WM and ASB by editing the
     $t = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
     foreach ($name in 'Get-QueueSettleFloor', 'Get-AddSettleFloor') { $m = [regex]::Match($t, "(?ms)^function $name \{.*?^\}"); Invoke-Expression $m.Value }
     $cfg = $cfgA
-    Assert-Equal 140 ([int](Get-AddSettleFloor -Queues @($pair.Other)).Seconds) 'the waits moved too'
+    Assert-Equal 95 ([int](Get-AddSettleFloor -Queues @($pair.Other)).Seconds) 'the waits moved too'
     Assert-Equal 0 ([int](Get-AddSettleFloor -Queues @($pair.Azure)).Seconds)
     # -Queue is explicit and idempotent; a label or a full name.
     $out = @(& $tool -ConfigPath $copy -Queue (Get-QueueLabel -Config $cfgA -QueueName $pair.Other) 6>&1 | ForEach-Object { "$_" })

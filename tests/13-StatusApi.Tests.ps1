@@ -785,7 +785,7 @@ It 'the shipped config says Do not Auto-Accept, the settings loader reads it, an
 }
 
 # ---------------------------------------------------------------- the per-queue minimum after the ADDs (owner, 2026-09-30)
-It 'an ADD to the queue carrying AZURE_TMS gets at least 140 s before any push - single test and matrix alike, never less, never lowering anything' {
+It 'an ADD to the queue carrying AZURE_TMS gets at least 95 s before any push (140 until 2026-11-05) - single test and matrix alike, never less, never lowering anything' {
     # Owner, 2026-09-30: "when in PCS.WM.I2.PAYLOAD after ADD we need to
     # have 160 secs wait even in single test, this is the minimum" - then,
     # later that day: "after add for wm queue can u increase wait time in
@@ -793,7 +793,7 @@ It 'an ADD to the queue carrying AZURE_TMS gets at least 140 s before any push -
     # add u will need to keep it to 300 secs", then "actually make it 400 secs", then, after raising the Azure
     # ingestion's capacity: "you can now decrease it to 200 secs", then "actually make it 140 secs".
     $min = $script:Cfg.timing.addSettleMinimumByQueue
-    Assert-Equal 140 ([int]$min.'AZURE_TMS') 'config.json: 140 s on the Azure profile, keyed AZURE_TMS since 2026-10-13 (160 then 180 on 2026-09-30; 300, 400, 200 earlier on 2026-10-05)'
+    Assert-Equal 95 ([int]$min.'AZURE_TMS') 'config.json: 95 s on the Azure profile since 2026-11-05 (owner: "reduce time in single test from 140 secs to 95 secs and regression testing"; 140 from 2026-10-05, keyed AZURE_TMS since 2026-10-13; 160 then 180 on 2026-09-30; 300, 400, 200 earlier on 2026-10-05)'
     Assert-True (-not $min.PSObject.Properties[$script:AzureQueue] -and -not $min.PSObject.Properties[$script:OtherQueue]) 'no WM-side queue NAME is listed - the profile is, and routing.queueProfiles says which queue carries it; the other keeps the ordinary waits'
     Assert-True (-not $min.PSObject.Properties['PCS.LA.I2.PAYLOAD']) 'nor LA'
     # The function, lifted from Send-Payloads and run against the shipped config.
@@ -805,21 +805,53 @@ It 'an ADD to the queue carrying AZURE_TMS gets at least 140 s before any push -
     }
     $cfg = $script:Cfg
     $f = Get-AddSettleFloor -Queues @($script:AzureQueue)
-    Assert-Equal 140 ([int]$f.Seconds) 'WM: 140'
+    Assert-Equal 95 ([int]$f.Seconds) 'the Azure queue: 95'
     Assert-Equal $script:AzureQueue $f.Queue 'and says which queue'
-    Assert-Equal 140 ([int](Get-AddSettleFloor -Queues @($script:AzureQueue.ToLower())).Seconds) 'exact name, case-insensitive'
+    Assert-Equal 95 ([int](Get-AddSettleFloor -Queues @($script:AzureQueue.ToLower())).Seconds) 'exact name, case-insensitive'
     Assert-Equal 0 ([int](Get-AddSettleFloor -Queues @($script:OtherQueue)).Seconds) 'ASB: no minimum (a different queue)'
     Assert-Equal 0 ([int](Get-AddSettleFloor -Queues @('PCS.LA.I2.PAYLOAD')).Seconds) 'LA: none'
-    Assert-Equal 140 ([int](Get-AddSettleFloor -Queues @($script:OtherQueue, $script:AzureQueue)).Seconds) 'a mixed run takes the largest minimum'
+    Assert-Equal 95 ([int](Get-AddSettleFloor -Queues @($script:OtherQueue, $script:AzureQueue)).Seconds) 'a mixed run takes the largest minimum'
     Assert-Equal 0 ([int](Get-AddSettleFloor -Queues @()).Seconds) 'no ADDs, no minimum'
     $cfg = [pscustomobject]@{ timing = [pscustomobject]@{ addSettleSeconds = 120 } }
     Assert-Equal 0 ([int](Get-AddSettleFloor -Queues @($script:AzureQueue)).Seconds) 'no addSettleMinimumByQueue block: nothing raised'
     # Applied LAST at the ADD settle, after the single-test replacement, and only ever raising.
-    Assert-Match $t 'if \(\$oneCase -ge 0\) \{ \$settle = \$oneCase; \$settleKey = ''timing\.singleTestSettleSeconds - this run is a single test case'' \}\s+\}\s+#[\s\S]{0,2000}\$floor = Get-AddSettleFloor -Queues @\(\$settleAdds \| ForEach-Object \{ \[string\]\$_\.Queue \}\)\s+if \(\$floor\.Seconds -gt \$settle\) \{' 'the minimum is applied after the single-test 60 s and only when it is larger'
+    Assert-Match $t 'if \(\$oneCase -ge 0\) \{ \$settle = \$oneCase; \$settleKey = ''timing\.singleTestSettleSeconds - this run is a single test case'' \}\s+\}\s+#[\s\S]{0,3000}\$floor = Get-AddSettleFloor -Queues @\(\$settleAdds \| ForEach-Object \{ \[string\]\$_\.Queue \}\)\s+if \(\$floor\.Seconds -gt \$settle\) \{' 'the minimum is applied after the single-test 60 s (and, since 2026-11-05, after the queue''s own addSettleByQueue value) and only when it is larger'
     Assert-True ($t.IndexOf('$floor = Get-AddSettleFloor') -lt $t.IndexOf('Waiting ${settle}s ($settleKey)$left for TMS to absorb them')) 'before the wait itself'
     # The test config switches it off, like every other wait.
     $r = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'tests/Run-Tests.ps1'))
     Assert-Match $r 'addSettleMinimumByQueue = \[pscustomobject\]@\{\}' 'Run-Tests zeroes it'
+}
+
+# ---------------------------------------------------------------- the queue's OWN wait after the ADDs (owner, 2026-11-05: 140 -> 95, single test and regression alike)
+It 'the Azure queue waits 95 s after the ADDs in a single test AND in a matrix: timing.addSettleByQueue replaces the single-test 60 and the 150 s regression floor, never a setup settle, never the setup gap' {
+    # Owner, 2026-11-05: "reduce time in single test from 140 secs to 95 secs
+    # and regression testing". The 140 was a MINIMUM (addSettleMinimumByQueue),
+    # which in a matrix lost to the 150 s regression floor - so the owner's
+    # number is now a per-queue VALUE applied after the floor, and the
+    # minimum is 95 too so it cannot undo it.
+    $byQ = $script:Cfg.timing.addSettleByQueue
+    Assert-Equal 95 ([int]$byQ.'AZURE_TMS') 'config.json: 95 s on the Azure profile'
+    Assert-Equal 95 ([int]$script:Cfg.timing.addSettleMinimumByQueue.'AZURE_TMS') 'the minimum is 95 as well - in step, so it never raises the value back'
+    Assert-True (-not $byQ.PSObject.Properties[$script:AzureQueue] -and -not $byQ.PSObject.Properties[$script:OtherQueue] -and -not $byQ.PSObject.Properties['PCS.LA.I2.PAYLOAD']) 'keyed by profile; ASB / LA unlisted keep the ordinary waits'
+    Assert-Equal 120 ([int]$script:Cfg.timing.batchSettleSeconds) 'the shipped settle stays 120 (ASB matrix: 150 with the floor)'
+    Assert-Equal 150 ([int]$script:Cfg.timing.regressionMinimumSeconds) 'the regression floor stays 150 for the other queues and the setup gap'
+    Assert-Equal 240 ([int]$script:Cfg.timing.setupSettleSeconds) 'the setup settle stays 240'
+    $t = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'Send-Payloads.ps1'))
+    $m = [regex]::Match($t, "(?ms)^function Get-QueueSettleFloor \{.*?^\}"); Assert-True $m.Success 'Get-QueueSettleFloor exists'; Invoke-Expression $m.Value
+    $cfg = $script:Cfg
+    $v = Get-QueueSettleFloor -Key 'addSettleByQueue' -Queues @($script:AzureQueue)
+    Assert-Equal 95 ([int]$v.Seconds) 'the Azure queue: 95'
+    Assert-Equal $script:AzureQueue $v.Queue 'and says which queue'
+    Assert-Equal 0 ([int](Get-QueueSettleFloor -Key 'addSettleByQueue' -Queues @($script:OtherQueue)).Seconds) 'ASB: no value of its own'
+    Assert-Equal 95 ([int](Get-QueueSettleFloor -Key 'addSettleByQueue' -Queues @($script:OtherQueue, $script:AzureQueue)).Seconds) 'a mixed run: the Azure value'
+    # At the ADD settle ONLY: after the single-test rule and the regression floor (so it replaces both), guarded by "no setup sent"
+    # (the 240 s setup settle stands), before the per-queue minimum and the performance wait, before the Start-Sleep.
+    Assert-Match $t 'if \(\$oneCase -ge 0\) \{ \$settle = \$oneCase; \$settleKey = ''timing\.singleTestSettleSeconds - this run is a single test case'' \}\s+\}[\s\S]{0,2500}\$floorR = Get-RegressionFloorSeconds\s+if \(\$floorR -gt \$settle\)[^\n]*\n\s+(?:#[^\n]*\n\s+)+if \(\$settleSetups\.Count -eq 0\) \{\s+\$byQ = Get-QueueSettleFloor -Key ''addSettleByQueue'' -Queues @\(\$settleAdds \| ForEach-Object \{ \[string\]\$_\.Queue \}\)\s+if \(\$byQ\.Seconds -gt 0\) \{ \$settle = \$byQ\.Seconds; \$settleKey = "timing\.addSettleByQueue - \$\(\$byQ\.Seconds\)s after an ADD to \$\(\$byQ\.Queue\), single test and matrix alike" \}\s+\}\s+\$floor = Get-AddSettleFloor' 'single test, floor, queue value (no setup), minimum - in that order'
+    Assert-True ($t.IndexOf("Get-QueueSettleFloor -Key 'addSettleByQueue'") -lt $t.IndexOf('$perf = Get-PerformanceSettleSeconds')) 'before the performance wait, which still replaces it'
+    Assert-True ($t.IndexOf("Get-QueueSettleFloor -Key 'addSettleByQueue'") -lt $t.IndexOf('Waiting ${settle}s ($settleKey)$left for TMS to absorb them')) 'before the wait itself'
+    Assert-Equal 1 (([regex]::Matches($t, "Get-QueueSettleFloor -Key 'addSettleByQueue'")).Count) 'one site: not the setup gap, not the MODIFY phase'
+    $r = [System.IO.File]::ReadAllText((Join-Path $RepoRoot 'tests/Run-Tests.ps1'))
+    Assert-Match $r 'addSettleByQueue = \[pscustomobject\]@\{\}' 'Run-Tests zeroes it like every other wait'
 }
 
 # ---------------------------------------------------------------- no regression stage wait under 150 s (owner, 2026-09-30)
@@ -855,7 +887,7 @@ It 'a regression run keeps every stage wait at 150 s or more; a single test keep
     Assert-Equal 4 (([regex]::Matches($t, '\$floorR = Get-RegressionFloorSeconds')).Count) 'four stage-wait sites'
     Assert-Equal 2 (([regex]::Matches($t, '\$floorR = Get-RegressionFloorSeconds -Key ''modifyRegressionMinimumSeconds''')).Count) 'the two MODIFY-phase sites use the MODIFY-phase key (2026-10-15); the two ADD-side sites the plain one'
     Assert-Match $t '\$setupGap = Get-SetupGapSeconds\s+\$setupGapKey = ''timing\.setupGapSeconds''\s+#[^\n]*\n\s+\$floorR = Get-RegressionFloorSeconds\s+if \(\$floorR -gt \$setupGap\) \{ \$setupGap = \$floorR' 'the setup gap (60 -> 150 in a regression run)'
-    Assert-Match $t 'if \(\$floorR -gt \$settle\) \{ \$settle = \$floorR; \$settleKey = "timing\.regressionMinimumSeconds[^"]*" \}\s+\$floor = Get-AddSettleFloor' 'the ADD settle, before the per-queue minimum (WM 160 still wins)'
+    Assert-Match $t 'if \(\$floorR -gt \$settle\) \{ \$settle = \$floorR; \$settleKey = "timing\.regressionMinimumSeconds[^"]*" \}\s+(?:#[^\n]*\n\s+)+if \(\$settleSetups\.Count -eq 0\) \{\s+\$byQ = Get-QueueSettleFloor -Key ''addSettleByQueue''[^\n]*\n\s+if \(\$byQ\.Seconds -gt 0\) \{ \$settle = \$byQ\.Seconds;[^\n]*\n\s+\}\s+\$floor = Get-AddSettleFloor' 'the ADD settle: the floor, then the queue''s own value (2026-11-05, replaces it), then the per-queue minimum'
     Assert-Match $t 'if \(\$oneCase -ge 0\) \{ \$roundGap = \$oneCase \}\s+(?:#[^\n]*\n\s+)+\$floorR = Get-RegressionFloorSeconds -Key ''modifyRegressionMinimumSeconds''\s+if \(\$floorR -gt \$roundGap\) \{ \$roundGap = \$floorR \}' 'the MODIFY round gap (its own key since 2026-10-15)'
     # (since 2026-10-08 the family's own wait sits between the single-test rule and the floor - see the afterLastModifySettleByFamily test)
     Assert-Match $t 'this run is a single test case'' \}\s+(?:#[^\n]*\n\s*)+\$byF = Get-FamilySettleSeconds[^\n]*\n\s+if \(\$byF\.Seconds -gt 0\)[^\n]*\n\s+(?:#[^\n]*\n\s+)+\$floorR = Get-RegressionFloorSeconds -Key ''modifyRegressionMinimumSeconds''\s+if \(\$floorR -gt \$settle\) \{ \$settle = \$floorR; \$settleKey = "timing\.modifyRegressionMinimumSeconds[^"]*" \}[^\n]*\n[\s\S]{0,1400}if \(\$closedInModifyPhase -eq 0\)' 'the after-last-MODIFY settle (its own key since 2026-10-15 (the per-queue minimum and, since 2026-10-14, the performance wait follow it)'
@@ -1136,7 +1168,7 @@ It 'a load found OFF the walk''s ladder before any call is failed BY NAME with n
     Assert-Equal 1 $r.State.Calls.Count 'a blank read is not "off the ladder" - the call is made and the poll decides'
 }
 
-It 'the per-queue ADD minimum (WM 140 s) applies to the wait before the setup round, after the regression floor, only raising' {
+It 'the per-queue ADD minimum (WM 95 s; 140 until 2026-11-05) applies to the wait before the setup round, after the regression floor, only raising' {
     # run-20261005-193738: the last ADD block's second stops went out 150-215 s
     # after their ADDs and five of those twelve loads were at OPEN before any
     # push; the blocks that had had 4-5 minutes all held PLANNED.
@@ -1147,7 +1179,7 @@ It 'the per-queue ADD minimum (WM 140 s) applies to the wait before the setup ro
         $m = [regex]::Match($t, "(?ms)^function $name \{.*?^\}"); Assert-True $m.Success "$name exists"; Invoke-Expression $m.Value
     }
     $cfg = $script:Cfg
-    Assert-Equal 140 ([int](Get-AddSettleFloor -Queues @($script:AzureQueue)).Seconds) 'WM: 140 - under the 150 s regression setup gap, so a matrix keeps 150 and only a single test (60) is raised'
+    Assert-Equal 95 ([int](Get-AddSettleFloor -Queues @($script:AzureQueue)).Seconds) 'WM: 95 - under the 150 s regression setup gap, so a matrix keeps 150 and only a single test (60) is raised; addSettleByQueue is NOT applied here'
     Assert-Equal 0 ([int](Get-AddSettleFloor -Queues @($script:OtherQueue)).Seconds) 'ASB: the setup gap stands'
 }
 

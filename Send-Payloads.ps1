@@ -741,7 +741,11 @@ function Get-AddSettleFloor {
     # maps a queue NAME (exact, case-insensitive; keys starting with _ are
     # notes) to seconds. Returns the largest minimum among $Queues and the
     # queue that set it; Seconds 0 when none applies. It only ever RAISES
-    # the wait - single test (60) and matrix (120) alike.
+    # the wait - single test (60) and matrix (120) alike. Since 2026-11-05
+    # the Azure route's VALUE is timing.addSettleByQueue (95, applied at the
+    # ADD settle before this minimum, replacing the regression floor too);
+    # this minimum is 95 as well and still governs the wait before the
+    # setup round.
     param([string[]]$Queues = @())
     return (Get-QueueSettleFloor -Key 'addSettleMinimumByQueue' -Queues $Queues)
 }
@@ -1459,6 +1463,18 @@ if (-not $cancelled -and $statusSettings -and $adds.Count -gt 0) {
             # further (WM: 160).
             $floorR = Get-RegressionFloorSeconds
             if ($floorR -gt $settle) { $settle = $floorR; $settleKey = "timing.regressionMinimumSeconds - no regression stage wait under ${floorR}s" }
+            # A queue's OWN wait after the ADDs (owner, 2026-11-05: "reduce
+            # time in single test from 140 secs to 95 secs and regression
+            # testing"): timing.addSettleByQueue, profile / queue name ->
+            # seconds, REPLACES everything above - the shipped settle, the
+            # single-test 60 and the regression floor - for a run whose ADDs
+            # went to that queue, single test and matrix alike (Azure route:
+            # 95). Never after a setup round: the four minutes stand. The
+            # per-queue minimum below is applied after it and only raises.
+            if ($settleSetups.Count -eq 0) {
+                $byQ = Get-QueueSettleFloor -Key 'addSettleByQueue' -Queues @($settleAdds | ForEach-Object { [string]$_.Queue })
+                if ($byQ.Seconds -gt 0) { $settle = $byQ.Seconds; $settleKey = "timing.addSettleByQueue - $($byQ.Seconds)s after an ADD to $($byQ.Queue), single test and matrix alike" }
+            }
             $floor = Get-AddSettleFloor -Queues @($settleAdds | ForEach-Object { [string]$_.Queue })
             if ($floor.Seconds -gt $settle) {
                 $settle = $floor.Seconds

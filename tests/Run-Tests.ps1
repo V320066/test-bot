@@ -87,6 +87,7 @@ function New-TestConfig {
     if ($cfg.timing.PSObject.Properties['afterLastModifySettleSeconds']) { $cfg.timing.afterLastModifySettleSeconds = 0 }
     if ($cfg.timing.PSObject.Properties['singleTestSettleSeconds']) { $cfg.timing.singleTestSettleSeconds = 0 }
     if ($cfg.timing.PSObject.Properties['addSettleMinimumByQueue']) { $cfg.timing.addSettleMinimumByQueue = [pscustomobject]@{} }
+    if ($cfg.timing.PSObject.Properties['addSettleByQueue']) { $cfg.timing.addSettleByQueue = [pscustomobject]@{} }
     if ($cfg.timing.PSObject.Properties['modifySettleMinimumByQueue']) { $cfg.timing.modifySettleMinimumByQueue = [pscustomobject]@{} }
     if ($cfg.timing.PSObject.Properties['regressionMinimumSeconds']) { $cfg.timing.regressionMinimumSeconds = 0 }
     if ($cfg.timing.PSObject.Properties['modifyRegressionMinimumSeconds']) { $cfg.timing.modifyRegressionMinimumSeconds = 0 }

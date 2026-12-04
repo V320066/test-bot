@@ -788,9 +788,19 @@ per-message waits. It runs two phases:
    "for this queue after add u will need to keep it to 300 secs", then
    "actually make it 400 secs", then, after the Azure ingestion's capacity was
    raised, "you can now decrease it to 200 secs", then "actually make it 140
-   secs" - below the 150 s regression floor, so it only shows in a single
-   test (60 -> 140); a matrix keeps 150 - the same
-   floor now also sets the wait before the setup round):
+   secs" - below the 150 s regression floor, so it only showed in a single
+   test (60 -> 140); a matrix kept 150 - the same
+   floor also sets the wait before the setup round. **2026-11-05: 95, in a
+   single test AND a matrix** - owner: "reduce time in single test from
+   140 secs to 95 secs and regression testing"; because a minimum cannot
+   lower the 150 s regression floor, the Azure route now has its own VALUE
+   for the settle after the ADDs, `timing.addSettleByQueue` `AZURE_TMS`
+   95, applied at the ADD settle after the single-test rule and the
+   regression floor - replacing both - and before the per-queue minimum,
+   itself lowered to 95 so it cannot raise it back; never after a setup
+   round (`setupSettleSeconds` 240 stands) and not at the setup gap (the
+   minimum alone: a single test 60 -> 95, a matrix 150); ASB and LA are
+   unlisted and keep 60 / 150):
    `timing.addSettleMinimumByQueue` and `timing.modifySettleMinimumByQueue`
    map a queue name to floors that `Get-AddSettleFloor` /
    `Get-ModifySettleFloor` apply LAST - after the single-test replacement

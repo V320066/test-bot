@@ -51,10 +51,11 @@ Hard rules that are easy to trip over:
   plain queue with the Oracle / SOAP rules and every WRS push failed by
   name - `run-20261013-140152`; never again). Every by-queue map -
   `loadDatabase.byQueue`, `statusApi.byQueue`, `database.byQueue`,
-  `timing.addSettleMinimumByQueue` / `modifySettleMinimumByQueue` /
-  `afterLastModifySettleByQueue` - is keyed by the profile name
+  `timing.addSettleByQueue` / `addSettleMinimumByQueue` /
+  `modifySettleMinimumByQueue` / `afterLastModifySettleByQueue` - is
+  keyed by the profile name
   **`AZURE_TMS`** (the Azure SQL TMS, the APIM JSON status API with its 2 s
-  push gap, the 140 / 150 / 140 s waits), and `routing.queueProfiles`
+  push gap, the 95 / 100 / 100 s waits), and `routing.queueProfiles`
   (`queue name -> profile`) says which queue carries it: lib
   `Get-QueueProfile` / `Get-QueueRuleKeys` / `Find-QueueRuleEntry` look a
   queue up by its profile first, then by its own name (an entry keyed by a
@@ -129,7 +130,7 @@ Hard rules that are easy to trip over:
   verbatim and never retried - a 2xx alone proves nothing, as on TS1.
   **The tender template sends `AUTOACCEPTCTRL_FALSE`, not the brief's
   `AUTOACCEPTCTRL_NULL`**: NULL let every NAFL / HJCS load auto-accept
-  (run-20261005-193738). **The WM ADD minimum (140 s since 2026-10-05) also governs the wait
+  (run-20261005-193738). **The WM ADD minimum (95 s since 2026-11-05, 140 from 2026-10-05) also governs the wait
   before the setup round** (five DD loads whose second stop arrived
   150-215 s after the ADD were at OPEN before any push), and a load found
   OFF the walk's ladder (OPEN when a tender is wanted) fails by name with
@@ -353,8 +354,17 @@ Hard rules that are easy to trip over:
   uses `timing.singleTestSettleSeconds` (60) for the settle after the
   ADDs, the MODIFY round gap and the after-last-MODIFY settle
   (`Get-SingleTestSettleSeconds` in Send-Payloads); any run with more
-  cases keeps the regression waits. **Except on `PCS.WM.I2.PAYLOAD`: at
-  least 140 s after the ADDs and at least 100 s after a MODIFY (between
+  cases keeps the regression waits. **Except on the queue carrying
+  `AZURE_TMS` (WM today): exactly 95 s after the ADDs, single test AND
+  matrix** (owner, 2026-11-05: "reduce time in single test from 140 secs
+  to 95 secs and regression testing" - `timing.addSettleByQueue`
+  `AZURE_TMS` 95, a VALUE that REPLACES the single-test 60, the shipped
+  120 and the 150 s regression floor at the ADD settle, applied after
+  them and before the per-queue minimum, which is 95 too; never after a
+  setup round - the 240 s setup settle stands - and not at the setup gap,
+  where only the minimum still raises a single test's 60 to 95 and a
+  matrix keeps 150; ASB / LA unlisted keep 60 / 150), **and at
+  least 100 s after a MODIFY (between
   rounds and before the status read; 140 from 2026-10-05: "140 secs after
   each after modify phases", 240 before; 100 since 2026-10-15), single test
   and matrix alike; and since
@@ -373,9 +383,10 @@ Hard rules that are easy to trip over:
   wait time ... to 180 secs, and after modify keep at least 240 secs only
   for this queue"; 2026-10-05: "for this queue after add u will need to
   keep it to 300 secs", then "actually make it 400 secs", then - after the owner raised the
-  Azure ingestion's capacity - "you can now decrease it to 200 secs", then "actually make it 140 secs" -
-  under the 150 s regression floor, so a matrix run keeps 150 and the 140
-  bites in a single test) - `timing.addSettleMinimumByQueue` /
+  Azure ingestion's capacity - "you can now decrease it to 200 secs", then "actually make it 140 secs";
+  2026-11-05: 95, see above - a minimum under the 150 s regression floor
+  can only ever show in a single test, which is why the 95 is ALSO a
+  per-queue value) - `timing.addSettleMinimumByQueue` /
   `timing.modifySettleMinimumByQueue` (queue name -> seconds,
   `Get-AddSettleFloor` / `Get-ModifySettleFloor`), applied last so they
   only ever raise the wait; ASB and LA are not listed and keep the ordinary

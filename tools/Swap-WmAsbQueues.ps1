@@ -12,8 +12,8 @@
 
     Since 2026-10-13 every rule the harness keys by queue is keyed by a PROFILE
     name instead (config.json: loadDatabase.byQueue.AZURE_TMS, statusApi
-    .byQueue.AZURE_TMS, timing.addSettleMinimumByQueue / modifySettleMinimumByQueue
-    / afterLastModifySettleByQueue.AZURE_TMS), and ONE line says which queue
+    .byQueue.AZURE_TMS, timing.addSettleByQueue / addSettleMinimumByQueue /
+    modifySettleMinimumByQueue / afterLastModifySettleByQueue.AZURE_TMS), and ONE line says which queue
     carries the profile:
 
         "routing": { "queueProfiles": { "PCS.WM.I2.PAYLOAD_ASB": "AZURE_TMS" } }
@@ -21,7 +21,7 @@
     This script edits exactly that line and nothing else in the file (bytes
     outside it are untouched: CRLF, no BOM, every comment), then shows what
     each queue resolves to. The Azure SQL TMS, the APIM JSON status API with
-    its 2 s push gap and the 140 / 150 / 140 s waits all follow the profile,
+    its 2 s push gap and the 95 / 100 / 100 s waits all follow the profile,
     so "all properties" move together by construction - there is no second
     place to forget.
 

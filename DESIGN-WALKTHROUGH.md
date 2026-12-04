@@ -801,7 +801,7 @@ exactly one test case; "Regression" = more than one.
 | Stage | Config key | Base | Single test | Regression | On `PCS.WM.I2.PAYLOAD` |
 |---|---|---|---|---|---|
 | ADDs -> setup round, and between setup rounds | `timing.setupGapSeconds` | 60 | 60 | 150 (regression floor) | same |
-| After the ADDs, before the pushes (no setup sent) | `addSettleSeconds` / `batchSettleSeconds` | 120 / 120 | 60 | 150 | at least 180 (`addSettleMinimumByQueue`) |
+| After the ADDs, before the pushes (no setup sent) | `addSettleSeconds` / `batchSettleSeconds` | 120 / 120 | 60 | 150 | 95 single test and matrix alike (`addSettleByQueue`, 2026-11-05; at least 95 by `addSettleMinimumByQueue`) |
 | After the setup round, before the pushes | `setupSettleSeconds` | 240 | **240** (never shortened) | 240 | 240 |
 | Between one push and the next | `statusApi.pushGapSeconds` | 5 | 5 | 5 (not a stage wait) | 5 |
 | Load-id and status polls | `statusApi.verify.pollIntervalSeconds` / `timeoutSeconds` | 2 / 120 | | | |
@@ -1779,6 +1779,7 @@ between messages).
 | `Get-SettleSeconds` | `$SentCount` | `addSettleSeconds` for one message, `batchSettleSeconds` for more. |
 | `Get-QueueSettleFloor` | `$Key, $Queues` | The largest configured per-queue minimum among the queues. |
 | `Get-AddSettleFloor` / `Get-ModifySettleFloor` | `$Queues` | `addSettleMinimumByQueue` / `modifySettleMinimumByQueue`; only ever raise. |
+| `Get-QueueSettleFloor -Key addSettleByQueue` | `$Queues` | the queue's OWN settle after the ADDs (Azure route 95, 2026-11-05); replaces the single-test value and the regression floor, never a setup settle. |
 | `Test-SingleTestRun` | | Exactly one case in the whole manifest. |
 | `Get-RegressionFloorSeconds` | | `regressionMinimumSeconds` unless a single test. |
 | `Get-SingleTestSettleSeconds` | | `singleTestSettleSeconds` for a single test, else -1. |

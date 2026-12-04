@@ -1,5 +1,66 @@
 # TODO
 
+## 2026-11-16 - 20 performance ADDs on WM pushed to TENDER_ACCEPTED by hand; APIM applied every call but answered none - OPEN
+
+`run-20261116-164231` (ADD SSM performance kind, 20 ADDs on `PCS.WM.I2.PAYLOAD`,
+Azure TMS). Two findings, both TMS / APIM side:
+
+1. **Every single-stop SSM ADD landed at OPEN (300) and stayed there** - still
+   OPEN with no carrier 20 minutes after the ADD. Until now an SSM ADD landed
+   at PLANNED and only the two-stop DD setup loads dropped to OPEN
+   (2026-10-30). Whether this is the Azure non-prod TMS of the day or a new
+   steady state decides whether the ADD-side `addLandsAt` for SSM on this
+   queue needs to become OPEN (and the re-plan rule widened past setup cases);
+   watch the next WM run before changing anything.
+2. **The APIM `transportLoadUpdates` endpoint applied every request but
+   returned NO response**: `setLoadToPlanned` timed out at 60 s x 3 attempts
+   (the load was PLANNED with WENL afterwards - and sent three times),
+   `processTender` at 240 s x 1 (TENDERED afterwards). Normal is ~1 s for
+   planning and ~250 ms for tender / accept (`logs/harness-20261030.log`,
+   `-20261102.log`). An empty POST gets a 400 in 0.4 s, so the gateway is
+   up; the backend's reply never comes back. The library treats HTTP 0 as a
+   transient and retries WITHOUT reading the database in between, so on a day
+   like this a walk resends each step up to three times and then fails the
+   case although the step landed.
+
+What was done: the owner asked for the 20 at TENDER_ACCEPTED, so a one-off
+scratch driver (session scratchpad, not in the repo) walked each shipment
+from the status the database held - OPEN -> setLoadToPlanned -> PLANNED ->
+processTender -> TENDERED -> processTenderAccept -> TENDER_ACCEPTED - sending
+each call ONCE through the library's own `New-StatusApiJsonBody` /
+`Invoke-StatusApiRequest` with a 20 s client timeout and taking the
+`CUR_OPTLSTAT_ID` poll as the proof of each step, carrier read from the load
+after planning (WENL on 12, HJCS on 5, NAFL on 3 - never defaulted). All 20
+reached TENDER_ACCEPTED; every call is in `logs/harness-20261116.log`
+("one-off driver, db poll is the proof").
+
+Open: should `Invoke-StatusApiOperation` poll the database for the step's
+status before retrying a timed-out (HTTP 0) call, as the harness's own rule
+("the DB poll is the proof, never the HTTP code") suggests? It would have
+turned today's three planning sends into one and let `Set-ShipmentStatus`
+finish the walk. Owner's call; not changed.
+
+## 2026-11-05 - the Azure queue's wait after the ADDs: 140 -> 95, single test AND regression - DONE
+
+Owner: "can u reduce time in single test from 140 secs to 95 secs and
+regression testing". The 140 was `timing.addSettleMinimumByQueue.AZURE_TMS`,
+a MINIMUM - it raised a single test's 60 to 140 but lost to the 150 s
+regression floor in a matrix (the matrix waited 150, not 140). A minimum
+cannot lower a floor, so the owner's number is now a per-queue VALUE:
+`timing.addSettleByQueue.AZURE_TMS` 95, applied by Send-Payloads at the
+ADD settle AFTER the single-test rule and the regression floor (it replaces
+both) and BEFORE `addSettleMinimumByQueue` (lowered to 95 as well, so it
+cannot raise it back) and the performance wait (which still replaces it).
+Never after a setup round - `setupSettleSeconds` 240 stands, the stop
+needs its four minutes - and not at the setup gap, where only the minimum
+still applies (a single test 60 -> 95, a matrix 150 by the floor). ASB and
+LA are unlisted and keep 60 (single) / 150 (matrix). The MODIFY-side
+waits (100) did not move. `tests/13` pins the value, the order and that
+Run-Tests zeroes it; `tests/18` the profile following the swap. No live
+run yet with the new wait - watch the first WM single test and matrix for
+loads not yet PLANNED at the push (the 140 came down from 400 as the
+Azure ingestion's capacity was raised; 95 is below anything proved so far).
+
 ## 2026-11-03 - PERFORMANCE: the four BUDEX kinds from the Budex sheet - Accept/Decline, Budex Other, GetAvailable, GetLocDetail - DONE, first live run owed
 
 Owner (the full brief: `briefs/2026-11-03-budex-performance.md`; it
